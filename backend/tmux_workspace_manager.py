@@ -223,8 +223,11 @@ def save_tmux_settings(patch: dict, home_dir: str | None = None, sync_tmux_conf:
 
 def is_supervised_systemd_installed(home_dir: str | None = None) -> bool:
     """Return True when the supervised systemd --user control-plane unit (aim-connect.service) is installed (#322)."""
+    xdg_override = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if home_dir is None and not xdg_override and os.environ.get("AIM_CONNECT_TEST") == "1":
+        return False
     base_home = Path(home_dir or os.path.expanduser("~"))
-    xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME", str(base_home / ".config")))
+    xdg_cfg = Path(xdg_override) if xdg_override else (base_home / ".config")
     return (xdg_cfg / "systemd" / "user" / "aim-connect.service").is_file()
 
 

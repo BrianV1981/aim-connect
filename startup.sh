@@ -69,6 +69,9 @@ is_supervised_systemd_mode() {
     if [ "${AIM_FORCE_TMUX_MODE:-0}" = "1" ]; then
         return 1
     fi
+    if { [ -n "${PYTEST_CURRENT_TEST:-}" ] || [ "${AIM_CONNECT_TEST:-0}" = "1" ]; } && [ "${AIM_FAKE_SYSTEMCTL_ACTIVE:-0}" != "1" ]; then
+        return 1
+    fi
     if [ ! -f "$USER_SYSTEMD_DIR/aim-connect.service" ]; then
         return 1
     fi
