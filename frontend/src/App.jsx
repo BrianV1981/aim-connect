@@ -21,11 +21,13 @@ import ForensicsModal from './components/ForensicsModal';
 import HistoryVault from './components/HistoryVault';
 import SpawnSessionModal from './components/SpawnSessionModal';
 import ResurrectSaveModal from './components/ResurrectSaveModal';
+import SelectiveRestoreModal from './components/SelectiveRestoreModal';
 import {
   buildSpawnSessionPayload,
   describeResurrectRestoreResult,
   describeResurrectSaveResult,
   resurrectGate,
+  shouldShowSafeBootRecoveryCard,
 } from './tmuxWorkspaceUtils';
 import {
   AUTO_RELOAD_BUILD_STORAGE_KEY,
@@ -267,7 +269,7 @@ function App() {
     default_agent: 'agy',
     auto_resume_c: true,
     skip_permissions: false,
-    auto_restore_on_boot: true,
+    auto_restore_on_boot: false,
     empty_save_guardrail: true,
     show_sidebar_resurrect_bar: true,
     search_paths: [],
@@ -275,6 +277,7 @@ function App() {
   const [resurrectConfirmState, setResurrectConfirmState] = useState(null);
   const [resurrectBusy, setResurrectBusy] = useState(false);
   const [resurrectStatus, setResurrectStatus] = useState(null);
+  const [isSelectiveRestoreOpen, setIsSelectiveRestoreOpen] = useState(false);
   const bootBuildIdRef = useRef(
     extractDomBuildId(typeof document !== 'undefined' ? document : null)
   );
@@ -1516,6 +1519,7 @@ function App() {
   };
 
   const restoreTmuxWorkspace = async () => {
+    setResurrectBusy(true);
     try {
       const res = await fetch('/api/tmux/resurrect/restore', { method: 'POST' });
       const data = await res.json();
@@ -1524,11 +1528,39 @@ function App() {
         showWorkspaceToast(data.detail || 'tmux-resurrect restore failed');
         return;
       }
+      setIsSelectiveRestoreOpen(false);
       showWorkspaceToast(describeResurrectRestoreResult(data));
       setTimeout(refreshFleetSessions, 2500);
       setTimeout(refreshFleetSessions, 5800);
     } catch {
       showWorkspaceToast('Failed to restore tmux workspace state');
+    } finally {
+      setResurrectBusy(false);
+    }
+  };
+
+  const restoreSelectedTmuxSessions = async (selectedSessions) => {
+    if (!Array.isArray(selectedSessions) || selectedSessions.length === 0) return;
+    setResurrectBusy(true);
+    try {
+      const res = await fetch('/api/tmux/resurrect/restore-selected', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessions: selectedSessions }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showWorkspaceToast(data.detail || 'Selective session restore failed');
+        return;
+      }
+      setIsSelectiveRestoreOpen(false);
+      showWorkspaceToast(describeResurrectRestoreResult(data));
+      setTimeout(refreshFleetSessions, 2500);
+      setTimeout(refreshFleetSessions, 5800);
+    } catch {
+      showWorkspaceToast('Failed to restore selected sessions');
+    } finally {
+      setResurrectBusy(false);
     }
   };
 
@@ -2363,6 +2395,7 @@ function App() {
       isSpawnModalOpen ||
       isDeleteSessionModalOpen ||
       Boolean(resurrectConfirmState) ||
+      isSelectiveRestoreOpen ||
       editingShot
     ) {
       setShowKeyboard(false);
@@ -2378,6 +2411,7 @@ function App() {
     isSpawnModalOpen,
     isDeleteSessionModalOpen,
     resurrectConfirmState,
+    isSelectiveRestoreOpen,
     editingShot,
   ]);
 
@@ -3447,6 +3481,71 @@ function App() {
                   </p>
                 </div>
 
+                {shouldShowSafeBootRecoveryCard({
+                  sessions,
+                  fleet,
+                  resurrectStatus,
+                }) && (
+                  <div
+                    className="home-quick-card home-safe-boot-card ld-mask-glass"
+                    style={{ borderColor: 'rgba(var(--accent-rgb), 0.45)' }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '8px',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: '10px',
+                          fontWeight: 700,
+                          letterSpacing: '0.16em',
+                          color: 'var(--accent)',
+                        }}
+                      >
+                        SAFE BOOT RECOVERY // SAVED WORKSPACE READY
+                      </span>
+                      {resurrectStatus?.last_saved_at && (
+                        <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-muted)' }}>
+                          Saved {new Date(resurrectStatus.last_saved_at * 1000).toLocaleString()}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                      Safe Mode started AIM-Connect without auto-launching your saved sessions so the web cockpit stays fast and responsive. Reopen everything at once, or pick individual sessions if one caused a crash.
+                    </div>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', paddingTop: '2px' }}>
+                      <button
+                        type="button"
+                        className="neon-cta-btn"
+                        disabled={resurrectBusy}
+                        onClick={restoreTmuxWorkspace}
+                      >
+                        <Icon name="refresh" size={13} />
+                        <span>
+                          {resurrectBusy
+                            ? 'RESTORING...'
+                            : `RESTORE ALL (${resurrectStatus?.saved_session_count || 0})`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="subbar-util-btn"
+                        style={{ height: '34px', padding: '0 13px' }}
+                        disabled={resurrectBusy}
+                        onClick={() => setIsSelectiveRestoreOpen(true)}
+                      >
+                        <span>SELECT SESSIONS...</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="home-quick-card ld-mask-glass">
                   <div
                     style={{
@@ -4415,6 +4514,7 @@ function App() {
           onTmuxSettingsChange={setTmuxBootSettings}
           onSaveWorkspaceState={() => saveTmuxWorkspace(false)}
           onRestoreWorkspaceState={restoreTmuxWorkspace}
+          onOpenSelectiveRestore={() => setIsSelectiveRestoreOpen(true)}
           onRefreshApp={handleHardRefreshApp}
           appUpdateAvailable={appUpdateAvailable}
           currentBuildId={currentBuildId}
@@ -4470,6 +4570,14 @@ function App() {
         onConfirmOverwrite={() => saveTmuxWorkspace(true)}
       />
 
+      <SelectiveRestoreModal
+        isOpen={isSelectiveRestoreOpen}
+        busy={resurrectBusy}
+        onClose={() => setIsSelectiveRestoreOpen(false)}
+        onRestoreSelected={restoreSelectedTmuxSessions}
+        onRestoreAll={restoreTmuxWorkspace}
+      />
+
       <ShotMarkupModal
         isOpen={Boolean(editingShot?.attachment)}
         attachment={editingShot?.attachment || null}
@@ -4505,6 +4613,7 @@ function App() {
         onFastResumeSession={fastResumeSession}
         onSaveWorkspaceState={() => saveTmuxWorkspace(false)}
         onRestoreWorkspaceState={restoreTmuxWorkspace}
+        onOpenSelectiveRestore={() => setIsSelectiveRestoreOpen(true)}
         resurrectGate={resurrectGate(resurrectStatus)}
         onKillSession={killSession}
         onSendSessionCommand={sendSessionCommand}

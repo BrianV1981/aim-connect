@@ -1,0 +1,18 @@
+[Unit]
+Description=AIM-Connect Cloudflare Edge Tunnel
+After=network-online.target aim-connect.service
+Wants=network-online.target
+ConditionPathExists=__CLOUDFLARED_CONFIG__
+
+[Service]
+Type=simple
+WorkingDirectory=__REPO_ROOT__
+Environment="PATH=__HOME__/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=__CLOUDFLARED_BIN__ tunnel --config __CLOUDFLARED_CONFIG__ run
+Restart=always
+RestartSec=3
+OOMPolicy=continue
+OOMScoreAdjust=-300
+
+[Install]
+WantedBy=default.target

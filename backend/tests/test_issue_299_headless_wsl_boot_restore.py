@@ -55,11 +55,14 @@ exit 0
     )
     last_snapshot = tmp_path / "last"
     last_snapshot.write_text("pane\taim-connect\t0\n", encoding="utf-8")
+    settings_json = tmp_path / "settings.json"
+    settings_json.write_text('{"auto_restore_on_boot": true}\n', encoding="utf-8")
 
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env["AIM_RESURRECT_RESTORE_SCRIPT"] = str(restore_sh)
     env["AIM_RESURRECT_LAST_FILE"] = str(last_snapshot)
+    env["AIM_TMUX_SETTINGS_FILE"] = str(settings_json)
     env["AIM_BOOT_RESTORE_WAIT_SECONDS"] = "0"
     env["AIM_STARTUP_SCRIPT"] = str(startup_sh)
 
@@ -102,11 +105,14 @@ exit 0
     startup_sh = _write_exe(tmp_path / "startup.sh", f'echo "startup.sh $*" >> "{calls_log}"')
     last_snapshot = tmp_path / "last"
     last_snapshot.write_text("pane\taim-connect\t0\n", encoding="utf-8")
+    settings_json = tmp_path / "settings.json"
+    settings_json.write_text('{"auto_restore_on_boot": true}\n', encoding="utf-8")
 
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env["AIM_RESURRECT_RESTORE_SCRIPT"] = str(restore_sh)
     env["AIM_RESURRECT_LAST_FILE"] = str(last_snapshot)
+    env["AIM_TMUX_SETTINGS_FILE"] = str(settings_json)
     env["AIM_BOOT_RESTORE_WAIT_SECONDS"] = "0"
     env["AIM_STARTUP_SCRIPT"] = str(startup_sh)
 

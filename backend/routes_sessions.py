@@ -1461,6 +1461,10 @@ class ResurrectSaveRequest(BaseModel):
     force: bool = False
 
 
+class ResurrectRestoreSelectedRequest(BaseModel):
+    sessions: list[str]
+
+
 class FastResumeRequest(BaseModel):
     agent: str | None = None
 
@@ -1582,11 +1586,28 @@ def save_tmux_resurrect_state(req: ResurrectSaveRequest) -> dict:
 
 @router.post("/api/tmux/resurrect/restore", dependencies=[Depends(verify_token), Depends(require_admin)])
 def restore_tmux_resurrect_state() -> dict:
-    """Restore tmux workspace state via tmux-resurrect with #37 dead-daemon aim_restore_tmp bootstrap (#300)."""
+    """Restore tmux workspace state via tmux-resurrect with #37 dead-daemon aim_restore_tmp bootstrap (#300, #322)."""
     try:
         return twm.restore_tmux_workspace()
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.get("/api/tmux/resurrect/snapshot", dependencies=[Depends(verify_token), Depends(require_admin)])
+def get_tmux_resurrect_snapshot() -> dict:
+    """Return saved tmux-resurrect session catalog enriched with #313 exact pane session IDs (#322)."""
+    return twm.get_resurrect_snapshot()
+
+
+@router.post("/api/tmux/resurrect/restore-selected", dependencies=[Depends(verify_token), Depends(require_admin)])
+def restore_selected_tmux_resurrect_state(req: ResurrectRestoreSelectedRequest) -> dict:
+    """Restore only the checked subset of saved tmux sessions while preserving #313 exact pane IDs (#322)."""
+    try:
+        return twm.restore_selected_tmux_sessions(req.sessions)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/api/sessions/{name}/fast-resume", dependencies=[Depends(verify_token), Depends(require_admin)])

@@ -103,6 +103,7 @@ export default function SettingsModal({
   onTmuxSettingsChange,
   onSaveWorkspaceState,
   onRestoreWorkspaceState,
+  onOpenSelectiveRestore,
   onRefreshApp,
   appUpdateAvailable = false,
   currentBuildId = '',
@@ -121,12 +122,12 @@ export default function SettingsModal({
   const [e2eeStatus, setE2eeStatus] = useState('');
   const [pwaHint, setPwaHint] = useState('');
 
-  // Tmux & Boot Persistence settings (#300)
+  // Tmux & Boot Persistence settings (#300, #322 Safe Boot default false)
   const [localTmuxCfg, setLocalTmuxCfg] = useState(() => ({
     default_agent: tmuxSettings?.default_agent || 'agy',
     auto_resume_c: tmuxSettings?.auto_resume_c !== false,
     skip_permissions: Boolean(tmuxSettings?.skip_permissions),
-    auto_restore_on_boot: tmuxSettings?.auto_restore_on_boot !== false,
+    auto_restore_on_boot: Boolean(tmuxSettings?.auto_restore_on_boot),
     empty_save_guardrail: tmuxSettings?.empty_save_guardrail !== false,
     show_sidebar_resurrect_bar: tmuxSettings?.show_sidebar_resurrect_bar !== false,
     search_paths: Array.isArray(tmuxSettings?.search_paths) ? tmuxSettings.search_paths : [],
@@ -1269,7 +1270,33 @@ export default function SettingsModal({
                     </button>
                   </div>
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', paddingTop: '4px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', paddingTop: '6px', borderTop: '1px solid var(--border-hairline)' }}>
+                    <div>
+                      <div style={{ fontSize: '12px', fontWeight: 600 }}>
+                        Pre-Login Boot Task (Windows Optional)
+                        <Help k="wslPreLoginBoot" />
+                      </div>
+                      <Summary k="wslPreLoginBoot" />
+                      <div style={{ fontSize: '10.5px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
+                        Task ({hostBootStatus?.windows_onstart_task_name || 'AIM-Connect-WSL-Boot'}):{' '}
+                        {hostBootStatus?.windows_onstart_task_installed ? 'ON ✓ (PRE-LOGIN)' : 'SIGN-IN ONLY'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="subbar-util-btn"
+                      disabled={hostActionBusy}
+                      onClick={() =>
+                        handleHostControl(
+                          hostBootStatus?.windows_onstart_task_installed ? 'disable_wsl_onstart' : 'enable_wsl_onstart'
+                        )
+                      }
+                    >
+                      {hostBootStatus?.windows_onstart_task_installed ? 'REMOVE PRE-LOGIN TASK' : 'ENABLE PRE-LOGIN BOOT'}
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', paddingTop: '6px', borderTop: '1px solid var(--border-hairline)' }}>
                     <div>
                       <div style={{ fontSize: '12px', fontWeight: 600 }}>
                         Start Automatically on Boot (Linux)
@@ -1278,6 +1305,7 @@ export default function SettingsModal({
                       <Summary k="bootUnit" />
                       <div style={{ fontSize: '10.5px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
                         Status: {hostBootStatus?.systemd_boot_unit_installed ? 'ON ✓' : 'OFF'}
+                        {hostBootStatus?.systemd_supervised_installed ? ' · SUPERVISED ✓' : ''}
                       </div>
                     </div>
                     <button
@@ -1361,7 +1389,7 @@ export default function SettingsModal({
                     4. SAVE &amp; RESTORE YOUR WORKSPACE
                     <Help k="saveGuardrail" />
                   </div>
-                  <div style={{ display: 'flex', gap: '6px' }}>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                     <button
                       type="button"
                       className="subbar-util-btn"
@@ -1378,6 +1406,15 @@ export default function SettingsModal({
                       <Icon name="refresh" size={11} />
                       <span>RESTORE</span>
                     </button>
+                    {onOpenSelectiveRestore && (
+                      <button
+                        type="button"
+                        className="subbar-util-btn"
+                        onClick={() => onOpenSelectiveRestore?.()}
+                      >
+                        <span>SELECT SESSIONS...</span>
+                      </button>
+                    )}
                   </div>
                 </div>
                 <Summary k="saveGuardrail" />

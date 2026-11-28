@@ -1,0 +1,17 @@
+[Unit]
+Description=AIM-Connect FastAPI & WebSocket Control Plane (:8000)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__REPO_ROOT__
+Environment="PATH=__HOME__/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/bin/bash __REPO_ROOT__/startup.sh --foreground
+Restart=always
+RestartSec=2
+OOMPolicy=continue
+OOMScoreAdjust=-300
+
+[Install]
+WantedBy=default.target

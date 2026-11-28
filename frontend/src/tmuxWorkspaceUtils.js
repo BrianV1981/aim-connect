@@ -1,5 +1,6 @@
 // Pure utilities for Git Repo Launcher, Fast Resume, Session Spawn payloads (#300),
-// and workspace SAVE/RESTORE result messaging + tmux-resurrect gating (#313)
+// workspace SAVE/RESTORE result messaging + tmux-resurrect gating (#313),
+// and Two-Stage Safe-Boot Recovery Card / Selective Restore (#322).
 
 export const AGENT_LAUNCH_OPTIONS = [
   { id: 'agy', label: 'AGY (RESUME)', binary: 'agy', supportsResume: true },
@@ -9,6 +10,8 @@ export const AGENT_LAUNCH_OPTIONS = [
   { id: 'claude', label: 'CLAUDE (RESUME)', binary: 'claude', supportsResume: true },
   { id: 'shell', label: 'SHELL ONLY', binary: '', supportsResume: false },
 ];
+
+const AGENT_VESSEL_IDS = new Set(['agy', 'grok', 'opencode', 'codex', 'claude', 'gemini', 'aider']);
 
 export function sanitizeRepoSessionName(rawName) {
   const cleaned = String(rawName || '')
@@ -76,11 +79,33 @@ export function describeResurrectRestoreResult(data) {
   const d = data && typeof data === 'object' ? data : {};
   const agents = Number(d.agent_pane_count) || 0;
   const exact = Number(d.exact_pane_count) || 0;
-  const prefix = d.bootstrapped_daemon ? 'Cold-boot tmux daemon started — restoring workspace' : 'Restoring workspace';
+  const selectedCount = Number(d.restored_session_count) || 0;
+  let prefix = d.bootstrapped_daemon ? 'Cold-boot tmux daemon started — restoring workspace' : 'Restoring workspace';
+  if (selectedCount > 0) {
+    prefix = d.bootstrapped_daemon
+      ? `Cold-boot tmux daemon started — restoring ${selectedCount} selected session(s)`
+      : `Restoring ${selectedCount} selected session(s)`;
+  }
   if (agents > 0) {
     return `${prefix} · ${exact}/${agents} agent pane(s) resuming their exact conversations...`;
   }
   return `${prefix}...`;
+}
+
+export function shouldShowSafeBootRecoveryCard({ sessions = [], fleet = [], resurrectStatus = null } = {}) {
+  if (!resurrectStatus || resurrectStatus.installed === false) return false;
+  const savedCount = Number(resurrectStatus.saved_session_count) || 0;
+  if (savedCount <= 0) return false;
+
+  const nonDaemonSessions = (Array.isArray(sessions) ? sessions : []).filter(
+    (name) => name && name !== 'aim-connect-workspace' && name !== 'aim_restore_tmp'
+  );
+  if (nonDaemonSessions.length > 0) return false;
+
+  const hasLiveAgent = (Array.isArray(fleet) ? fleet : []).some((item) =>
+    AGENT_VESSEL_IDS.has(String(item?.vessel || '').toLowerCase())
+  );
+  return !hasLiveAgent;
 }
 
 export function resurrectGate(status) {

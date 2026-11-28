@@ -120,9 +120,9 @@ export const SETTINGS_HELP = {
       'Saves time because the agent never waits for your approval. The risk: it can change or delete files and run programs on its own. Only use it on projects you trust and have backed up. (Technical name: --dangerously-skip-permissions.)',
   },
   autoRestoreOnBoot: {
-    summary: 'When your computer restarts, automatically reopen your saved sessions and AI agents.',
+    summary: 'Off by default (Safe Mode) so AIM-Connect opens right away after a restart and lets you choose which saved sessions to reopen.',
     details:
-      'ON: after a reboot, everything you last saved comes back on its own. OFF: only AIM-Connect itself starts, and you press RESTORE when you are ready. OFF is useful if reopening many agents at once slows your computer down.',
+      'OFF (Safe Mode, default): after a reboot, AIM-Connect comes online immediately with minimal memory use and shows a recovery card so you can restore all sessions or skip one that crashed. ON: reopens every saved session automatically on boot.',
   },
   keepAwake: {
     summary: 'Keep everything running in the background, even with no windows open, so you can reach it from your phone.',
@@ -134,10 +134,15 @@ export const SETTINGS_HELP = {
     details:
       'Turns on three things together: tells Windows not to put Linux to sleep, starts a small hidden helper when you sign in to Windows, and starts that helper now. It uses a little more memory and battery because Linux stays on. TURN OFF & REVERT undoes all three.',
   },
-  bootUnit: {
-    summary: 'Linux only: start AIM-Connect and restore your sessions automatically when the computer boots.',
+  wslPreLoginBoot: {
+    summary: 'Windows optional: start Linux and AIM-Connect automatically after an overnight restart, even before you sign in to Windows.',
     details:
-      'Installs a small start-up task (a systemd service) for your user account. DISABLE removes it. On Windows, use WSL2 Always-On above instead.',
+      'Registers a Windows boot task (AIM-Connect-WSL-Boot, ONSTART) so unattended Windows updates do not leave your server offline at the lock screen. Requires Windows Administrator permission once; if unavailable, standard sign-in startup stays active. TURN OFF & REVERT removes it cleanly.',
+  },
+  bootUnit: {
+    summary: 'Linux only: keep AIM-Connect and your tunnel running in the background and start them automatically when the computer boots.',
+    details:
+      'Installs supervised background tasks (systemd user services) so the web interface and tunnel stay online even if your background session manager restarts, and auto-restart within 2 seconds on crash. DISABLE removes all of them.',
   },
   keepaliveHandle: {
     summary: 'Temporarily pause or resume the background helper that keeps Linux awake, for example to save laptop battery.',
@@ -149,9 +154,9 @@ export const SETTINGS_HELP = {
     details: 'Handy if you can’t open this screen. COPY OFF CMD copies the command that turns Always-On mode off.',
   },
   saveGuardrail: {
-    summary: 'Save or restore your whole workspace, with a safety check so you don’t overwrite a good backup by accident.',
+    summary: 'Save your whole workspace, restore everything, or pick individual saved sessions to reopen, with an overwrite safety check.',
     details:
-      'SAVE NOW takes a snapshot of every open session and records which conversation each AI agent is in. RESTORE brings it all back. You can have only one saved snapshot, so saving with almost nothing open would replace a full backup. The safety check catches that.',
+      'SAVE NOW takes a snapshot of every open session and records which conversation each AI agent is in. RESTORE brings all of them back, and SELECT SESSIONS lets you reopen only the sessions you check (handy if one session crashed your machine).',
   },
   guardrailToggle: {
     summary: 'Ask before saving when far fewer sessions are open than in your last backup.',

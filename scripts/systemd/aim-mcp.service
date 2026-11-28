@@ -1,0 +1,18 @@
+[Unit]
+Description=AIM-Connect Companion Multi-Tenant MCP Server (:8001)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=__AIM_MCP_DIR__/start_mcp.sh
+
+[Service]
+Type=simple
+WorkingDirectory=__AIM_MCP_DIR__
+Environment="PATH=__HOME__/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/bin/bash __AIM_MCP_DIR__/start_mcp.sh
+Restart=always
+RestartSec=3
+OOMPolicy=continue
+OOMScoreAdjust=-200
+
+[Install]
+WantedBy=default.target

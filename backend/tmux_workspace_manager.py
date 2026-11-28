@@ -15,11 +15,18 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pane_sessions
 
 RESUME_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "aim_pane_resume.py"
+SUPERVISED_SYSTEMD_UNITS = (
+    "aim-connect.service",
+    "aim-mcp.service",
+    "aim-cloudflared.service",
+    "aim-connect-boot.service",
+)
 
 RESURRECT_INSTALL_HINT = (
     "tmux-resurrect is required for workspace SAVE/RESTORE. Install it with: "
@@ -113,7 +120,7 @@ def load_tmux_settings(home_dir: str | None = None) -> dict:
         "default_agent": "agy",
         "auto_resume_c": True,
         "skip_permissions": _detect_tmux_conf_skip_permissions(home_dir=home_dir),
-        "auto_restore_on_boot": True,
+        "auto_restore_on_boot": False,
         "empty_save_guardrail": True,
         "show_sidebar_resurrect_bar": True,
         "search_paths": [],
@@ -214,22 +221,31 @@ def save_tmux_settings(patch: dict, home_dir: str | None = None, sync_tmux_conf:
     return current
 
 
+def is_supervised_systemd_installed(home_dir: str | None = None) -> bool:
+    """Return True when the supervised systemd --user control-plane unit (aim-connect.service) is installed (#322)."""
+    base_home = Path(home_dir or os.path.expanduser("~"))
+    xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME", str(base_home / ".config")))
+    return (xdg_cfg / "systemd" / "user" / "aim-connect.service").is_file()
+
+
 def sync_resurrect_processes_in_tmux_conf(
     auto_resume_c: bool = True,
     skip_permissions: bool = False,
     home_dir: str | None = None,
+    supervised_systemd: bool | None = None,
 ) -> None:
-    """Rewrite AIM-owned tmux-resurrect rules in ~/.tmux.conf (#44, #313).
+    """Rewrite AIM-owned tmux-resurrect rules in ~/.tmux.conf (#44, #313, #322).
 
     With auto-resume on, every agent pane is relaunched through scripts/aim_pane_resume.py,
     which resumes the pane's *exact* saved conversation (no ambiguous blanket ``-c``).
-    A pristine backup (~/.tmux.conf.aim-bak) is written once before the first rewrite, and a
-    post-save hook captures pane sessions for saves triggered outside AIM (prefix+Ctrl-s,
-    tmux-continuum) unless the user already owns that hook.
+    When supervised systemd mode is active (#322), ``~cloudflared`` is omitted so resurrect
+    never spawns duplicate tunnels alongside ``aim-cloudflared.service``.
     """
     base_home = Path(home_dir or os.path.expanduser("~"))
     tmux_conf = Path(os.environ.get("AIM_TMUX_CONF", str(base_home / ".tmux.conf")))
     script = str(RESUME_SCRIPT)
+    if supervised_systemd is None:
+        supervised_systemd = is_supervised_systemd_installed(home_dir=home_dir)
 
     rules: list[str] = []
     for harness in pane_sessions.RESUMABLE_HARNESSES:
@@ -240,7 +256,8 @@ def sync_resurrect_processes_in_tmux_conf(
         if harness == "agy" and skip_permissions:
             target += " --dangerously-skip-permissions"
         rules.append(f'"~{harness}->{target}"')
-    target_line = f"set -g @resurrect-processes '{' '.join(rules)} ~node ~python3 ~cloudflared'"
+    daemon_tail = "~node ~python3" if supervised_systemd else "~node ~python3 ~cloudflared"
+    target_line = f"set -g @resurrect-processes '{' '.join(rules)} {daemon_tail}'"
     save_hook_line = f"set -g @resurrect-hook-post-save-all 'python3 {script} --capture'"
 
     existing_text = tmux_conf.read_text(encoding="utf-8") if tmux_conf.is_file() else ""
@@ -334,24 +351,42 @@ def get_host_boot_and_wsl_status(home_dir: str | None = None) -> dict:
     keepalive_running = keepalive_proc.returncode == 0 and bool(keepalive_proc.stdout.strip())
 
     xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME", str(base_home / ".config")))
-    unit_file = xdg_cfg / "systemd" / "user" / "aim-connect-boot.service"
-    unit_installed = unit_file.is_file()
-    always_on_enabled = bool(wsl_idle_configured and (windows_startup_installed or keepalive_running))
+    user_systemd = xdg_cfg / "systemd" / "user"
+    boot_unit_file = user_systemd / "aim-connect-boot.service"
+    supervised_installed = (user_systemd / "aim-connect.service").is_file()
+    unit_installed = boot_unit_file.is_file() or supervised_installed
+
+    localappdata_env = os.environ.get("AIM_WIN_LOCALAPPDATA_DIR", "").strip()
+    if localappdata_env:
+        candidate_onstart = [Path(localappdata_env) / "onstart-task.installed"]
+    elif win_home_env:
+        candidate_onstart = [Path(win_home_env) / "AppData" / "Local" / "AIM-Connect" / "onstart-task.installed"]
+    else:
+        candidate_onstart = [Path(p) for p in glob.glob("/mnt/c/Users/*/AppData/Local/AIM-Connect/onstart-task.installed")]
+    windows_onstart_installed = any(p.is_file() for p in candidate_onstart)
+
+    always_on_enabled = bool(
+        wsl_idle_configured and (windows_startup_installed or windows_onstart_installed or keepalive_running)
+    )
 
     return {
         "is_wsl": is_wsl,
         "wsl_idle_timeout_configured": wsl_idle_configured,
         "windows_startup_installed": windows_startup_installed,
+        "windows_onstart_task_installed": windows_onstart_installed,
+        "windows_onstart_task_name": "AIM-Connect-WSL-Boot",
         "wsl_keepalive_running": keepalive_running,
         "wsl_always_on_enabled": always_on_enabled,
         "systemd_boot_unit_installed": unit_installed,
+        "systemd_supervised_installed": supervised_installed,
         "cli_enable_cmd": "./scripts/wsl-keepalive.sh on",
+        "cli_onstart_cmd": "./scripts/wsl-keepalive.sh on --onstart",
         "cli_disable_cmd": "./scripts/wsl-keepalive.sh off",
     }
 
 
 def execute_host_boot_control(action: str, repo_root: Path, home_dir: str | None = None) -> dict:
-    """Toggle Linux systemd cold-boot unit or reversible WSL2 Always-On keepalive safely (#299, #300, #305)."""
+    """Toggle Linux systemd units or reversible WSL2 Always-On / ONSTART keepalive safely (#299, #300, #305, #322)."""
     act = (action or "").strip().lower()
     installer = repo_root / "scripts" / "install-headless-boot.sh"
     keepalive_cli = repo_root / "scripts" / "wsl-keepalive.sh"
@@ -371,6 +406,14 @@ def execute_host_boot_control(action: str, repo_root: Path, home_dir: str | None
         res = subprocess.run(["bash", str(keepalive_cli), "on"], cwd=str(repo_root), env=env, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(res.stderr.strip() or "Failed to enable WSL2 Always-On mode")
+    elif act == "enable_wsl_onstart":
+        res = subprocess.run(["bash", str(keepalive_cli), "on", "--onstart"], cwd=str(repo_root), env=env, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(res.stderr.strip() or "Failed to configure WSL2 ONSTART pre-login boot")
+    elif act == "disable_wsl_onstart":
+        res = subprocess.run(["bash", str(keepalive_cli), "off-onstart"], cwd=str(repo_root), env=env, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(res.stderr.strip() or "Failed to remove WSL2 ONSTART pre-login task")
     elif act == "disable_wsl_always_on":
         res = subprocess.run(["bash", str(keepalive_cli), "off"], cwd=str(repo_root), env=env, capture_output=True, text=True)
         if res.returncode != 0:
@@ -469,20 +512,86 @@ def get_resurrect_paths(home_dir: str | None = None) -> tuple[Path, Path, Path |
     return save_script, restore_script, resolved_last
 
 
+def is_control_plane_daemon_pane(session_name: str, pane_cmd: str = "", full_cmd: str = "") -> bool:
+    """Return True if a saved tmux-resurrect pane is an AIM-Connect control-plane daemon (#322)."""
+    s_name = (session_name or "").strip()
+    if s_name == "aim_restore_tmp":
+        return True
+    p_low = (pane_cmd or "").strip().lower()
+    f_low = (full_cmd or "").strip().lstrip(":").lower()
+    if p_low == "cloudflared" or "cloudflared tunnel" in f_low:
+        return True
+    if s_name == "aim-connect-workspace":
+        if "start_mcp.sh" in f_low:
+            return True
+        if "uvicorn" in f_low and ("8000" in f_low or "8001" in f_low or "main:app" in f_low or "server:starlette_app" in f_low):
+            return True
+    return False
+
+
+def filter_resurrect_snapshot_text(
+    raw_text: str,
+    selected_sessions: set[str] | None = None,
+    exclude_daemons: bool = False,
+) -> tuple[str, list[str]]:
+    """Filter a tmux-resurrect TSV snapshot down to selected sessions and/or non-daemon panes (#322)."""
+    lines = (raw_text or "").splitlines()
+    kept_pane_lines: list[str] = []
+    kept_sessions: set[str] = set()
+    kept_windows: set[tuple[str, str]] = set()
+
+    for line in lines:
+        if not line.startswith("pane\t"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2 or not parts[1]:
+            continue
+        sess = parts[1]
+        if sess == "aim_restore_tmp":
+            continue
+        win_num = parts[2] if len(parts) > 2 else "0"
+        pane_cmd = parts[9] if len(parts) > 9 else ""
+        full_cmd = parts[10] if len(parts) > 10 else ""
+        if exclude_daemons and is_control_plane_daemon_pane(sess, pane_cmd, full_cmd):
+            continue
+        if selected_sessions is not None and sess not in selected_sessions:
+            continue
+        kept_pane_lines.append(line)
+        kept_sessions.add(sess)
+        kept_windows.add((sess, win_num))
+
+    out_lines: list[str] = list(kept_pane_lines)
+    for line in lines:
+        if line.startswith("pane\t"):
+            continue
+        if line.startswith("window\t"):
+            parts = line.split("\t")
+            if len(parts) >= 3 and (parts[1], parts[2]) in kept_windows:
+                out_lines.append(line)
+        elif line.startswith("grouped_session\t"):
+            parts = line.split("\t")
+            if len(parts) >= 3 and parts[1] in kept_sessions and parts[2] in kept_sessions:
+                out_lines.append(line)
+        elif line.startswith("state\t"):
+            parts = line.split("\t")
+            if len(parts) >= 3 and parts[1] in kept_sessions:
+                last_sess = parts[2] if parts[2] in kept_sessions else parts[1]
+                out_lines.append(f"state\t{parts[1]}\t{last_sess}")
+
+    return ("\n".join(out_lines) + ("\n" if out_lines else "")), sorted(kept_sessions, key=lambda s: s.lower())
+
+
 def get_saved_resurrect_session_count(home_dir: str | None = None) -> tuple[int, float | None]:
-    """Count distinct session names in the last tmux-resurrect snapshot (#47)."""
+    """Count distinct session names in the last tmux-resurrect snapshot (#47, #322)."""
     _, _, last_file = get_resurrect_paths(home_dir=home_dir)
     if last_file is None or not last_file.exists():
         return 0, None
     try:
-        sessions: set[str] = set()
-        for line in last_file.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if line.startswith("pane\t"):
-                parts = line.split("\t")
-                if len(parts) >= 2 and parts[1] and parts[1] != "aim_restore_tmp":
-                    sessions.add(parts[1])
+        exclude_daemons = is_supervised_systemd_installed(home_dir=home_dir)
+        raw = last_file.read_text(encoding="utf-8", errors="ignore")
+        _, kept = filter_resurrect_snapshot_text(raw, selected_sessions=None, exclude_daemons=exclude_daemons)
         mtime = last_file.stat().st_mtime
-        return len(sessions), mtime
+        return len(kept), mtime
     except Exception:
         return 0, None
 
@@ -649,22 +758,211 @@ def save_tmux_workspace(force: bool = False, home_dir: str | None = None, timeou
     }
 
 
-def restore_tmux_workspace(home_dir: str | None = None, wait_seconds: int = 5) -> dict:
-    """Trigger tmux-resurrect restore.sh with cold-boot dead-daemon bootstrap (#37).
+def get_resurrect_snapshot(home_dir: str | None = None) -> dict:
+    """Inspect saved tmux-resurrect sessions + #313 exact pane manifest for Safe-Boot selective restore (#322)."""
+    save_script, restore_script, last_file = get_resurrect_paths(home_dir=home_dir)
+    installed = save_script.is_file() and restore_script.is_file()
+    supervised = is_supervised_systemd_installed(home_dir=home_dir)
+    active_hierarchy = get_active_tmux_hierarchy()
+    manifest = pane_sessions.read_manifest(home=home_dir)
+    manifest_panes = (manifest or {}).get("panes") or {}
 
-    Agent panes are relaunched by resurrect through scripts/aim_pane_resume.py, which resumes
-    each pane's exact conversation from the saved manifest (#313).
-    """
-    _, restore_script, _ = get_resurrect_paths(home_dir=home_dir)
+    if last_file is None or not last_file.exists():
+        return {
+            "installed": installed,
+            "install_hint": "" if installed else RESURRECT_INSTALL_HINT,
+            "has_snapshot": False,
+            "last_saved_at": None,
+            "supervised_systemd": supervised,
+            "active_session_count": len(active_hierarchy),
+            "saved_session_count": 0,
+            "agent_pane_count": 0,
+            "exact_pane_count": 0,
+            "sessions": [],
+        }
+
+    raw_text = last_file.read_text(encoding="utf-8", errors="ignore")
+    last_saved_at = last_file.stat().st_mtime
+    by_session: dict[str, dict] = {}
+    total_agent_panes = 0
+    total_exact_panes = 0
+
+    for line in raw_text.splitlines():
+        if not line.startswith("pane\t"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2 or not parts[1] or parts[1] == "aim_restore_tmp":
+            continue
+        sess_name = parts[1]
+        win_str = parts[2] if len(parts) > 2 else "0"
+        pane_str = parts[5] if len(parts) > 5 else "0"
+        raw_dir = (parts[7] if len(parts) > 7 else "").lstrip(":")
+        pane_cmd = parts[9] if len(parts) > 9 else ""
+        full_cmd = (parts[10] if len(parts) > 10 else "").lstrip(":")
+
+        if supervised and is_control_plane_daemon_pane(sess_name, pane_cmd, full_cmd):
+            continue
+
+        win_idx = int(win_str) if win_str.isdigit() else 0
+        pane_idx = int(pane_str) if pane_str.isdigit() else 0
+        pane_key = f"{sess_name}:{win_idx}.{pane_idx}"
+
+        m_entry = manifest_panes.get(pane_key) if isinstance(manifest_panes.get(pane_key), dict) else {}
+        harness = m_entry.get("harness")
+        if not harness:
+            argv_guess = shlex.split(full_cmd) if full_cmd else ([pane_cmd] if pane_cmd else [])
+            harness = pane_sessions.detect_harness(argv_guess) or pane_sessions.detect_harness([pane_cmd])
+        session_id = m_entry.get("session_id") if m_entry else None
+        is_exact = bool(harness and session_id)
+        if harness:
+            total_agent_panes += 1
+            if is_exact:
+                total_exact_panes += 1
+
+        bucket = by_session.setdefault(
+            sess_name,
+            {
+                "session_name": sess_name,
+                "active": sess_name in active_hierarchy,
+                "windows": set(),
+                "cwd": raw_dir,
+                "agents": [],
+                "agent_pane_count": 0,
+                "exact_pane_count": 0,
+                "panes": [],
+            },
+        )
+        bucket["windows"].add(win_idx)
+        if not bucket["cwd"] and raw_dir:
+            bucket["cwd"] = raw_dir
+        if harness:
+            bucket["agent_pane_count"] += 1
+            if is_exact:
+                bucket["exact_pane_count"] += 1
+            if harness not in bucket["agents"]:
+                bucket["agents"].append(harness)
+        bucket["panes"].append(
+            {
+                "key": pane_key,
+                "window_index": win_idx,
+                "pane_index": pane_idx,
+                "cwd": raw_dir,
+                "command": pane_cmd,
+                "harness": harness,
+                "session_id": session_id,
+                "exact": is_exact,
+            }
+        )
+
+    sessions_out: list[dict] = []
+    for sess_name in sorted(by_session.keys(), key=lambda s: s.lower()):
+        b = by_session[sess_name]
+        sessions_out.append(
+            {
+                "session_name": sess_name,
+                "active": b["active"],
+                "window_count": len(b["windows"]),
+                "pane_count": len(b["panes"]),
+                "cwd": b["cwd"],
+                "agents": b["agents"],
+                "agent_pane_count": b["agent_pane_count"],
+                "exact_pane_count": b["exact_pane_count"],
+                "panes": b["panes"],
+            }
+        )
+
+    return {
+        "installed": installed,
+        "install_hint": "" if installed else RESURRECT_INSTALL_HINT,
+        "has_snapshot": len(sessions_out) > 0,
+        "last_saved_at": last_saved_at,
+        "supervised_systemd": supervised,
+        "active_session_count": len(active_hierarchy),
+        "saved_session_count": len(sessions_out),
+        "agent_pane_count": total_agent_panes,
+        "exact_pane_count": total_exact_panes,
+        "sessions": sessions_out,
+    }
+
+
+def _stage_filtered_snapshot_dir(last_file: Path, filtered_tsv: str) -> Path:
+    """Write a temporary 0700 @resurrect-dir containing a filtered 'last' file and symlinked pane_contents archive."""
+    stage_dir = Path(tempfile.mkdtemp(prefix="aim_resurrect_stage_"))
+    os.chmod(stage_dir, 0o700)
+    staged_last = stage_dir / "last"
+    staged_last.write_text(filtered_tsv, encoding="utf-8")
+    os.chmod(staged_last, 0o600)
+
+    for cand_parent in (last_file.resolve().parent, last_file.parent):
+        archive = cand_parent / "pane_contents.tar.gz"
+        if archive.is_file():
+            target_link = stage_dir / "pane_contents.tar.gz"
+            if not target_link.exists():
+                os.symlink(str(archive), str(target_link))
+            break
+    return stage_dir
+
+
+def _build_staged_restore_shell_cmd(
+    restore_script: Path,
+    stage_dir: Path,
+    bootstrap_dead_server: bool,
+    wait_seconds: int,
+) -> str:
+    q_restore = shlex.quote(str(restore_script))
+    q_stage = shlex.quote(str(stage_dir))
+    wait_s = max(0, int(wait_seconds))
+    parts: list[str] = []
+    if bootstrap_dead_server:
+        parts.append("tmux new-session -d -s aim_restore_tmp")
+        parts.append("tmux set-option -g mouse on")
+    parts.append('prev_res_dir="$(tmux show-option -gqv @resurrect-dir 2>/dev/null || true)"')
+    parts.append(f"tmux set-option -g @resurrect-dir {q_stage}")
+    parts.append(f"tmux run-shell {q_restore}")
+    parts.append(
+        'if [ -n "$prev_res_dir" ]; then tmux set-option -g @resurrect-dir "$prev_res_dir"; '
+        "else tmux set-option -gu @resurrect-dir 2>/dev/null || true; fi"
+    )
+    parts.append(f"sleep {wait_s}")
+    if bootstrap_dead_server:
+        parts.append("tmux kill-session -t aim_restore_tmp 2>/dev/null || true")
+    parts.append(f"rm -rf {q_stage}")
+    return " && ".join(parts)
+
+
+def restore_tmux_workspace(home_dir: str | None = None, wait_seconds: int = 5) -> dict:
+    """Trigger tmux-resurrect restore.sh with cold-boot dead-daemon bootstrap (#37, #313, #322)."""
+    _, restore_script, last_file = get_resurrect_paths(home_dir=home_dir)
     if not restore_script.is_file():
         raise FileNotFoundError(RESURRECT_INSTALL_HINT)
     summary = pane_sessions.summarize_manifest(pane_sessions.read_manifest(home=home_dir))
 
     saved_count, last_saved_at = get_saved_resurrect_session_count(home_dir=home_dir)
     server_check = subprocess.run(["tmux", "has-session"], capture_output=True)
+    bootstrapped = server_check.returncode != 0
     quoted_restore = shlex.quote(str(restore_script))
 
-    if server_check.returncode != 0:
+    supervised = is_supervised_systemd_installed(home_dir=home_dir)
+    raw_text = last_file.read_text(encoding="utf-8", errors="ignore") if (last_file and last_file.is_file()) else ""
+    has_daemon_panes = False
+    if supervised and raw_text:
+        for ln in raw_text.splitlines():
+            if ln.startswith("pane\t"):
+                pts = ln.split("\t")
+                if len(pts) >= 2 and is_control_plane_daemon_pane(
+                    pts[1],
+                    pts[9] if len(pts) > 9 else "",
+                    pts[10] if len(pts) > 10 else "",
+                ):
+                    has_daemon_panes = True
+                    break
+
+    if has_daemon_panes and last_file is not None:
+        filtered_tsv, _ = filter_resurrect_snapshot_text(raw_text, selected_sessions=None, exclude_daemons=True)
+        stage_dir = _stage_filtered_snapshot_dir(last_file, filtered_tsv)
+        cmd = _build_staged_restore_shell_cmd(restore_script, stage_dir, bootstrapped, wait_seconds)
+        subprocess.Popen(["bash", "-c", cmd])
+    elif bootstrapped:
         cmd = (
             f"tmux new-session -d -s aim_restore_tmp && "
             f"tmux set-option -g mouse on && "
@@ -673,16 +971,70 @@ def restore_tmux_workspace(home_dir: str | None = None, wait_seconds: int = 5) -
             f"tmux kill-session -t aim_restore_tmp"
         )
         subprocess.Popen(["bash", "-c", cmd])
-        bootstrapped = True
     else:
         subprocess.Popen(["tmux", "run-shell", str(restore_script)])
-        bootstrapped = False
 
     return {
         "status": "restoring",
         "bootstrapped_daemon": bootstrapped,
         "saved_session_count": saved_count,
         "last_saved_at": last_saved_at,
+        **summary,
+    }
+
+
+def restore_selected_tmux_sessions(
+    sessions: list[str],
+    home_dir: str | None = None,
+    wait_seconds: int = 5,
+) -> dict:
+    """Restore only the checked subset of saved tmux sessions while preserving #313 exact pane IDs (#322)."""
+    _, restore_script, last_file = get_resurrect_paths(home_dir=home_dir)
+    if not restore_script.is_file():
+        raise FileNotFoundError(RESURRECT_INSTALL_HINT)
+    if last_file is None or not last_file.is_file():
+        raise FileNotFoundError("No saved tmux-resurrect snapshot found.")
+
+    cleaned: list[str] = []
+    for raw_name in sessions or []:
+        cand = str(raw_name or "").strip()
+        if cand and re.match(r"^[a-zA-Z0-9_.-]{1,64}$", cand) and cand not in cleaned:
+            cleaned.append(cand)
+    if not cleaned:
+        raise ValueError("Select at least one saved session to restore.")
+
+    supervised = is_supervised_systemd_installed(home_dir=home_dir)
+    raw_text = last_file.read_text(encoding="utf-8", errors="ignore")
+    filtered_tsv, kept_sessions = filter_resurrect_snapshot_text(
+        raw_text,
+        selected_sessions=set(cleaned),
+        exclude_daemons=supervised,
+    )
+    if not kept_sessions:
+        raise ValueError("None of the requested sessions exist in the saved snapshot.")
+
+    manifest = pane_sessions.read_manifest(home=home_dir)
+    manifest_panes = (manifest or {}).get("panes") or {}
+    kept_set = set(kept_sessions)
+    selected_manifest_panes = {
+        k: v
+        for k, v in manifest_panes.items()
+        if isinstance(k, str) and ":" in k and k.split(":", 1)[0] in kept_set
+    }
+    summary = pane_sessions.summarize_manifest({"panes": selected_manifest_panes})
+
+    server_check = subprocess.run(["tmux", "has-session"], capture_output=True)
+    bootstrapped = server_check.returncode != 0
+    stage_dir = _stage_filtered_snapshot_dir(last_file, filtered_tsv)
+    cmd = _build_staged_restore_shell_cmd(restore_script, stage_dir, bootstrapped, wait_seconds)
+    subprocess.Popen(["bash", "-c", cmd])
+
+    return {
+        "status": "restoring",
+        "bootstrapped_daemon": bootstrapped,
+        "restored_sessions": kept_sessions,
+        "restored_session_count": len(kept_sessions),
+        "last_saved_at": last_file.stat().st_mtime,
         **summary,
     }
 

@@ -26,6 +26,7 @@ export default function CommandPalette({
   onFastResumeSession,
   onSaveWorkspaceState,
   onRestoreWorkspaceState,
+  onOpenSelectiveRestore,
   resurrectGate = { disabled: false, title: '' },
   onKillSession,
   onSendSessionCommand,
@@ -150,6 +151,15 @@ export default function CommandPalette({
       keywords: 'workspace restore load tmux state snapshot resurrect cold boot resume exact conversation',
       badge: resurrectGate.disabled ? 'NOT INSTALLED' : 'RESTORE',
       action: () => onRestoreWorkspaceState?.(),
+    });
+
+    items.push({
+      id: 'workspace:restore-selected',
+      category: 'SESSIONS',
+      label: 'Workspace: Select Saved Sessions to Restore... (Safe Boot)',
+      keywords: 'workspace select selective restore safe boot sessions crash skip subset resurrect',
+      badge: resurrectGate.disabled ? 'NOT INSTALLED' : 'SAFE BOOT',
+      action: () => onOpenSelectiveRestore?.(),
     });
 
     if (activeSession) {

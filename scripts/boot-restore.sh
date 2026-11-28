@@ -2,20 +2,19 @@
 set -uo pipefail
 
 # ==============================================================================
-# A.I.M. CONNECT - HEADLESS COLD-BOOT RESTORE & HEALTH-CHECK (#299)
+# A.I.M. CONNECT - HEADLESS COLD-BOOT SAFE-MODE & WORKSPACE RESTORE (#299, #322)
 # ==============================================================================
-# 1. If no tmux server is running (e.g. after OS / WSL2 reboot or crash) and a
-#    tmux-resurrect snapshot exists, bootstrap a temporary session
-#    (aim_restore_tmp), trigger restore.sh so saved sessions & AI agents (-c)
-#    resurrect, and remove aim_restore_tmp.
-# 2. Always invoke ./startup.sh in idempotent health-check mode afterward so
-#    FastAPI (:8000), optional MCP (:8001), and Cloudflared are guaranteed live.
+# 1. Safe-Boot default (#322): auto_restore_on_boot defaults to FALSE so the
+#    control plane (:8000 / :8001 / cloudflared) comes online immediately (~150MB)
+#    and the Operator can restore all or selected sessions from the Home UI.
+# 2. When auto_restore_on_boot is explicitly set to TRUE and no tmux server is
+#    running, bootstrap aim_restore_tmp and restore saved sessions (filtering out
+#    supervised control-plane daemon panes when systemd services are installed).
+# 3. Always invoke ./startup.sh in idempotent health-check mode afterward.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# Ensure user-local CLI binaries (agy, grok, opencode, codex, cloudflared) are
-# on PATH when invoked from a non-interactive systemd unit.
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 
 RESURRECT_RESTORE_SCRIPT="${AIM_RESURRECT_RESTORE_SCRIPT:-$HOME/.tmux/plugins/tmux-resurrect/scripts/restore.sh}"
@@ -25,28 +24,79 @@ TMUX_SETTINGS_FILE="${AIM_TMUX_SETTINGS_FILE:-$HOME/.aim_tmux_settings.json}"
 BOOT_RESTORE_WAIT_SECONDS="${AIM_BOOT_RESTORE_WAIT_SECONDS:-5}"
 STARTUP_SCRIPT="${AIM_STARTUP_SCRIPT:-$REPO_ROOT/startup.sh}"
 KEEPALIVE_SCRIPT="${AIM_KEEPALIVE_SCRIPT:-$SCRIPT_DIR/wsl-keepalive.sh}"
+USER_SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+PYTHON_BIN="$(command -v python3 || echo python)"
 
-has_saved_snapshot() {
-    [ -e "$RESURRECT_LAST_PRIMARY" ] || [ -e "$RESURRECT_LAST_FALLBACK" ]
+resolve_last_snapshot() {
+    if [ -e "$RESURRECT_LAST_PRIMARY" ]; then
+        echo "$RESURRECT_LAST_PRIMARY"
+        return 0
+    fi
+    if [ -e "$RESURRECT_LAST_FALLBACK" ]; then
+        echo "$RESURRECT_LAST_FALLBACK"
+        return 0
+    fi
+    echo ""
 }
 
+has_saved_snapshot() {
+    [ -n "$(resolve_last_snapshot)" ]
+}
+
+# #322: Safe-Boot default is FALSE unless explicitly set to true in ~/.aim_tmux_settings.json.
 is_auto_restore_enabled() {
-    if [ -f "$TMUX_SETTINGS_FILE" ] && grep -Eq '"auto_restore_on_boot"[[:space:]]*:[[:space:]]*false' "$TMUX_SETTINGS_FILE" 2>/dev/null; then
-        return 1
+    if [ -f "$TMUX_SETTINGS_FILE" ] && grep -Eq '"auto_restore_on_boot"[[:space:]]*:[[:space:]]*true' "$TMUX_SETTINGS_FILE" 2>/dev/null; then
+        return 0
     fi
-    return 0
+    return 1
+}
+
+is_supervised_systemd_installed() {
+    [ -f "$USER_SYSTEMD_DIR/aim-connect.service" ]
 }
 
 if ! tmux has-session 2>/dev/null; then
     if ! is_auto_restore_enabled; then
-        echo "[boot-restore] Cold-boot snapshot auto-restore is disabled in $TMUX_SETTINGS_FILE; starting AIM-Connect services only."
+        echo "[boot-restore] Safe Boot active (auto_restore_on_boot=false); starting AIM-Connect control plane only."
     elif [ -x "$RESURRECT_RESTORE_SCRIPT" ] && has_saved_snapshot; then
         echo "[boot-restore] Dead tmux daemon detected; bootstrapping cold-boot tmux-resurrect restore..."
+        LAST_SNAP="$(resolve_last_snapshot)"
+        STAGE_DIR=""
+        if is_supervised_systemd_installed && [ -f "$LAST_SNAP" ] && grep -q $'^pane\taim-connect-workspace\t' "$LAST_SNAP" 2>/dev/null; then
+            STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aim_boot_resurrect.XXXXXX")"
+            PYTHONPATH="$REPO_ROOT/backend" "$PYTHON_BIN" -c '
+import os, sys
+from pathlib import Path
+import tmux_workspace_manager as twm
+src = Path(sys.argv[1])
+dst_dir = Path(sys.argv[2])
+filtered, _ = twm.filter_resurrect_snapshot_text(src.read_text(encoding="utf-8", errors="ignore"), selected_sessions=None, exclude_daemons=True)
+(dst_dir / "last").write_text(filtered, encoding="utf-8")
+archive = src.resolve().parent / "pane_contents.tar.gz"
+if not archive.is_file():
+    archive = src.parent / "pane_contents.tar.gz"
+if archive.is_file():
+    os.symlink(str(archive), str(dst_dir / "pane_contents.tar.gz"))
+' "$LAST_SNAP" "$STAGE_DIR" 2>/dev/null || { rm -rf "$STAGE_DIR"; STAGE_DIR=""; }
+        fi
+
         tmux new-session -d -s aim_restore_tmp
         tmux set-option -g mouse on 2>/dev/null || true
-        tmux run-shell "$RESURRECT_RESTORE_SCRIPT"
+        if [ -n "$STAGE_DIR" ] && [ -f "$STAGE_DIR/last" ]; then
+            PREV_RES_DIR="$(tmux show-option -gqv @resurrect-dir 2>/dev/null || true)"
+            tmux set-option -g @resurrect-dir "$STAGE_DIR"
+            tmux run-shell "$RESURRECT_RESTORE_SCRIPT"
+            if [ -n "$PREV_RES_DIR" ]; then
+                tmux set-option -g @resurrect-dir "$PREV_RES_DIR"
+            else
+                tmux set-option -gu @resurrect-dir 2>/dev/null || true
+            fi
+        else
+            tmux run-shell "$RESURRECT_RESTORE_SCRIPT"
+        fi
         sleep "$BOOT_RESTORE_WAIT_SECONDS"
         tmux kill-session -t aim_restore_tmp 2>/dev/null || true
+        [ -n "$STAGE_DIR" ] && rm -rf "$STAGE_DIR"
         echo "[boot-restore] Cold-boot tmux-resurrect restore completed."
     else
         echo "[boot-restore] No tmux-resurrect snapshot or restore.sh found; skipping snapshot restore."

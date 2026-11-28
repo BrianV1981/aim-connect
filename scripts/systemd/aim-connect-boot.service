@@ -1,7 +1,7 @@
 [Unit]
-Description=AIM-Connect Cold-Boot Tmux Resurrect & Service Health Recovery
-After=network-online.target
-Wants=network-online.target
+Description=AIM-Connect Cold-Boot Safe-Mode & Optional Tmux Workspace Restore
+After=network-online.target aim-connect.service
+Wants=network-online.target aim-connect.service
 
 [Service]
 Type=oneshot

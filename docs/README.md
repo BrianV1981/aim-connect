@@ -25,6 +25,7 @@ Advanced configuration guides for exposing your sovereign terminal to the outsid
 
 ## 🔧 Operations
 
+*   [**Headless Boot, Supervised Systemd & Break-Glass Recovery**](./HEADLESS_BOOT_AND_RECOVERY.md) - OS-supervised control plane (`:8000` / `cloudflared` outside `tmux`), Two-Stage Safe-Boot selective session restore, WSL2 `ONSTART`, and Tailscale SSH recovery.
 *   [**Wiring New Clients**](./WIRING_NEW_CLIENTS_SOP.md) - SOP for onboarding new operators into the Joshua Matrix.
 
 ## 🔒 Security & Release History
