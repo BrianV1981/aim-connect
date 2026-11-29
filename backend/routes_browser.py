@@ -1218,6 +1218,101 @@ async def open_browser_tab(req: OpenTabRequest):
     return {"tab": created, "tabs": status["tabs"]}
 
 
+class ReorderTabsRequest(BaseModel):
+    target_ids: list[str]
+
+
+class CloseAllTabsRequest(BaseModel):
+    keep_leased: bool = False
+    stop_browser: bool = False
+
+
+@router.post("/api/browser/stop", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def stop_browser_daemon():
+    """Shut down the loopback :9222 browser process completely and clear transient tab/HUD state (#328)."""
+    await _stop_cdp_daemon_process()
+    _KNOWN_TAB_ORDER.clear()
+    _RECENTLY_CLOSED_TARGETS.clear()
+    _write_leases({})
+    hud_path = os.path.join(_get_state_dir(), "hud.json")
+    try:
+        if os.path.exists(hud_path):
+            os.unlink(hud_path)
+    except OSError:
+        pass
+    status = await _collect_browser_status(_reconcile=False)
+    return {**status, "stopped": True}
+
+
+@router.put("/api/browser/tabs/order", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def reorder_browser_tabs(req: ReorderTabsRequest):
+    """Persist drag-and-drop tab order across /api/browser/status polls (#328)."""
+    clean_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in req.target_ids or []:
+        tid = (raw_id or "").strip()
+        if not tid or not TARGET_ID_RE.match(tid):
+            raise HTTPException(status_code=400, detail=f"Invalid target_id: {raw_id!r}")
+        if tid not in seen:
+            seen.add(tid)
+            clean_ids.append(tid)
+
+    # Ensure _KNOWN_TAB_ORDER is hydrated from live targets first if empty
+    current = await _collect_browser_status()
+    live_ids = [t["id"] for t in (current.get("tabs") or []) if t.get("id")]
+    merged_order = [tid for tid in clean_ids if tid in live_ids or not live_ids]
+    for tid in live_ids:
+        if tid not in merged_order:
+            merged_order.append(tid)
+    _KNOWN_TAB_ORDER[:] = merged_order
+
+    status = await _collect_browser_status()
+    return {"order": list(_KNOWN_TAB_ORDER), "tabs": status["tabs"]}
+
+
+@router.post("/api/browser/tabs/close-all", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def close_all_browser_tabs(req: CloseAllTabsRequest | None = None):
+    """Close all open CDP tabs (or all non-leased tabs when keep_leased=True) in one call (#328)."""
+    body = req or CloseAllTabsRequest()
+    current = await _collect_browser_status()
+    tabs_to_close = [
+        t
+        for t in (current.get("tabs") or [])
+        if t.get("id") and (not body.keep_leased or not t.get("lease"))
+    ]
+    closed_ids: list[str] = []
+    now_mono = time.monotonic()
+
+    for tab in tabs_to_close:
+        tid = tab["id"]
+        _RECENTLY_CLOSED_TARGETS[tid] = now_mono
+        attached = [b for b in list(_ACTIVE_BROWSER_BRIDGES) if b.target_id == tid]
+        for bridge in attached:
+            await bridge.close()
+        try:
+            await _cdp_http_text(f"/json/close/{tid}", method="GET", timeout=2.0)
+            closed_ids.append(tid)
+        except Exception:
+            _RECENTLY_CLOSED_TARGETS.pop(tid, None)
+        if tid in _KNOWN_TAB_ORDER:
+            _KNOWN_TAB_ORDER.remove(tid)
+
+    if closed_ids:
+        closed_set = set(closed_ids)
+
+        def _prune_closed_leases(curr: dict[str, dict]) -> tuple[dict[str, dict], bool]:
+            filtered = {k: v for k, v in curr.items() if isinstance(v, dict) and v.get("targetId") not in closed_set}
+            return filtered, len(filtered) != len(curr)
+
+        _mutate_leases(_prune_closed_leases)
+
+    if body.stop_browser:
+        await _stop_cdp_daemon_process()
+
+    status = await _collect_browser_status()
+    return {"closed_count": len(closed_ids), "closed_ids": closed_ids, "tabs": status["tabs"], "running": status["running"]}
+
+
 @router.delete("/api/browser/tabs/{target_id}", dependencies=[Depends(verify_token), Depends(require_admin)])
 async def close_browser_tab(target_id: str):
     """Close a CDP tab by targetId, detaching active screencast bridges first (#240, #249)."""

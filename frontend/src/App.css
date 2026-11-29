@@ -4089,6 +4089,17 @@ mark.find-hit-mark.active-hit {
   animation: led-pulse 1.3s ease-in-out infinite;
 }
 
+.cp-tab.is-dragging,
+.fav-chip.is-dragging {
+  opacity: 0.42;
+}
+
+.cp-tab.is-drag-over,
+.fav-chip.is-drag-over {
+  border-color: var(--accent) !important;
+  box-shadow: -2px 0 0 var(--accent), 0 0 10px rgba(var(--accent-rgb), 0.25);
+}
+
 .browser-human-gate-banner {
   display: flex;
   align-items: center;

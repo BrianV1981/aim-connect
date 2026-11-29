@@ -44,6 +44,9 @@ export default function BrowserPane({
   const [showDownloadsPopover, setShowDownloadsPopover] = useState(false);
   const [downloads, setDownloads] = useState([]);
   const [dismissedDownloadIds, setDismissedDownloadIds] = useState([]);
+  const [draggingTabId, setDraggingTabId] = useState('');
+  const [dragOverTabId, setDragOverTabId] = useState('');
+  const [stoppingDaemon, setStoppingDaemon] = useState(false);
 
   const canvasRef = useRef(null);
   const stageRef = useRef(null);
@@ -394,20 +397,31 @@ export default function BrowserPane({
     }
   };
 
-  const handleNewTab = async () => {
+  const handleNewTab = async (initialUrl = 'about:blank') => {
     try {
       const res = await fetch('/api/browser/tabs', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: 'about:blank', lease: tabs.length === 0 ? 'operator' : '' }),
+        headers: authHeaders(),
+        body: JSON.stringify({ url: initialUrl || 'about:blank', lease: '', background: false }),
       });
       if (!res.ok) return;
       const data = await res.json();
       if (data.tabs) setTabs(data.tabs.filter((t) => !closingIdsRef.current.has(t.id)));
       if (data.tab?.id) {
-        handleSelectTab({ id: data.tab.id, url: data.tab.url || 'about:blank' });
+        handleSelectTab({ id: data.tab.id, url: data.tab.url || initialUrl || 'about:blank' });
       }
     } catch {}
+  };
+
+  const detachActiveViewportStream = () => {
+    if (wsRef.current) {
+      try {
+        wsRef.current.close();
+      } catch {}
+      wsRef.current = null;
+    }
+    setActiveTargetId('');
+    activeTargetRef.current = '';
   };
 
   const handleCloseTab = async (e, tabId) => {
@@ -417,17 +431,28 @@ export default function BrowserPane({
     const optimisticRemaining = tabs.filter((t) => t.id !== tabId);
     setTabs(optimisticRemaining);
 
-    if (tabId === activeTargetId && optimisticRemaining.length > 0) {
-      const nextIdx = Math.min(Math.max(0, closedIdx), optimisticRemaining.length - 1);
-      handleSelectTab(optimisticRemaining[nextIdx]);
+    if (tabId === activeTargetId) {
+      if (optimisticRemaining.length > 0) {
+        const nextIdx = Math.min(Math.max(0, closedIdx), optimisticRemaining.length - 1);
+        handleSelectTab(optimisticRemaining[nextIdx]);
+      } else {
+        detachActiveViewportStream();
+        setAddressInput('');
+      }
     }
 
     try {
-      const res = await fetch(`/api/browser/tabs/${encodeURIComponent(tabId)}`, { method: 'DELETE' });
+      const res = await fetch(`/api/browser/tabs/${encodeURIComponent(tabId)}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
       if (res.ok) {
         const data = await res.json();
         const serverTabs = (data.tabs || []).filter((t) => t.id !== tabId && !closingIdsRef.current.has(t.id));
         setTabs(serverTabs);
+        if (serverTabs.length === 0) {
+          await refreshStatus();
+        }
       }
     } catch {
       /* refreshStatus will reconcile if DELETE failed */
@@ -438,12 +463,101 @@ export default function BrowserPane({
     }
   };
 
+  const handleCloseAllTabs = async () => {
+    if (tabs.length === 0) return;
+    const prevIds = tabs.map((t) => t.id);
+    prevIds.forEach((id) => closingIdsRef.current.add(id));
+    setTabs([]);
+    detachActiveViewportStream();
+    setAddressInput('');
+    try {
+      const res = await fetch('/api/browser/tabs/close-all', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ keep_leased: false }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setDaemonRunning(Boolean(data.running));
+        setTabs((data.tabs || []).filter((t) => !closingIdsRef.current.has(t.id)));
+      }
+    } catch {} finally {
+      setTimeout(() => {
+        prevIds.forEach((id) => closingIdsRef.current.delete(id));
+      }, 4000);
+    }
+  };
+
+  const handleStopBrowser = async () => {
+    if (stoppingDaemon) return;
+    const activeLeasedCount = tabs.filter((t) => Boolean(t.lease)).length;
+    if (
+      activeLeasedCount > 0 &&
+      typeof window !== 'undefined' &&
+      !window.confirm(`Shut down :9222 browser and close ${activeLeasedCount} leased agent tab(s)?`)
+    ) {
+      return;
+    }
+    setStoppingDaemon(true);
+    detachActiveViewportStream();
+    try {
+      const res = await fetch('/api/browser/stop', {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      if (res.ok) {
+        setDaemonRunning(false);
+        setTabs([]);
+        setAddressInput('');
+        setStatusMsg('Browser shut down (0% RAM/CPU).');
+      }
+    } catch (err) {
+      setStatusMsg(`Stop failed: ${err.message}`);
+    } finally {
+      setStoppingDaemon(false);
+    }
+  };
+
+  const handleTabDrop = async (e, targetTabId) => {
+    e.preventDefault();
+    const draggedId = draggingTabId || e.dataTransfer?.getData('text/aim-tab-id') || '';
+    setDraggingTabId('');
+    setDragOverTabId('');
+    if (!draggedId || !targetTabId || draggedId === targetTabId) return;
+    const fromIdx = tabs.findIndex((t) => t.id === draggedId);
+    const toIdx = tabs.findIndex((t) => t.id === targetTabId);
+    if (fromIdx < 0 || toIdx < 0) return;
+
+    const reordered = [...tabs];
+    const [moved] = reordered.splice(fromIdx, 1);
+    reordered.splice(toIdx, 0, moved);
+    setTabs(reordered);
+
+    try {
+      const res = await fetch('/api/browser/tabs/order', {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify({ target_ids: reordered.map((t) => t.id) }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.tabs)) {
+          setTabs(data.tabs.filter((t) => !closingIdsRef.current.has(t.id)));
+        }
+      }
+    } catch {}
+  };
+
   const handleNavigateSubmit = (e) => {
     e.preventDefault();
     urlInputFocusedRef.current = false;
     if (!addressInput.trim()) return;
     if (!daemonRunning) {
       handleStartBrowser();
+      return;
+    }
+    if (tabs.length === 0 || !activeTargetRef.current) {
+      handleNewTab(addressInput.trim());
       return;
     }
     sendWs({ type: 'navigate', url: addressInput.trim() });
@@ -615,19 +729,8 @@ export default function BrowserPane({
       return;
     }
 
-    if (openInNewTab) {
-      try {
-        const res = await fetch('/api/browser/tabs', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: fav.url }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.tabs) setTabs(data.tabs.filter((t) => !closingIdsRef.current.has(t.id)));
-          if (data.tab?.id) handleSelectTab({ id: data.tab.id, url: fav.url });
-        }
-      } catch {}
+    if (openInNewTab || tabs.length === 0 || !activeTargetRef.current) {
+      await handleNewTab(fav.url);
       return;
     }
 
@@ -965,6 +1068,23 @@ export default function BrowserPane({
                   </button>
                 </>
               )}
+              <button
+                type="button"
+                className="fav-chip"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  color: '#fca5a5',
+                  borderColor: 'rgba(248, 113, 113, 0.35)',
+                }}
+                disabled={stoppingDaemon}
+                onClick={handleStopBrowser}
+                title="Shut down the :9222 Chrome daemon completely (0% RAM/CPU; keeps cookies & favorites)"
+              >
+                <Icon name="power" size={11} />
+                <span>{stoppingDaemon ? 'STOPPING...' : 'QUIT'}</span>
+              </button>
             </>
           )}
         </div>
@@ -1219,12 +1339,34 @@ export default function BrowserPane({
           return (
             <div
               key={t.id}
+              draggable
+              onDragStart={(e) => {
+                setDraggingTabId(t.id);
+                if (e.dataTransfer) {
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/aim-tab-id', t.id);
+                }
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (dragOverTabId !== t.id) setDragOverTabId(t.id);
+              }}
+              onDragLeave={() => {
+                if (dragOverTabId === t.id) setDragOverTabId('');
+              }}
+              onDrop={(e) => handleTabDrop(e, t.id)}
+              onDragEnd={() => {
+                setDraggingTabId('');
+                setDragOverTabId('');
+              }}
               className={`cp-tab ${isSelected ? 'active' : ''} ${tabAgent ? 'agent-tab' : ''} ${
                 isWaitingHuman ? 'waiting-human-tab' : ''
+              } ${draggingTabId === t.id ? 'is-dragging' : ''} ${
+                dragOverTabId === t.id && draggingTabId !== t.id ? 'is-drag-over' : ''
               }`}
               style={chipStyle}
               onClick={() => handleSelectTab(t)}
-              title={`${t.title || ''}\n${t.url || ''}${
+              title={`${t.title || ''}\n${t.url || ''}\n(Drag to reorder tabs)${
                 isWaitingHuman ? `\n✋ WAITING FOR HUMAN: ${t.waitingForHuman.reason}` : ''
               }${
                 tabAgent
@@ -1248,15 +1390,13 @@ export default function BrowserPane({
                 <Icon name="globe" size={12} />
               )}
               <span>{tabLabel}</span>
-              {tabs.length > 1 && (
-                <span
-                  style={{ opacity: 0.65, paddingLeft: '3px' }}
-                  onClick={(e) => handleCloseTab(e, t.id)}
-                  title="Close browser tab"
-                >
-                  ×
-                </span>
-              )}
+              <span
+                style={{ opacity: 0.65, paddingLeft: '3px' }}
+                onClick={(e) => handleCloseTab(e, t.id)}
+                title="Close browser tab"
+              >
+                ×
+              </span>
             </div>
           );
         })}
@@ -1264,13 +1404,26 @@ export default function BrowserPane({
           type="button"
           className="fav-chip"
           style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-          onClick={handleNewTab}
+          onClick={() => handleNewTab('about:blank')}
           disabled={!daemonRunning}
           title="Open new isolated browser tab"
         >
           <Icon name="plus" size={11} />
           <span>TAB</span>
         </button>
+        {tabs.length > 0 && (
+          <button
+            type="button"
+            className="fav-chip"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+            onClick={handleCloseAllTabs}
+            disabled={!daemonRunning}
+            title="Close all open browser tabs"
+          >
+            <Icon name="close" size={11} />
+            <span>CLOSE ALL</span>
+          </button>
+        )}
       </div>
 
       {/* 1-Click Human Login / 2FA Takeover & Resume Banner (#275, aim-browser#15) */}
@@ -1597,6 +1750,31 @@ export default function BrowserPane({
                 </div>
               </>
             )}
+          </div>
+        ) : tabs.length === 0 ? (
+          <div className="browser-offline-placeholder" style={{ margin: 'auto', textAlign: 'center', padding: '24px' }}>
+            <p style={{ margin: '0 0 12px 0', color: 'var(--text-secondary)', fontSize: '12.5px', fontFamily: 'var(--font-mono)' }}>
+              No tabs open on :9222. Open a new tab, pick a favorite, or click QUIT to shut down Chrome completely.
+            </p>
+            <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="neon-cta-btn"
+                onClick={() => handleNewTab('https://www.google.com')}
+              >
+                <Icon name="plus" size={14} />
+                <span>NEW TAB</span>
+              </button>
+              <button
+                type="button"
+                className="subbar-util-btn"
+                disabled={stoppingDaemon}
+                onClick={handleStopBrowser}
+              >
+                <Icon name="power" size={13} />
+                <span>QUIT BROWSER (:9222)</span>
+              </button>
+            </div>
           </div>
         ) : (
           <div className="browser-canvas-wrap" style={{ flex: 1, minHeight: 0, position: 'relative' }}>
