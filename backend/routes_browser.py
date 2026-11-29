@@ -103,6 +103,28 @@ def _get_downloads_dir() -> str:
     return path
 
 
+def _get_uploads_dir() -> str:
+    custom = (os.environ.get("AIM_BROWSER_UPLOAD_DIR") or "").strip()
+    path = os.path.abspath(custom) if custom else os.path.join(HOME_DIR, ".cache", "aim-connect", "browser-uploads")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def _validate_allowed_chooser_file(raw_path: str) -> str:
+    """Ensure DOM.setFileInputFiles can only attach staged uploads, browser downloads, or saved shots (#330)."""
+    candidate = os.path.realpath((raw_path or "").strip())
+    if not candidate or not os.path.isfile(candidate):
+        raise ValueError("Selected upload file does not exist")
+    allowed_roots = [
+        os.path.realpath(_get_uploads_dir()),
+        os.path.realpath(_get_downloads_dir()),
+        os.path.realpath(_get_shots_dir()),
+    ]
+    if not any(candidate == root or candidate.startswith(root + os.sep) for root in allowed_roots):
+        raise ValueError("Selected path is outside sanctioned browser upload/download directories")
+    return candidate
+
+
 def _extract_png_dims(png_bytes: bytes) -> tuple[int, int]:
     if len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n":
         try:
@@ -1558,6 +1580,52 @@ async def clear_browser_lease_human_hold(lease: str):
 
 MAX_FULL_PAGE_HEIGHT = 12000
 MAX_SAVED_SHOT_BYTES = 25 * 1024 * 1024
+MAX_STAGED_UPLOAD_BYTES = 50 * 1024 * 1024
+
+
+class UploadStagingRequest(BaseModel):
+    filename: str
+    data_base64: str
+
+
+@router.post("/api/browser/upload-staging", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def stage_browser_upload_file(req: UploadStagingRequest):
+    """Stage a client-selected file into 0600 browser-uploads/ for <input type=file> choosers (#330)."""
+    base_name = os.path.basename((req.filename or "").strip())
+    safe_stem = re.sub(r"[^a-zA-Z0-9._-]", "_", base_name).strip("._") or "upload.bin"
+    raw_b64 = (req.data_base64 or "").strip()
+    if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1].strip()
+    if not raw_b64:
+        raise HTTPException(status_code=400, detail="Empty upload payload")
+
+    try:
+        file_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 upload payload")
+
+    if len(file_bytes) > MAX_STAGED_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Upload exceeds 50 MB staging limit")
+
+    out_name = f"{int(time.time() * 1000)}-{safe_stem[:80]}"
+    out_dir = _get_uploads_dir()
+    full_path = os.path.join(out_dir, out_name)
+    fd = os.open(full_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, file_bytes)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(full_path, 0o600)
+    except OSError:
+        pass
+    return {
+        "filename": out_name,
+        "original_name": base_name or safe_stem,
+        "path": full_path,
+        "bytes": len(file_bytes),
+        "size": _format_file_size(len(file_bytes)),
+    }
 
 
 class BrowserScreenshotRequest(BaseModel):
@@ -1896,6 +1964,14 @@ class _CdpPageBridge:
         self._reader_task = asyncio.create_task(self._reader_loop())
         await self.send_cmd("Page.enable")
         try:
+            await self.send_cmd("DOM.enable", {}, timeout=1.5)
+        except Exception:
+            pass
+        try:
+            await self.send_cmd("Page.setInterceptFileChooserDialog", {"enabled": True}, timeout=1.5)
+        except Exception:
+            pass
+        try:
             await self.send_cmd(
                 "Page.setDownloadBehavior",
                 {"behavior": "allow", "downloadPath": _get_downloads_dir()},
@@ -2021,6 +2097,35 @@ class _CdpPageBridge:
                                 }
                             )
                         )
+                elif method == "Page.javascriptDialogOpening":
+                    await self.client_ws.send_text(
+                        json.dumps(
+                            {
+                                "type": "js_dialog",
+                                "target_id": self.target_id,
+                                "dialog": {
+                                    "dialogType": str(params.get("type") or "alert"),
+                                    "message": str(params.get("message") or "")[:500],
+                                    "defaultPrompt": str(params.get("defaultPrompt") or "")[:240],
+                                },
+                            }
+                        )
+                    )
+                elif method == "Page.javascriptDialogClosed":
+                    await self.client_ws.send_text(
+                        json.dumps({"type": "js_dialog_closed", "target_id": self.target_id})
+                    )
+                elif method == "Page.fileChooserOpened":
+                    await self.client_ws.send_text(
+                        json.dumps(
+                            {
+                                "type": "file_chooser",
+                                "target_id": self.target_id,
+                                "mode": str(params.get("mode") or "selectSingle"),
+                                "backend_node_id": params.get("backendNodeId"),
+                            }
+                        )
+                    )
         except asyncio.CancelledError:
             pass
         except Exception as exc:
@@ -2293,6 +2398,65 @@ async def browser_viewport_ws(websocket: WebSocket):
                 text = str(msg.get("text") or "")
                 if text:
                     await bridge.send_cmd("Input.insertText", {"text": text})
+            elif mtype == "handle_dialog":
+                dlg_params: dict[str, Any] = {"accept": bool(msg.get("accept", True))}
+                if "promptText" in msg and msg.get("promptText") is not None:
+                    dlg_params["promptText"] = str(msg["promptText"])
+                try:
+                    await bridge.send_cmd("Page.handleJavaScriptDialog", dlg_params)
+                except Exception as exc:
+                    await websocket.send_text(json.dumps({"type": "error", "message": f"Dialog handle failed: {exc}"}))
+                await websocket.send_text(json.dumps({"type": "js_dialog_closed", "target_id": bridge.target_id}))
+            elif mtype == "set_file_chooser":
+                backend_node_id = int(msg.get("backend_node_id") or 0)
+                raw_files = msg.get("files") if isinstance(msg.get("files"), list) else []
+                try:
+                    valid_files = [_validate_allowed_chooser_file(str(p)) for p in raw_files[:20]]
+                    if backend_node_id <= 0 or not valid_files:
+                        raise ValueError("Missing backend_node_id or valid staged file paths")
+                    await bridge.send_cmd(
+                        "DOM.setFileInputFiles",
+                        {"files": valid_files, "backendNodeId": backend_node_id},
+                    )
+                    await websocket.send_text(
+                        json.dumps(
+                            {
+                                "type": "file_chooser_resolved",
+                                "target_id": bridge.target_id,
+                                "count": len(valid_files),
+                            }
+                        )
+                    )
+                except Exception as exc:
+                    await websocket.send_text(json.dumps({"type": "error", "message": f"File upload failed: {exc}"}))
+            elif mtype == "copy_selection":
+                try:
+                    eval_res = await bridge.send_cmd(
+                        "Runtime.evaluate",
+                        {
+                            "expression": (
+                                "(() => {"
+                                " const s = window.getSelection ? String(window.getSelection()) : '';"
+                                " if (s) return s;"
+                                " const el = document.activeElement;"
+                                " if (el && typeof el.value === 'string' && typeof el.selectionStart === 'number') {"
+                                "   return el.value.slice(el.selectionStart, el.selectionEnd || el.selectionStart);"
+                                " }"
+                                " return '';"
+                                "})()"
+                            ),
+                            "returnByValue": True,
+                        },
+                        timeout=2.5,
+                    )
+                    copied = str(((eval_res.get("result") or {}).get("value")) or "")
+                    await websocket.send_text(
+                        json.dumps({"type": "clipboard_copied", "target_id": bridge.target_id, "text": copied})
+                    )
+                except Exception:
+                    await websocket.send_text(
+                        json.dumps({"type": "clipboard_copied", "target_id": bridge.target_id, "text": ""})
+                    )
     except WebSocketDisconnect:
         pass
     except Exception as exc:

@@ -198,6 +198,17 @@ export function resolveBrowserKeyAction(event = {}) {
     return { action: 'allow_paste' };
   }
 
+  // Trigger bidirectional copy-out on Ctrl+C / Cmd+C so remote selection copies to client clipboard (#330)
+  if ((ctrlKey || metaKey) && !altKey && !shiftKey && key.toLowerCase() === 'c') {
+    return {
+      action: 'copy_selection',
+      key,
+      code,
+      windowsVirtualKeyCode: resolveWindowsVirtualKeyCode({ key, code }),
+      modifiers: (ctrlKey ? 2 : 0) | (metaKey ? 4 : 0),
+    };
+  }
+
   const modifiers = (altKey ? 1 : 0) | (ctrlKey ? 2 : 0) | (metaKey ? 4 : 0) | (shiftKey ? 8 : 0);
   const vk = resolveWindowsVirtualKeyCode({ key, code });
   const isSingleCodePoint = Array.from(key).length === 1;

@@ -53,6 +53,10 @@ export default function BrowserPane({
   const [editingFavItem, setEditingFavItem] = useState(null);
   const [draggingFavId, setDraggingFavId] = useState('');
   const [dragOverFavKey, setDragOverFavKey] = useState('');
+  const [activeJsDialog, setActiveJsDialog] = useState(null);
+  const [dialogPromptInput, setDialogPromptInput] = useState('');
+  const [pendingFileChooser, setPendingFileChooser] = useState(null);
+  const [uploadingChooserFiles, setUploadingChooserFiles] = useState(false);
 
   const canvasRef = useRef(null);
   const stageRef = useRef(null);
@@ -203,6 +207,32 @@ export default function BrowserPane({
             showHud(msg.hud);
           } else if (msg.type === 'leases_updated') {
             refreshStatus();
+          } else if (msg.type === 'js_dialog' && msg.dialog) {
+            if (!msg.target_id || msg.target_id === activeTargetRef.current) {
+              setActiveJsDialog(msg.dialog);
+              setDialogPromptInput(msg.dialog.defaultPrompt || '');
+            }
+          } else if (msg.type === 'js_dialog_closed') {
+            setActiveJsDialog(null);
+            setDialogPromptInput('');
+          } else if (msg.type === 'file_chooser') {
+            if (!msg.target_id || msg.target_id === activeTargetRef.current) {
+              setPendingFileChooser({
+                mode: msg.mode || 'selectSingle',
+                backend_node_id: msg.backend_node_id,
+              });
+              fetchDownloads();
+            }
+          } else if (msg.type === 'file_chooser_resolved') {
+            setPendingFileChooser(null);
+            setStatusMsg(`Attached ${msg.count || 1} file(s) to browser upload.`);
+            setTimeout(() => setStatusMsg(''), 2200);
+          } else if (msg.type === 'clipboard_copied') {
+            if (msg.text && navigator.clipboard?.writeText) {
+              navigator.clipboard.writeText(msg.text).catch(() => {});
+              setStatusMsg(`Copied ${msg.text.length} char(s) to clipboard.`);
+              setTimeout(() => setStatusMsg(''), 1800);
+            }
           } else if (msg.type === 'error') {
             setStatusMsg(msg.message || 'Browser error');
           } else if (msg.type === 'frame' && msg.data) {
@@ -251,6 +281,8 @@ export default function BrowserPane({
   const handleSelectTab = useCallback(
     (tab, opts = {}) => {
       if (!tab?.id) return;
+      setActiveJsDialog(null);
+      setPendingFileChooser(null);
       setActiveTargetId(tab.id);
       activeTargetRef.current = tab.id;
       setAddressInput(tab.url || '');
@@ -611,6 +643,26 @@ export default function BrowserPane({
     if (resolved.action === 'ignore') {
       return;
     }
+    if (resolved.action === 'copy_selection') {
+      sendWs({
+        type: 'key',
+        eventType: 'keyDown',
+        key: resolved.key,
+        code: resolved.code,
+        windowsVirtualKeyCode: resolved.windowsVirtualKeyCode,
+        modifiers: resolved.modifiers,
+      });
+      sendWs({
+        type: 'key',
+        eventType: 'keyUp',
+        key: resolved.key,
+        code: resolved.code,
+        windowsVirtualKeyCode: resolved.windowsVirtualKeyCode,
+        modifiers: resolved.modifiers,
+      });
+      sendWs({ type: 'copy_selection' });
+      return;
+    }
     if (resolved.action === 'insert_text') {
       sendWs({ type: 'insert_text', text: resolved.text });
       return;
@@ -649,6 +701,62 @@ export default function BrowserPane({
     if (!quickText) return;
     sendWs({ type: 'insert_text', text: quickText });
     setQuickText('');
+  };
+
+  const handleResolveJsDialog = (accept) => {
+    const payload = { type: 'handle_dialog', accept: Boolean(accept) };
+    if (activeJsDialog?.dialogType === 'prompt') {
+      payload.promptText = dialogPromptInput;
+    }
+    sendWs(payload);
+    setActiveJsDialog(null);
+    setDialogPromptInput('');
+  };
+
+  const handleDeviceFilesChosen = async (ev) => {
+    const fileList = Array.from(ev.target.files || []);
+    if (!fileList.length || !pendingFileChooser?.backend_node_id) return;
+    setUploadingChooserFiles(true);
+    try {
+      const stagedPaths = [];
+      for (const file of fileList) {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('Failed to read selected file'));
+          reader.readAsDataURL(file);
+        });
+        const res = await fetch('/api/browser/upload-staging', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ filename: file.name, data_base64: dataUrl }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data?.path) {
+          throw new Error(data?.detail || 'Upload staging failed');
+        }
+        stagedPaths.push(data.path);
+      }
+      sendWs({
+        type: 'set_file_chooser',
+        backend_node_id: pendingFileChooser.backend_node_id,
+        files: stagedPaths,
+      });
+    } catch (err) {
+      setStatusMsg(`Upload failed: ${err.message}`);
+    } finally {
+      setUploadingChooserFiles(false);
+      ev.target.value = '';
+    }
+  };
+
+  const handleChooseExistingDownloadForUpload = (dlPath) => {
+    if (!dlPath || !pendingFileChooser?.backend_node_id) return;
+    sendWs({
+      type: 'set_file_chooser',
+      backend_node_id: pendingFileChooser.backend_node_id,
+      files: [dlPath],
+    });
   };
 
   const normalizeComparableUrl = (raw) => {
@@ -2047,6 +2155,109 @@ export default function BrowserPane({
               ))
             )}
           </div>
+        </div>
+      )}
+
+      {/* Event-Driven JS alert/confirm/prompt Unblocker (#330 — Zero Permanent Clutter) */}
+      {activeJsDialog && daemonRunning && (
+        <div className="browser-human-gate-banner" role="alert">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0, flex: '1 1 240px' }}>
+            <Icon name="alert" size={13} />
+            <span style={{ fontWeight: 700, letterSpacing: '0.05em' }}>
+              PAGE {(activeJsDialog.dialogType || 'ALERT').toUpperCase()}:
+            </span>
+            <span style={{ color: 'var(--text-primary)', overflowWrap: 'anywhere' }}>
+              {activeJsDialog.message || '(empty dialog)'}
+            </span>
+          </div>
+          <div className="browser-human-gate-actions">
+            {activeJsDialog.dialogType === 'prompt' && (
+              <input
+                type="text"
+                className="cp-url-input"
+                style={{ width: '180px' }}
+                value={dialogPromptInput}
+                onChange={(e) => setDialogPromptInput(e.target.value)}
+                placeholder="Prompt response..."
+                autoFocus
+              />
+            )}
+            <button
+              type="button"
+              className="browser-resume-cta"
+              onClick={() => handleResolveJsDialog(true)}
+            >
+              <Icon name="check" size={12} />
+              <span>OK / ACCEPT</span>
+            </button>
+            {activeJsDialog.dialogType !== 'alert' && (
+              <button
+                type="button"
+                className="fav-chip"
+                onClick={() => handleResolveJsDialog(false)}
+              >
+                CANCEL
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Event-Driven <input type="file"> Upload Intercept Bar (#330 — Zero Permanent Clutter) */}
+      {pendingFileChooser && daemonRunning && (
+        <div className="cp-fav-folder-tray" role="region" aria-label="Browser File Upload">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontFamily: 'var(--font-mono)', fontSize: '10.5px', fontWeight: 700, color: 'var(--accent)' }}>
+              <Icon name="upload" size={12} />
+              <span>
+                PAGE REQUESTED FILE UPLOAD ({pendingFileChooser.mode === 'selectMultiple' ? 'MULTIPLE' : 'SINGLE'})
+              </span>
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+              <label
+                className="subbar-util-btn active"
+                style={{ cursor: uploadingChooserFiles ? 'wait' : 'pointer', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+              >
+                <Icon name="upload" size={12} />
+                <span>{uploadingChooserFiles ? 'UPLOADING...' : 'CHOOSE FROM DEVICE'}</span>
+                <input
+                  type="file"
+                  multiple={pendingFileChooser.mode === 'selectMultiple'}
+                  disabled={uploadingChooserFiles}
+                  onChange={handleDeviceFilesChosen}
+                  style={{ display: 'none' }}
+                />
+              </label>
+              <button
+                type="button"
+                className="fav-chip"
+                onClick={() => setPendingFileChooser(null)}
+              >
+                CANCEL
+              </button>
+            </div>
+          </div>
+          {downloads.filter((d) => d.status === 'done').length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--text-muted)' }}>
+                Or attach recent server download:
+              </span>
+              {downloads
+                .filter((d) => d.status === 'done')
+                .slice(0, 5)
+                .map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    className="fav-chip"
+                    onClick={() => handleChooseExistingDownloadForUpload(d.path)}
+                    title={`Attach ${d.name} (${d.size})`}
+                  >
+                    {d.name}
+                  </button>
+                ))}
+            </div>
+          )}
         </div>
       )}
 
