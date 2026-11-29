@@ -6,6 +6,11 @@ import {
   resolveHudForTarget,
 } from '../browserHudUtils';
 import { resolveBrowserKeyAction } from '../browserKeyUtils';
+import {
+  isReopenClosedTabShortcut,
+  popRecentlyClosedTab,
+  pushRecentlyClosedTab,
+} from '../browserTabHistoryUtils';
 import Icon from './Icons';
 
 export default function BrowserPane({
@@ -62,6 +67,8 @@ export default function BrowserPane({
   const [consoleErrors, setConsoleErrors] = useState([]);
   const [failedRequests, setFailedRequests] = useState([]);
   const [showErrorsPopover, setShowErrorsPopover] = useState(false);
+  const [recentlyClosedTabs, setRecentlyClosedTabs] = useState([]);
+  const recentlyClosedRef = useRef([]);
 
   const canvasRef = useRef(null);
   const stageRef = useRef(null);
@@ -489,8 +496,18 @@ export default function BrowserPane({
     activeTargetRef.current = '';
   };
 
+  const recordClosedTab = useCallback((closedTab) => {
+    setRecentlyClosedTabs((prev) => {
+      const next = pushRecentlyClosedTab(prev, closedTab);
+      recentlyClosedRef.current = next;
+      return next;
+    });
+  }, []);
+
   const handleCloseTab = async (e, tabId) => {
     e.stopPropagation();
+    const closingObj = tabs.find((t) => t.id === tabId);
+    if (closingObj) recordClosedTab(closingObj);
     closingIdsRef.current.add(tabId);
     const closedIdx = tabs.findIndex((t) => t.id === tabId);
     const optimisticRemaining = tabs.filter((t) => t.id !== tabId);
@@ -530,6 +547,7 @@ export default function BrowserPane({
 
   const handleCloseAllTabs = async () => {
     if (tabs.length === 0) return;
+    tabs.forEach((t) => recordClosedTab(t));
     const prevIds = tabs.map((t) => t.id);
     prevIds.forEach((id) => closingIdsRef.current.add(id));
     setTabs([]);
@@ -551,6 +569,85 @@ export default function BrowserPane({
         prevIds.forEach((id) => closingIdsRef.current.delete(id));
       }, 4000);
     }
+  };
+
+  const handleReopenClosedTab = useCallback(async () => {
+    const { reopened, nextStack } = popRecentlyClosedTab(recentlyClosedRef.current);
+    if (!reopened?.url) return;
+    recentlyClosedRef.current = nextStack;
+    setRecentlyClosedTabs(nextStack);
+    if (!daemonRunning) {
+      setStartingDaemon(true);
+      try {
+        const res = await fetch('/api/browser/start', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ mode: 'auto', url: reopened.url }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          setDaemonRunning(true);
+          setTabs(data.tabs || []);
+          const tid = data.tabs?.[0]?.id || '';
+          setActiveTargetId(tid);
+          connectScreencast(tid);
+        }
+      } finally {
+        setStartingDaemon(false);
+      }
+      return;
+    }
+    await handleNewTab(reopened.url);
+  }, [connectScreencast, daemonRunning]);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const onKeyDown = (ev) => {
+      if (isReopenClosedTabShortcut(ev) && recentlyClosedRef.current.length > 0) {
+        ev.preventDefault();
+        handleReopenClosedTab();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, handleReopenClosedTab]);
+
+  const handleOpenAllInFolder = async (folderBookmarks) => {
+    const valid = (folderBookmarks || []).filter((b) => b?.url);
+    if (valid.length === 0) return;
+    setOpenFolderId('');
+    const [first, ...rest] = valid;
+    if (!daemonRunning) {
+      setStartingDaemon(true);
+      try {
+        const res = await fetch('/api/browser/start', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ mode: 'auto', url: first.url }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          setDaemonRunning(true);
+          const tid = data.tabs?.[0]?.id || '';
+          setActiveTargetId(tid);
+          connectScreencast(tid);
+        }
+      } finally {
+        setStartingDaemon(false);
+      }
+    } else {
+      await handleNewTab(first.url);
+    }
+    for (const bm of rest) {
+      try {
+        await fetch('/api/browser/tabs', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ url: bm.url, lease: '', background: true }),
+        });
+      } catch {}
+    }
+    await refreshStatus();
   };
 
   const handleStopBrowser = async () => {
@@ -1850,6 +1947,18 @@ export default function BrowserPane({
             <span>CLOSE ALL</span>
           </button>
         )}
+        {recentlyClosedTabs.length > 0 && (
+          <button
+            type="button"
+            className="fav-chip"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+            onClick={handleReopenClosedTab}
+            title={`Reopen recently closed tab (${recentlyClosedTabs[0].title || recentlyClosedTabs[0].url}) · Ctrl+Shift+T`}
+          >
+            <Icon name="history" size={11} />
+            <span>REOPEN</span>
+          </button>
+        )}
       </div>
 
       {/* 1-Click Human Login / 2FA Takeover & Resume Banner (#275, aim-browser#15) */}
@@ -2231,7 +2340,17 @@ export default function BrowserPane({
               <Icon name="folder" size={12} />
               <span>{activeOpenFolder.title.toUpperCase()}</span>
             </span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+              {openFolderBookmarks.length > 0 && (
+                <button
+                  type="button"
+                  className="subbar-util-btn active"
+                  onClick={() => handleOpenAllInFolder(openFolderBookmarks)}
+                  title="Open every bookmark in this folder as browser tabs"
+                >
+                  OPEN ALL ({openFolderBookmarks.length})
+                </button>
+              )}
               <button
                 type="button"
                 className="fav-chip"
