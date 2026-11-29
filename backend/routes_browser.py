@@ -436,6 +436,20 @@ def _validate_cdp_ws_url(ws_url: str, expected_port: int) -> str:
     return f"ws://{CDP_LOOPBACK_HOST}:{expected_port}{parsed.path}"
 
 
+def _validate_cdp_browser_ws_url(ws_url: str, expected_port: int) -> str:
+    """Enforce strict loopback anti-SSRF invariant on browser-level CDP debugger URLs (#326)."""
+    parsed = urllib.parse.urlparse(ws_url or "")
+    if parsed.scheme != "ws":
+        raise ValueError("CDP WebSocket URL must use ws:// scheme")
+    if parsed.hostname not in ("127.0.0.1", "localhost"):
+        raise ValueError("CDP WebSocket host must be loopback")
+    if parsed.port != expected_port:
+        raise ValueError(f"CDP WebSocket port mismatch ({parsed.port} != {expected_port})")
+    if not parsed.path.startswith("/devtools/browser/"):
+        raise ValueError("CDP WebSocket path must start with /devtools/browser/")
+    return f"ws://{CDP_LOOPBACK_HOST}:{expected_port}{parsed.path}"
+
+
 def _cdp_http_text_sync(path: str, method: str = "GET", timeout: float = 2.0) -> str:
     port = _get_cdp_port()
     url = f"http://{CDP_LOOPBACK_HOST}:{port}{path}"
@@ -603,6 +617,7 @@ class OpenTabRequest(BaseModel):
     lease: str = ""
     actor: str = ""
     session: str = ""
+    background: bool | None = None
 
 
 class FavoriteRequest(BaseModel):
@@ -696,6 +711,10 @@ async def start_browser_daemon(req: BrowserStartRequest | None = None):
     args = [
         binary,
         "--disable-dev-shm-usage",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
         f"--remote-debugging-address={CDP_LOOPBACK_HOST}",
         f"--remote-debugging-port={port}",
         f"--user-data-dir={profile_dir}",
@@ -731,9 +750,52 @@ async def start_browser_daemon(req: BrowserStartRequest | None = None):
     raise HTTPException(status_code=504, detail=f"Chromium CDP did not start on {CDP_LOOPBACK_HOST}:{port}")
 
 
+async def _cdp_open_tab(clean_url: str, background: bool = False) -> dict:
+    """Create a CDP page tab, using Target.createTarget(background=True) when isolating background agent leases (#326)."""
+    port = _get_cdp_port()
+    if background:
+        try:
+            ver = await _cdp_http_json("/json/version", timeout=1.5)
+            raw_bws = (ver or {}).get("webSocketDebuggerUrl") or ""
+            if raw_bws:
+                bws_url = _validate_cdp_browser_ws_url(raw_bws, port)
+                async with websockets.connect(bws_url, max_size=4 * 1024 * 1024) as bws:
+                    await bws.send(
+                        json.dumps(
+                            {
+                                "id": 1,
+                                "method": "Target.createTarget",
+                                "params": {"url": clean_url, "background": True},
+                            }
+                        )
+                    )
+                    while True:
+                        raw_msg = await asyncio.wait_for(bws.recv(), timeout=3.0)
+                        parsed = json.loads(raw_msg)
+                        if parsed.get("id") == 1:
+                            tid = ((parsed.get("result") or {}).get("targetId") or "").strip()
+                            if tid:
+                                return {
+                                    "id": tid,
+                                    "type": "page",
+                                    "title": "",
+                                    "url": clean_url,
+                                    "webSocketDebuggerUrl": f"ws://{CDP_LOOPBACK_HOST}:{port}/devtools/page/{tid}",
+                                }
+                            break
+        except Exception:
+            pass
+
+    encoded = urllib.parse.quote(clean_url, safe="")
+    try:
+        return await _cdp_http_json(f"/json/new?{encoded}", method="PUT", timeout=3.0)
+    except Exception:
+        return await _cdp_http_json(f"/json/new?{encoded}", method="GET", timeout=3.0)
+
+
 @router.post("/api/browser/tabs", dependencies=[Depends(verify_token), Depends(require_admin)])
 async def open_browser_tab(req: OpenTabRequest):
-    """Open a new CDP page tab and optionally bind a named lease (#240)."""
+    """Open a new CDP page tab and optionally bind a named lease (#240, #326)."""
     try:
         clean_url = _normalize_nav_url(req.url)
     except ValueError as exc:
@@ -743,14 +805,11 @@ async def open_browser_tab(req: OpenTabRequest):
     if lease and not LEASE_NAME_RE.match(lease):
         raise HTTPException(status_code=400, detail="Invalid lease name")
 
-    encoded = urllib.parse.quote(clean_url, safe="")
+    use_background = req.background if req.background is not None else bool(lease)
     try:
-        created = await _cdp_http_json(f"/json/new?{encoded}", method="PUT", timeout=3.0)
-    except Exception:
-        try:
-            created = await _cdp_http_json(f"/json/new?{encoded}", method="GET", timeout=3.0)
-        except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"CDP daemon unreachable: {exc}")
+        created = await _cdp_open_tab(clean_url, background=use_background)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"CDP daemon unreachable: {exc}")
 
     tid = created.get("id", "")
     if lease and tid:
@@ -1186,6 +1245,18 @@ class _CdpPageBridge:
                 {"behavior": "allow", "downloadPath": _get_downloads_dir()},
                 timeout=1.5,
             )
+        except Exception:
+            pass
+        try:
+            win = await self.send_cmd("Browser.getWindowForTarget", {}, timeout=1.5)
+            wid = win.get("windowId")
+            wstate = (win.get("bounds") or {}).get("windowState")
+            if wid is not None and wstate == "minimized":
+                await self.send_cmd(
+                    "Browser.setWindowBounds",
+                    {"windowId": wid, "bounds": {"windowState": "normal"}},
+                    timeout=1.5,
+                )
         except Exception:
             pass
         try:

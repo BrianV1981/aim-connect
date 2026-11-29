@@ -51,6 +51,7 @@ export default function BrowserPane({
   const hudTimerRef = useRef(null);
   const lastMoveSentRef = useRef(0);
   const touchLastYRef = useRef(null);
+  const urlInputFocusedRef = useRef(false);
   const lastAutoSyncedSessionRef = useRef('');
   const preferredTargetIdRef = useRef(preferredTargetId);
   const activeSessionPropRef = useRef(activeSession);
@@ -118,7 +119,9 @@ export default function BrowserPane({
         if (found.id !== cur) {
           setActiveTargetId(found.id);
         }
-        setAddressInput((prev) => prev || found.url || '');
+        if (!urlInputFocusedRef.current) {
+          setAddressInput((prev) => (found.id !== cur ? found.url || '' : prev || found.url || ''));
+        }
       }
       return data;
     } catch {
@@ -175,7 +178,7 @@ export default function BrowserPane({
             setStatusMsg('Browser daemon stopped — tap Launch Browser to start.');
           } else if (msg.type === 'navigated') {
             if (!msg.target_id || msg.target_id === activeTargetRef.current) {
-              if (msg.url) setAddressInput(msg.url);
+              if (msg.url && !urlInputFocusedRef.current) setAddressInput(msg.url);
             }
             refreshStatus();
           } else if (msg.type === 'hud' && msg.hud) {
@@ -428,6 +431,7 @@ export default function BrowserPane({
 
   const handleNavigateSubmit = (e) => {
     e.preventDefault();
+    urlInputFocusedRef.current = false;
     if (!addressInput.trim()) return;
     if (!daemonRunning) {
       handleStartBrowser();
@@ -1217,6 +1221,12 @@ export default function BrowserPane({
           className="cp-url-input"
           placeholder="https://... or localhost:5173"
           value={addressInput}
+          onFocus={() => {
+            urlInputFocusedRef.current = true;
+          }}
+          onBlur={() => {
+            urlInputFocusedRef.current = false;
+          }}
           onChange={(e) => setAddressInput(e.target.value)}
         />
         <button
