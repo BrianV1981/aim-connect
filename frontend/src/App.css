@@ -4200,6 +4200,20 @@ mark.find-hit-mark.active-hit {
   flex-shrink: 0;
 }
 
+.cp-fav-bar.is-drag-over {
+  background: rgba(var(--accent-rgb), 0.08);
+}
+
+.cp-fav-folder-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.35);
+  background: rgba(var(--accent-rgb), 0.05);
+  flex-shrink: 0;
+}
+
 .fav-chip {
   height: 22px;
   padding: 0 8px;

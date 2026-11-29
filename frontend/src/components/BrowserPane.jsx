@@ -47,6 +47,12 @@ export default function BrowserPane({
   const [draggingTabId, setDraggingTabId] = useState('');
   const [dragOverTabId, setDragOverTabId] = useState('');
   const [stoppingDaemon, setStoppingDaemon] = useState(false);
+  const [openFolderId, setOpenFolderId] = useState('');
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [newFolderTitle, setNewFolderTitle] = useState('');
+  const [editingFavItem, setEditingFavItem] = useState(null);
+  const [draggingFavId, setDraggingFavId] = useState('');
+  const [dragOverFavKey, setDragOverFavKey] = useState('');
 
   const canvasRef = useRef(null);
   const stageRef = useRef(null);
@@ -659,16 +665,25 @@ export default function BrowserPane({
   const activeTabObj = tabs.find((t) => t.id === activeTargetId) || null;
   const candidateUrl = (addressInput || activeTabObj?.url || '').trim();
   const normCandidate = normalizeComparableUrl(candidateUrl);
+  const favoriteFolders = favorites.filter((f) => f.type === 'folder');
+  const rootFavorites = favorites.filter((f) => !f.folderId);
+  const activeOpenFolder = openFolderId
+    ? favoriteFolders.find((f) => f.id === openFolderId) || null
+    : null;
+  const openFolderBookmarks = activeOpenFolder
+    ? favorites.filter((f) => f.type !== 'folder' && f.folderId === activeOpenFolder.id)
+    : [];
   const matchedFavorite = normCandidate
-    ? favorites.find((f) => normalizeComparableUrl(f.url) === normCandidate) || null
+    ? favorites.find((f) => f.type !== 'folder' && normalizeComparableUrl(f.url) === normCandidate) || null
     : null;
 
-  const handleToggleFavorite = async () => {
+  const handleToggleFavorite = async (targetFolderId = '') => {
     if (!normCandidate) return;
     try {
-      if (matchedFavorite) {
+      if (matchedFavorite && !targetFolderId) {
         const res = await fetch(`/api/browser/favorites/${encodeURIComponent(matchedFavorite.id)}`, {
           method: 'DELETE',
+          headers: authHeaders(),
         });
         if (res.ok) {
           const data = await res.json();
@@ -677,10 +692,11 @@ export default function BrowserPane({
       } else {
         const res = await fetch('/api/browser/favorites', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders(),
           body: JSON.stringify({
             url: candidateUrl,
             title: activeTabObj?.title || '',
+            folderId: targetFolderId || '',
           }),
         });
         if (res.ok) {
@@ -692,16 +708,152 @@ export default function BrowserPane({
   };
 
   const handleDeleteFavoriteChip = async (e, favId) => {
-    e.stopPropagation();
+    e?.stopPropagation?.();
     try {
       const res = await fetch(`/api/browser/favorites/${encodeURIComponent(favId)}`, {
         method: 'DELETE',
+        headers: authHeaders(),
       });
       if (res.ok) {
         const data = await res.json();
         setFavorites(data.favorites || []);
+        if (openFolderId === favId) setOpenFolderId('');
+        if (editingFavItem?.id === favId) setEditingFavItem(null);
       }
     } catch {}
+  };
+
+  const handleCreateFavoriteFolder = async (e) => {
+    e.preventDefault();
+    const clean = newFolderTitle.trim();
+    if (!clean) return;
+    try {
+      const res = await fetch('/api/browser/favorites/folders', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ title: clean }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setFavorites(data.favorites || []);
+        setNewFolderTitle('');
+        setCreatingFolder(false);
+        if (data.folder?.id) setOpenFolderId(data.folder.id);
+      }
+    } catch {}
+  };
+
+  const startEditingFavItem = (e, item) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setEditingFavItem({
+      id: item.id,
+      type: item.type === 'folder' ? 'folder' : 'link',
+      title: item.title || '',
+      url: item.url || '',
+      folderId: item.folderId || '',
+    });
+  };
+
+  const handleSaveEditedFavItem = async (e) => {
+    e.preventDefault();
+    if (!editingFavItem?.id || !editingFavItem.title.trim()) return;
+    const payload = { title: editingFavItem.title.trim() };
+    if (editingFavItem.type !== 'folder') {
+      payload.url = editingFavItem.url.trim();
+      payload.folderId = editingFavItem.folderId || '';
+    }
+    try {
+      const res = await fetch(`/api/browser/favorites/${encodeURIComponent(editingFavItem.id)}`, {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setFavorites(data.favorites || []);
+        setEditingFavItem(null);
+      }
+    } catch {}
+  };
+
+  const persistFavoriteOrder = async (nextList) => {
+    setFavorites(nextList);
+    try {
+      const res = await fetch('/api/browser/favorites/order', {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify({ ids: nextList.map((f) => f.id) }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.favorites)) setFavorites(data.favorites);
+      }
+    } catch {}
+  };
+
+  const moveFavoriteToFolder = async (itemId, destFolderId) => {
+    try {
+      const res = await fetch(`/api/browser/favorites/${encodeURIComponent(itemId)}`, {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify({ folderId: destFolderId || '' }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.favorites)) setFavorites(data.favorites);
+      }
+    } catch {}
+  };
+
+  const handleFavoriteDropOnItem = async (e, targetItem) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const draggedId = draggingFavId || e.dataTransfer?.getData('text/aim-fav-id') || '';
+    setDraggingFavId('');
+    setDragOverFavKey('');
+    if (!draggedId || !targetItem?.id || draggedId === targetItem.id) return;
+
+    const draggedObj = favorites.find((f) => f.id === draggedId);
+    if (!draggedObj) return;
+
+    // Dropping a bookmark directly onto a Folder chip files it inside that folder!
+    if (targetItem.type === 'folder' && draggedObj.type !== 'folder') {
+      await moveFavoriteToFolder(draggedObj.id, targetItem.id);
+      setOpenFolderId(targetItem.id);
+      return;
+    }
+
+    // If dragged bookmark came from a different folder/root, align its folderId with targetItem first
+    const targetFolderId = targetItem.type === 'folder' ? '' : targetItem.folderId || '';
+    let working = [...favorites];
+    const fromIdx = working.findIndex((f) => f.id === draggedId);
+    const toIdx = working.findIndex((f) => f.id === targetItem.id);
+    if (fromIdx < 0 || toIdx < 0) return;
+
+    const [moved] = working.splice(fromIdx, 1);
+    const updatedMoved =
+      moved.type !== 'folder' && (moved.folderId || '') !== targetFolderId
+        ? { ...moved, folderId: targetFolderId }
+        : moved;
+    working.splice(toIdx, 0, updatedMoved);
+
+    if (moved.type !== 'folder' && (moved.folderId || '') !== targetFolderId) {
+      await moveFavoriteToFolder(moved.id, targetFolderId);
+    }
+    await persistFavoriteOrder(working);
+  };
+
+  const handleDropFavoriteToRootBar = async (e) => {
+    e.preventDefault();
+    const draggedId = draggingFavId || e.dataTransfer?.getData('text/aim-fav-id') || '';
+    setDraggingFavId('');
+    setDragOverFavKey('');
+    if (!draggedId) return;
+    const draggedObj = favorites.find((f) => f.id === draggedId);
+    if (draggedObj && draggedObj.type !== 'folder' && draggedObj.folderId) {
+      await moveFavoriteToFolder(draggedObj.id, '');
+    }
   };
 
   const handleOpenFavorite = async (fav, openInNewTab = false) => {
@@ -1555,7 +1707,7 @@ export default function BrowserPane({
             ...(matchedFavorite ? { color: '#eab308', borderColor: '#eab308' } : {}),
           }}
           disabled={!normCandidate}
-          onClick={handleToggleFavorite}
+          onClick={() => handleToggleFavorite('')}
           title={matchedFavorite ? 'Remove from Favorites' : 'Save URL to Favorites'}
         >
           <Icon name="star" size={12} />
@@ -1565,50 +1717,338 @@ export default function BrowserPane({
         </button>
       </form>
 
-      {/* Compact Persistent Favorites Bar (#250) */}
-      <div className="cp-fav-bar">
-        <span style={{ color: '#eab308', display: 'inline-flex' }}>
+      {/* Compact Persistent Favorites Bar with Folders, Rename & Drag-and-Drop (#250, #329) */}
+      <div
+        className={`cp-fav-bar ${dragOverFavKey === 'ROOT_BAR' ? 'is-drag-over' : ''}`}
+        onDragOver={(e) => {
+          if (!draggingFavId) return;
+          e.preventDefault();
+          setDragOverFavKey('ROOT_BAR');
+        }}
+        onDragLeave={() => {
+          if (dragOverFavKey === 'ROOT_BAR') setDragOverFavKey('');
+        }}
+        onDrop={handleDropFavoriteToRootBar}
+      >
+        <span
+          style={{ color: '#eab308', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+          title="Drop a folder bookmark here to move it back onto the main Favorites bar"
+        >
           <Icon name="star" size={12} />
         </span>
-        {favorites.length === 0 ? (
+
+        {rootFavorites.length === 0 && (
           <button
             type="button"
             className="fav-chip"
             disabled={!normCandidate}
-            onClick={handleToggleFavorite}
+            onClick={() => handleToggleFavorite('')}
             title="Bookmark the current URL for 1-click access on desktop & mobile"
           >
             + PIN CURRENT URL
           </button>
-        ) : (
-          favorites.map((fav) => (
+        )}
+
+        {rootFavorites.map((item) => {
+          const isFolder = item.type === 'folder';
+          const folderCount = isFolder
+            ? favorites.filter((x) => x.type !== 'folder' && x.folderId === item.id).length
+            : 0;
+          const isActiveChip = isFolder
+            ? openFolderId === item.id
+            : Boolean(normCandidate && normalizeComparableUrl(item.url) === normCandidate);
+
+          return (
             <span
-              key={fav.id}
-              className={`fav-chip ${
-                normCandidate && normalizeComparableUrl(fav.url) === normCandidate ? 'active' : ''
-              }`}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-              onClick={(e) => handleOpenFavorite(fav, e.ctrlKey || e.metaKey)}
-              onAuxClick={(e) => {
-                if (e.button === 1) {
-                  e.preventDefault();
-                  handleOpenFavorite(fav, true);
+              key={item.id}
+              draggable
+              onDragStart={(e) => {
+                e.stopPropagation();
+                setDraggingFavId(item.id);
+                if (e.dataTransfer) {
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/aim-fav-id', item.id);
                 }
               }}
-              title={`${fav.title}\n${fav.url}\n(Click to open · Ctrl/Cmd/Middle-click for new tab)`}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (dragOverFavKey !== item.id) setDragOverFavKey(item.id);
+              }}
+              onDragLeave={(e) => {
+                e.stopPropagation();
+                if (dragOverFavKey === item.id) setDragOverFavKey('');
+              }}
+              onDrop={(e) => handleFavoriteDropOnItem(e, item)}
+              onDragEnd={() => {
+                setDraggingFavId('');
+                setDragOverFavKey('');
+              }}
+              onContextMenu={(e) => startEditingFavItem(e, item)}
+              className={`fav-chip ${isActiveChip ? 'active' : ''} ${
+                draggingFavId === item.id ? 'is-dragging' : ''
+              } ${dragOverFavKey === item.id && draggingFavId !== item.id ? 'is-drag-over' : ''}`}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+              onClick={(e) => {
+                if (isFolder) {
+                  setOpenFolderId((prev) => (prev === item.id ? '' : item.id));
+                } else {
+                  setOpenFolderId('');
+                  handleOpenFavorite(item, e.ctrlKey || e.metaKey);
+                }
+              }}
+              onAuxClick={(e) => {
+                if (!isFolder && e.button === 1) {
+                  e.preventDefault();
+                  handleOpenFavorite(item, true);
+                }
+              }}
+              title={
+                isFolder
+                  ? `Folder: ${item.title} (${folderCount})\nClick to open · Drag bookmarks here to file into folder · Right-click or ✎ to rename`
+                  : `${item.title}\n${item.url}\nClick to open · Drag to reorder or drop onto a folder · Right-click or ✎ to rename`
+              }
             >
-              <span>{fav.title}</span>
+              {isFolder && <Icon name="folder" size={11} />}
+              <span>{isFolder ? `${item.title} (${folderCount})` : item.title}</span>
+              {isFolder && <Icon name={openFolderId === item.id ? 'chevronDown' : 'chevronRight'} size={10} />}
+              <span
+                style={{ opacity: 0.6 }}
+                onClick={(e) => startEditingFavItem(e, item)}
+                title={isFolder ? 'Rename folder' : 'Rename / edit favorite or move folder'}
+              >
+                ✎
+              </span>
               <span
                 style={{ opacity: 0.55 }}
-                onClick={(e) => handleDeleteFavoriteChip(e, fav.id)}
-                title="Remove favorite"
+                onClick={(e) => handleDeleteFavoriteChip(e, item.id)}
+                title={isFolder ? 'Delete folder (keeps bookmarks on root bar)' : 'Remove favorite'}
               >
                 ×
               </span>
             </span>
-          ))
-        )}
+          );
+        })}
+
+        <button
+          type="button"
+          className={`fav-chip ${creatingFolder ? 'active' : ''}`}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', marginLeft: 'auto' }}
+          onClick={() => {
+            setCreatingFolder((prev) => !prev);
+            setEditingFavItem(null);
+          }}
+          title="Create a new Favorites folder"
+        >
+          <Icon name="folderPlus" size={11} />
+          <span>FOLDER</span>
+        </button>
       </div>
+
+      {/* Inline Create Folder Bar (#329) */}
+      {creatingFolder && (
+        <form
+          onSubmit={handleCreateFavoriteFolder}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            padding: '5px 12px',
+            borderBottom: '1px solid var(--border-hairline)',
+            background: 'var(--bg-subtle)',
+          }}
+        >
+          <Icon name="folderPlus" size={13} />
+          <input
+            type="text"
+            className="cp-url-input"
+            placeholder="New folder name (e.g. Google Tools, Research, Leads)..."
+            value={newFolderTitle}
+            onChange={(e) => setNewFolderTitle(e.target.value)}
+            autoFocus
+          />
+          <button type="submit" className="subbar-util-btn active">
+            CREATE
+          </button>
+          <button
+            type="button"
+            className="fav-chip"
+            onClick={() => {
+              setCreatingFolder(false);
+              setNewFolderTitle('');
+            }}
+          >
+            CANCEL
+          </button>
+        </form>
+      )}
+
+      {/* Inline Rename / Move / Edit Favorite or Folder Bar (#329) */}
+      {editingFavItem && (
+        <form
+          onSubmit={handleSaveEditedFavItem}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '6px',
+            padding: '6px 12px',
+            borderBottom: '1px solid var(--border-hairline)',
+            background: 'var(--bg-subtle)',
+          }}
+        >
+          <Icon name="edit" size={12} />
+          <input
+            type="text"
+            className="cp-url-input"
+            style={{ flex: '1 1 140px' }}
+            placeholder={editingFavItem.type === 'folder' ? 'Folder name' : 'Bookmark name'}
+            value={editingFavItem.title}
+            onChange={(e) => setEditingFavItem((prev) => ({ ...prev, title: e.target.value }))}
+            autoFocus
+          />
+          {editingFavItem.type !== 'folder' && (
+            <>
+              <input
+                type="text"
+                className="cp-url-input"
+                style={{ flex: '2 1 180px' }}
+                placeholder="https://..."
+                value={editingFavItem.url}
+                onChange={(e) => setEditingFavItem((prev) => ({ ...prev, url: e.target.value }))}
+              />
+              <select
+                className="cp-url-input"
+                style={{ flex: '0 1 150px', cursor: 'pointer' }}
+                value={editingFavItem.folderId || ''}
+                onChange={(e) => setEditingFavItem((prev) => ({ ...prev, folderId: e.target.value }))}
+                title="Choose folder or Root Bar"
+              >
+                <option value="">★ Root Bar</option>
+                {favoriteFolders.map((fld) => (
+                  <option key={fld.id} value={fld.id}>
+                    📁 {fld.title}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
+          <button type="submit" className="subbar-util-btn active">
+            SAVE
+          </button>
+          <button
+            type="button"
+            className="fav-chip"
+            onClick={(e) => handleDeleteFavoriteChip(e, editingFavItem.id)}
+          >
+            DELETE
+          </button>
+          <button type="button" className="fav-chip" onClick={() => setEditingFavItem(null)}>
+            CANCEL
+          </button>
+        </form>
+      )}
+
+      {/* Open Folder Contents Tray — Unclipped Outside .cp-fav-bar (#329) */}
+      {activeOpenFolder && (
+        <div className="cp-fav-folder-tray">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontFamily: 'var(--font-mono)', fontSize: '10.5px', fontWeight: 700, color: 'var(--accent)' }}>
+              <Icon name="folder" size={12} />
+              <span>{activeOpenFolder.title.toUpperCase()}</span>
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+              <button
+                type="button"
+                className="fav-chip"
+                disabled={!normCandidate}
+                onClick={() => handleToggleFavorite(activeOpenFolder.id)}
+                title="Save the current URL directly inside this folder"
+              >
+                + ADD CURRENT URL
+              </button>
+              <button
+                type="button"
+                className="fav-chip"
+                onClick={(e) => startEditingFavItem(e, activeOpenFolder)}
+              >
+                RENAME
+              </button>
+              <button
+                type="button"
+                className="fav-chip"
+                onClick={() => setOpenFolderId('')}
+              >
+                CLOSE
+              </button>
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+            {openFolderBookmarks.length === 0 ? (
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-muted)' }}>
+                Folder is empty — drag any bookmark onto "{activeOpenFolder.title}" or click + ADD CURRENT URL.
+              </span>
+            ) : (
+              openFolderBookmarks.map((bm) => (
+                <span
+                  key={bm.id}
+                  draggable
+                  onDragStart={(e) => {
+                    setDraggingFavId(bm.id);
+                    if (e.dataTransfer) {
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/aim-fav-id', bm.id);
+                    }
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (dragOverFavKey !== bm.id) setDragOverFavKey(bm.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverFavKey === bm.id) setDragOverFavKey('');
+                  }}
+                  onDrop={(e) => handleFavoriteDropOnItem(e, bm)}
+                  onDragEnd={() => {
+                    setDraggingFavId('');
+                    setDragOverFavKey('');
+                  }}
+                  onContextMenu={(e) => startEditingFavItem(e, bm)}
+                  className={`fav-chip ${
+                    normCandidate && normalizeComparableUrl(bm.url) === normCandidate ? 'active' : ''
+                  } ${draggingFavId === bm.id ? 'is-dragging' : ''} ${
+                    dragOverFavKey === bm.id && draggingFavId !== bm.id ? 'is-drag-over' : ''
+                  }`}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                  onClick={(e) => handleOpenFavorite(bm, e.ctrlKey || e.metaKey)}
+                  onAuxClick={(e) => {
+                    if (e.button === 1) {
+                      e.preventDefault();
+                      handleOpenFavorite(bm, true);
+                    }
+                  }}
+                  title={`${bm.title}\n${bm.url}\n(Drag to reorder, drop onto ★ Bar to unfile, or click ✎ to edit)`}
+                >
+                  <span>{bm.title}</span>
+                  <span
+                    style={{ opacity: 0.6 }}
+                    onClick={(e) => startEditingFavItem(e, bm)}
+                    title="Rename / edit URL / move folder"
+                  >
+                    ✎
+                  </span>
+                  <span
+                    style={{ opacity: 0.55 }}
+                    onClick={(e) => handleDeleteFavoriteChip(e, bm.id)}
+                    title="Remove favorite"
+                  >
+                    ×
+                  </span>
+                </span>
+              ))
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Direct Text / 2FA Injection Bar */}
       {showTextBar && daemonRunning && (

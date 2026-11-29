@@ -39,7 +39,7 @@ CDP_LOOPBACK_HOST = "127.0.0.1"
 TARGET_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 LEASE_NAME_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 FAVORITE_ID_RE = re.compile(r"^[a-f0-9]{12}$")
-MAX_FAVORITES = 50
+MAX_FAVORITES = 200
 CLOSED_TARGET_TOMBSTONE_TTL_S = 4.0
 HUD_STALE_TTL_S = 6.0
 
@@ -395,11 +395,57 @@ def _default_favorite_title(url: str, raw_title: str = "") -> str:
     return (label or url)[:80]
 
 
+def _folder_id_seed(title: str) -> str:
+    return hashlib.sha1(f"folder:{title.strip()}:{time.time_ns()}".encode("utf-8")).hexdigest()[:12]
+
+
 def _read_favorites() -> list[dict]:
     raw = _read_json_file(os.path.join(_get_state_dir(), "favorites.json"), [])
     if not isinstance(raw, list):
         return []
-    return [f for f in raw if isinstance(f, dict) and f.get("id") and f.get("url")]
+    valid_folder_ids = {
+        str(f.get("id"))
+        for f in raw
+        if isinstance(f, dict) and f.get("type") == "folder" and FAVORITE_ID_RE.match(str(f.get("id") or ""))
+    }
+    normalized: list[dict] = []
+    for f in raw:
+        if not isinstance(f, dict):
+            continue
+        fid = str(f.get("id") or "").strip()
+        if not FAVORITE_ID_RE.match(fid):
+            continue
+        ftype = "folder" if f.get("type") == "folder" else "link"
+        if ftype == "folder":
+            title = str(f.get("title") or "").strip()[:60]
+            if not title:
+                continue
+            normalized.append(
+                {
+                    "id": fid,
+                    "type": "folder",
+                    "title": title,
+                    "url": "",
+                    "folderId": "",
+                    "createdAt": int(f.get("createdAt") or 0),
+                }
+            )
+        else:
+            url = str(f.get("url") or "").strip()
+            if not url:
+                continue
+            parent = str(f.get("folderId") or "").strip()
+            normalized.append(
+                {
+                    "id": fid,
+                    "type": "link",
+                    "title": _default_favorite_title(url, str(f.get("title") or "")),
+                    "url": url,
+                    "folderId": parent if parent in valid_folder_ids else "",
+                    "createdAt": int(f.get("createdAt") or 0),
+                }
+            )
+    return normalized
 
 
 def _write_favorites(favorites: list[dict]) -> None:
@@ -882,17 +928,32 @@ class OpenTabRequest(BaseModel):
 class FavoriteRequest(BaseModel):
     url: str
     title: str = ""
+    folderId: str = ""
+
+
+class CreateFavoriteFolderRequest(BaseModel):
+    title: str
+
+
+class UpdateFavoriteRequest(BaseModel):
+    title: str | None = None
+    url: str | None = None
+    folderId: str | None = None
+
+
+class ReorderFavoritesRequest(BaseModel):
+    ids: list[str]
 
 
 @router.get("/api/browser/favorites", dependencies=[Depends(verify_token), Depends(require_admin)])
 async def list_browser_favorites():
-    """Return server-persisted browser favorites (#250)."""
+    """Return server-persisted browser favorites and folders (#250, #329)."""
     return {"favorites": _read_favorites()}
 
 
 @router.post("/api/browser/favorites", dependencies=[Depends(verify_token), Depends(require_admin)])
 async def save_browser_favorite(req: FavoriteRequest):
-    """Upsert a browser favorite in 0600 favorites.json (#250)."""
+    """Upsert a browser favorite in 0600 favorites.json (#250, #329)."""
     try:
         clean_url = _normalize_nav_url(req.url)
     except ValueError as exc:
@@ -900,39 +961,154 @@ async def save_browser_favorite(req: FavoriteRequest):
     if clean_url == "about:blank":
         raise HTTPException(status_code=400, detail="Cannot bookmark about:blank")
 
+    existing = _read_favorites()
+    folder_id = (req.folderId or "").strip()
+    if folder_id:
+        if not any(f.get("id") == folder_id and f.get("type") == "folder" for f in existing):
+            raise HTTPException(status_code=400, detail="Target folder does not exist")
+
     fav_id = _favorite_id_for_url(clean_url)
     entry = {
         "id": fav_id,
+        "type": "link",
         "title": _default_favorite_title(clean_url, req.title),
         "url": clean_url,
+        "folderId": folder_id,
         "createdAt": int(time.time() * 1000),
     }
-    existing = _read_favorites()
     replaced = False
     updated: list[dict] = []
     for item in existing:
-        if item.get("id") == fav_id:
-            updated.append({**item, "title": entry["title"], "url": clean_url})
+        if item.get("id") == fav_id and item.get("type") != "folder":
+            next_folder = folder_id if req.folderId != "" else item.get("folderId", "")
+            updated.append({**item, "type": "link", "title": entry["title"], "url": clean_url, "folderId": next_folder})
             replaced = True
         else:
             updated.append(item)
     if not replaced:
         updated.append(entry)
     _write_favorites(updated)
-    saved = next((f for f in updated if f["id"] == fav_id), entry)
-    return {"favorite": saved, "favorites": updated[:MAX_FAVORITES]}
+    normalized = _read_favorites()
+    saved = next((f for f in normalized if f["id"] == fav_id), entry)
+    return {"favorite": saved, "favorites": normalized}
+
+
+@router.post("/api/browser/favorites/folders", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def create_browser_favorite_folder(req: CreateFavoriteFolderRequest):
+    """Create a Chrome-style bookmark folder on the Favorites bar (#329)."""
+    clean_title = (req.title or "").strip()[:60]
+    if not clean_title:
+        raise HTTPException(status_code=400, detail="Folder title is required")
+
+    existing = _read_favorites()
+    fid = _folder_id_seed(clean_title)
+    while any(f.get("id") == fid for f in existing):
+        fid = _folder_id_seed(f"{clean_title}-{time.time_ns()}")
+
+    folder_entry = {
+        "id": fid,
+        "type": "folder",
+        "title": clean_title,
+        "url": "",
+        "folderId": "",
+        "createdAt": int(time.time() * 1000),
+    }
+    updated = [*existing, folder_entry]
+    _write_favorites(updated)
+    normalized = _read_favorites()
+    saved = next((f for f in normalized if f["id"] == fid), folder_entry)
+    return {"folder": saved, "favorites": normalized}
+
+
+@router.put("/api/browser/favorites/order", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def reorder_browser_favorites(req: ReorderFavoritesRequest):
+    """Persist drag-and-drop order of folders and bookmarks in favorites.json (#329)."""
+    seen: set[str] = set()
+    ordered_ids: list[str] = []
+    for raw_id in req.ids or []:
+        fid = (raw_id or "").strip()
+        if not FAVORITE_ID_RE.match(fid):
+            raise HTTPException(status_code=400, detail=f"Invalid favorite id: {raw_id!r}")
+        if fid not in seen:
+            seen.add(fid)
+            ordered_ids.append(fid)
+
+    existing = _read_favorites()
+    by_id = {f["id"]: f for f in existing}
+    reordered: list[dict] = [by_id[fid] for fid in ordered_ids if fid in by_id]
+    for item in existing:
+        if item["id"] not in seen:
+            reordered.append(item)
+    _write_favorites(reordered)
+    return {"favorites": _read_favorites()}
+
+
+@router.patch("/api/browser/favorites/{fav_id}", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def update_browser_favorite(fav_id: str, req: UpdateFavoriteRequest):
+    """Rename a favorite or folder, edit its URL, or move a bookmark into/out of a folder (#329)."""
+    if not FAVORITE_ID_RE.match(fav_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid favorite id")
+
+    existing = _read_favorites()
+    idx = next((i for i, item in enumerate(existing) if item.get("id") == fav_id), None)
+    if idx is None:
+        raise HTTPException(status_code=404, detail="Favorite item not found")
+
+    target = dict(existing[idx])
+    is_folder = target.get("type") == "folder"
+
+    if req.title is not None:
+        clean_t = req.title.strip()[:80]
+        if not clean_t:
+            raise HTTPException(status_code=400, detail="Title cannot be empty")
+        target["title"] = clean_t[:60] if is_folder else clean_t
+
+    if not is_folder and req.url is not None:
+        try:
+            clean_url = _normalize_nav_url(req.url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if clean_url == "about:blank":
+            raise HTTPException(status_code=400, detail="Cannot bookmark about:blank")
+        target["url"] = clean_url
+
+    if req.folderId is not None:
+        if is_folder and req.folderId.strip():
+            raise HTTPException(status_code=400, detail="Nested folders are not supported on the top bar")
+        dest = req.folderId.strip()
+        if dest and not any(f.get("id") == dest and f.get("type") == "folder" for f in existing):
+            raise HTTPException(status_code=400, detail="Target folder does not exist")
+        target["folderId"] = dest
+
+    existing[idx] = target
+    _write_favorites(existing)
+    normalized = _read_favorites()
+    saved = next((f for f in normalized if f["id"] == fav_id), target)
+    return {"item": saved, "favorites": normalized}
 
 
 @router.delete("/api/browser/favorites/{fav_id}", dependencies=[Depends(verify_token), Depends(require_admin)])
-async def delete_browser_favorite(fav_id: str):
-    """Delete a saved browser favorite by id (#250)."""
+async def delete_browser_favorite(fav_id: str, delete_contents: bool = False):
+    """Delete a favorite or folder (promoting folder bookmarks to root bar unless delete_contents=True) (#250, #329)."""
     if not FAVORITE_ID_RE.match(fav_id or ""):
         raise HTTPException(status_code=400, detail="Invalid favorite id")
     existing = _read_favorites()
-    filtered = [f for f in existing if f.get("id") != fav_id]
-    if len(filtered) != len(existing):
-        _write_favorites(filtered)
-    return {"deleted": fav_id, "favorites": filtered}
+    target = next((f for f in existing if f.get("id") == fav_id), None)
+    if target is None:
+        return {"deleted": fav_id, "favorites": existing}
+
+    filtered: list[dict] = []
+    for f in existing:
+        if f.get("id") == fav_id:
+            continue
+        if target.get("type") == "folder" and f.get("folderId") == fav_id:
+            if delete_contents:
+                continue
+            filtered.append({**f, "folderId": ""})
+        else:
+            filtered.append(f)
+    _write_favorites(filtered)
+    return {"deleted": fav_id, "favorites": _read_favorites()}
 
 
 @router.get("/api/browser/status", dependencies=[Depends(verify_token), Depends(require_admin)])
