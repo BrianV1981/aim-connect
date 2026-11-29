@@ -1431,6 +1431,7 @@ async def stop_browser_daemon():
     await _stop_cdp_daemon_process()
     _KNOWN_TAB_ORDER.clear()
     _RECENTLY_CLOSED_TARGETS.clear()
+    _delete_disk_tab_telemetry("")
     _write_leases({})
     hud_path = os.path.join(_get_state_dir(), "hud.json")
     try:
@@ -1490,6 +1491,7 @@ async def close_all_browser_tabs(req: CloseAllTabsRequest | None = None):
         try:
             await _cdp_http_text(f"/json/close/{tid}", method="GET", timeout=2.0)
             closed_ids.append(tid)
+            _delete_disk_tab_telemetry(tid)
         except Exception:
             _RECENTLY_CLOSED_TARGETS.pop(tid, None)
         if tid in _KNOWN_TAB_ORDER:
@@ -1533,6 +1535,7 @@ async def close_browser_tab(target_id: str):
 
     if target_id in _KNOWN_TAB_ORDER:
         _KNOWN_TAB_ORDER.remove(target_id)
+    _delete_disk_tab_telemetry(target_id)
 
     def _remove_closed_lease(curr: dict[str, dict]) -> tuple[dict[str, dict], bool]:
         filtered_map = {k: v for k, v in curr.items() if isinstance(v, dict) and v.get("targetId") != target_id}
@@ -1615,6 +1618,34 @@ def _disk_telemetry_path(target_id: str) -> str:
     return os.path.join(_get_state_dir(), "telemetry", f"{safe_tid}.json")
 
 
+def _delete_disk_tab_telemetry(target_id: str = "") -> int:
+    """Remove per-tab disk telemetry file, or clear all cached tab telemetry when target_id is empty (#333)."""
+    removed = 0
+    if target_id:
+        tpath = _disk_telemetry_path(target_id)
+        try:
+            if os.path.isfile(tpath):
+                os.unlink(tpath)
+                removed += 1
+        except OSError:
+            pass
+        return removed
+
+    tel_dir = os.path.join(_get_state_dir(), "telemetry")
+    try:
+        entries = list(os.scandir(tel_dir))
+    except OSError:
+        return 0
+    for entry in entries:
+        if entry.is_file() and entry.name.endswith(".json"):
+            try:
+                os.unlink(entry.path)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def _read_disk_tab_telemetry(target_id: str) -> tuple[list[dict], list[dict]]:
     if not target_id:
         return [], []
@@ -1624,6 +1655,54 @@ def _read_disk_tab_telemetry(target_id: str) -> tuple[list[dict], list[dict]]:
     ce = [x for x in (raw.get("consoleErrors") or []) if isinstance(x, dict)][-MAX_BRIDGE_TELEMETRY_ITEMS:]
     fr = [x for x in (raw.get("failedRequests") or []) if isinstance(x, dict)][-MAX_BRIDGE_TELEMETRY_ITEMS:]
     return ce, fr
+
+
+_BENIGN_NET_ERROR_SUBSTRINGS = (
+    "ERR_BLOCKED_BY_ORB",
+    "ERR_ABORTED",
+    "ERR_BLOCKED_BY_CLIENT",
+)
+
+_BENIGN_TELEMETRY_HOST_SUFFIXES = (
+    "csp.withgoogle.com",
+)
+
+
+def _is_benign_network_failure(error_text: str, url: str = "") -> bool:
+    """Filter non-actionable Chrome ORB / aborted / adblock subresource noise (#333)."""
+    upper_err = (error_text or "").upper()
+    if any(code in upper_err for code in _BENIGN_NET_ERROR_SUBSTRINGS):
+        return True
+    if url:
+        try:
+            host = (urllib.parse.urlparse(url).hostname or "").lower()
+            if any(host == sfx or host.endswith(f".{sfx}") for sfx in _BENIGN_TELEMETRY_HOST_SUFFIXES):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+class ClearTabTelemetryRequest(BaseModel):
+    target_id: str = ""
+
+
+@router.post("/api/browser/telemetry/clear", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def clear_browser_tab_telemetry(req: ClearTabTelemetryRequest | None = None):
+    """Clear live bridge and persisted disk console/network telemetry even when /ws/browser is detached (#333)."""
+    body = req or ClearTabTelemetryRequest()
+    raw_tid = (body.target_id or "").strip()
+    if raw_tid and not TARGET_ID_RE.match(raw_tid):
+        raise HTTPException(status_code=400, detail="Invalid target_id")
+
+    removed_files = _delete_disk_tab_telemetry(raw_tid)
+    cleared_bridges = 0
+    for bridge in list(_ACTIVE_BROWSER_BRIDGES):
+        if not raw_tid or bridge.target_id == raw_tid:
+            await bridge.clear_telemetry()
+            cleared_bridges += 1
+
+    return {"cleared": True, "target_id": raw_tid, "removed_files": removed_files, "cleared_bridges": cleared_bridges}
 
 
 @router.post("/api/browser/diagnostics/save", dependencies=[Depends(verify_token), Depends(require_admin)])
@@ -2286,17 +2365,20 @@ class _CdpPageBridge:
                 elif method == "Network.loadingFailed":
                     if not params.get("canceled"):
                         meta = self._req_meta.get(str(params.get("requestId") or ""), {})
-                        self._failed_requests.append(
-                            {
-                                "ts": int(time.time() * 1000),
-                                "method": meta.get("method", "GET"),
-                                "url": str(meta.get("url") or "")[:240],
-                                "status": 0,
-                                "errorText": str(params.get("errorText") or "Network loading failed")[:120],
-                            }
-                        )
-                        self._failed_requests = self._failed_requests[-MAX_BRIDGE_TELEMETRY_ITEMS:]
-                        await self._push_telemetry()
+                        req_url = str(meta.get("url") or "")[:240]
+                        err_txt = str(params.get("errorText") or "Network loading failed")[:120]
+                        if not _is_benign_network_failure(err_txt, req_url):
+                            self._failed_requests.append(
+                                {
+                                    "ts": int(time.time() * 1000),
+                                    "method": meta.get("method", "GET"),
+                                    "url": req_url,
+                                    "status": 0,
+                                    "errorText": err_txt,
+                                }
+                            )
+                            self._failed_requests = self._failed_requests[-MAX_BRIDGE_TELEMETRY_ITEMS:]
+                            await self._push_telemetry()
         except asyncio.CancelledError:
             pass
         except Exception as exc:

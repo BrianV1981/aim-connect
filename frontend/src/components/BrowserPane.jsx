@@ -151,11 +151,16 @@ export default function BrowserPane({
         const cur = activeTargetRef.current;
         const found = nextTabs.find((t) => t.id === cur) || nextTabs[0];
         if (found.id !== cur) {
+          activeTargetRef.current = found.id;
           setActiveTargetId(found.id);
         }
         if (!urlInputFocusedRef.current) {
           setAddressInput((prev) => (found.id !== cur ? found.url || '' : prev || found.url || ''));
         }
+      } else {
+        setConsoleErrors([]);
+        setFailedRequests([]);
+        setShowErrorsPopover(false);
       }
       return data;
     } catch {
@@ -246,7 +251,7 @@ export default function BrowserPane({
               setTimeout(() => setStatusMsg(''), 1800);
             }
           } else if (msg.type === 'tab_telemetry') {
-            if (!msg.target_id || msg.target_id === activeTargetRef.current) {
+            if (!msg.target_id || !activeTargetRef.current || msg.target_id === activeTargetRef.current) {
               setConsoleErrors(Array.isArray(msg.console_errors) ? msg.console_errors : []);
               setFailedRequests(Array.isArray(msg.failed_requests) ? msg.failed_requests : []);
             }
@@ -492,6 +497,11 @@ export default function BrowserPane({
       } catch {}
       wsRef.current = null;
     }
+    setConsoleErrors([]);
+    setFailedRequests([]);
+    setShowErrorsPopover(false);
+    setActiveJsDialog(null);
+    setPendingFileChooser(null);
     setActiveTargetId('');
     activeTargetRef.current = '';
   };
@@ -1305,6 +1315,21 @@ export default function BrowserPane({
   const hasStreamingDl = visibleDownloads.some((d) => d.status === 'streaming');
   const totalTabIssues = consoleErrors.length + failedRequests.length;
 
+  const handleClearTabTelemetry = async () => {
+    const tid = activeTargetRef.current || activeTargetId || '';
+    setConsoleErrors([]);
+    setFailedRequests([]);
+    setShowErrorsPopover(false);
+    sendWs({ type: 'clear_telemetry' });
+    try {
+      await fetch('/api/browser/telemetry/clear', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ target_id: tid }),
+      });
+    } catch {}
+  };
+
   const handleAttachErrorsToComposer = async () => {
     if (totalTabIssues === 0) return;
     const lines = [
@@ -1663,10 +1688,7 @@ export default function BrowserPane({
               <button
                 type="button"
                 className="fav-chip"
-                onClick={() => {
-                  sendWs({ type: 'clear_telemetry' });
-                  setShowErrorsPopover(false);
-                }}
+                onClick={handleClearTabTelemetry}
               >
                 CLEAR
               </button>
