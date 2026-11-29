@@ -1246,8 +1246,8 @@ export default function BrowserPane({
             type="button"
             className={`cp-action-icon-btn ${extFlash ? 'flash-ok' : ''}`}
             onClick={handleOpenExternalBrowser}
-            title={`Open URL in Client Device Browser — separate cookies (${candidateUrl || 'about:blank'})`}
-            aria-label="Open URL in Client Device Browser"
+            title={`Open in External Browser — client device, separate cookies (${candidateUrl || 'about:blank'})`}
+            aria-label="Open in External Browser"
           >
             <Icon name={extFlash ? 'check' : 'externalLink'} size={13} />
           </button>
