@@ -57,6 +57,11 @@ export default function BrowserPane({
   const [dialogPromptInput, setDialogPromptInput] = useState('');
   const [pendingFileChooser, setPendingFileChooser] = useState(null);
   const [uploadingChooserFiles, setUploadingChooserFiles] = useState(false);
+  const [pickElementMode, setPickElementMode] = useState(false);
+  const [pickFlash, setPickFlash] = useState(false);
+  const [consoleErrors, setConsoleErrors] = useState([]);
+  const [failedRequests, setFailedRequests] = useState([]);
+  const [showErrorsPopover, setShowErrorsPopover] = useState(false);
 
   const canvasRef = useRef(null);
   const stageRef = useRef(null);
@@ -233,6 +238,25 @@ export default function BrowserPane({
               setStatusMsg(`Copied ${msg.text.length} char(s) to clipboard.`);
               setTimeout(() => setStatusMsg(''), 1800);
             }
+          } else if (msg.type === 'tab_telemetry') {
+            if (!msg.target_id || msg.target_id === activeTargetRef.current) {
+              setConsoleErrors(Array.isArray(msg.console_errors) ? msg.console_errors : []);
+              setFailedRequests(Array.isArray(msg.failed_requests) ? msg.failed_requests : []);
+            }
+          } else if (msg.type === 'element_inspected') {
+            if (msg.path) {
+              onAttachToComposer?.({
+                id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                filename: msg.filename,
+                path: msg.path,
+                dims: msg.element?.selector || msg.size || 'DOM',
+                url: msg.element?.url || 'dom-inspector',
+              });
+              setPickFlash(true);
+              setTimeout(() => setPickFlash(false), 1500);
+              setStatusMsg(`Picked ${msg.element?.selector || 'element'} -> Composer`);
+              setTimeout(() => setStatusMsg(''), 2200);
+            }
           } else if (msg.type === 'error') {
             setStatusMsg(msg.message || 'Browser error');
           } else if (msg.type === 'frame' && msg.data) {
@@ -283,6 +307,9 @@ export default function BrowserPane({
       if (!tab?.id) return;
       setActiveJsDialog(null);
       setPendingFileChooser(null);
+      setConsoleErrors([]);
+      setFailedRequests([]);
+      setShowErrorsPopover(false);
       setActiveTargetId(tab.id);
       activeTargetRef.current = tab.id;
       setAddressInput(tab.url || '');
@@ -612,7 +639,18 @@ export default function BrowserPane({
   };
 
   const handlePointerMouse = (eventType, e) => {
-    if (!controlMode || !daemonRunning) return;
+    if (!daemonRunning) return;
+    if (pickElementMode) {
+      if (eventType === 'mousePressed') {
+        e.preventDefault();
+        e.stopPropagation();
+        const { x, y } = mapCanvasCoords(e.clientX, e.clientY);
+        setPickElementMode(false);
+        sendWs({ type: 'inspect_element', x, y });
+      }
+      return;
+    }
+    if (!controlMode) return;
     if (eventType === 'mouseMoved') {
       const now = performance.now();
       if (now - lastMoveSentRef.current < 40) return;
@@ -1168,6 +1206,54 @@ export default function BrowserPane({
 
   const visibleDownloads = downloads.filter((d) => !dismissedDownloadIds.includes(d.id));
   const hasStreamingDl = visibleDownloads.some((d) => d.status === 'streaming');
+  const totalTabIssues = consoleErrors.length + failedRequests.length;
+
+  const handleAttachErrorsToComposer = async () => {
+    if (totalTabIssues === 0) return;
+    const lines = [
+      `# Browser Console & Network Errors`,
+      `- **URL:** \`${candidateUrl || 'about:blank'}\``,
+      '',
+    ];
+    if (consoleErrors.length > 0) {
+      lines.push(`## Console / Uncaught Exceptions (${consoleErrors.length})`);
+      consoleErrors.forEach((err) => {
+        lines.push(`- **[${err.source || 'error'}]** ${err.text}${err.url ? ` (\`${err.url}\`)` : ''}`);
+      });
+      lines.push('');
+    }
+    if (failedRequests.length > 0) {
+      lines.push(`## Failed Network Requests (${failedRequests.length})`);
+      failedRequests.forEach((req) => {
+        lines.push(`- \`${req.method || 'GET'} ${req.status || req.errorText}\` — \`${req.url}\``);
+      });
+      lines.push('');
+    }
+    try {
+      const res = await fetch('/api/browser/diagnostics/save', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          kind: 'errors',
+          url: candidateUrl || 'about:blank',
+          content_markdown: lines.join('\n'),
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.path) {
+        onAttachToComposer?.({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          filename: data.filename,
+          path: data.path,
+          dims: `${totalTabIssues} issue(s)`,
+          url: candidateUrl || 'browser-errors',
+        });
+        setShowErrorsPopover(false);
+        setStatusMsg(`Attached ${totalTabIssues} browser error(s) to composer.`);
+        setTimeout(() => setStatusMsg(''), 2000);
+      }
+    } catch {}
+  };
 
   const handleTakeControlForTab = (tab) => {
     if (tab?.id && tab.id !== activeTargetId) {
@@ -1350,6 +1436,38 @@ export default function BrowserPane({
         </div>
 
         <div className="cp-topright-actions">
+          {totalTabIssues > 0 && (
+            <button
+              type="button"
+              className={`cp-action-icon-btn ${showErrorsPopover ? 'active' : ''}`}
+              style={{ width: 'auto', padding: '0 7px', gap: '4px', color: '#fca5a5', borderColor: 'rgba(248, 113, 113, 0.5)' }}
+              onClick={() => {
+                setShowErrorsPopover((prev) => !prev);
+                setShowDownloadsPopover(false);
+              }}
+              title={`${consoleErrors.length} console error(s) + ${failedRequests.length} failed request(s) — click to inspect or send to agent`}
+              aria-label="Browser Console and Network Errors"
+            >
+              <Icon name="alert" size={12} />
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', fontWeight: 700 }}>{totalTabIssues}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className={`cp-action-icon-btn ${pickElementMode ? 'active' : ''} ${pickFlash ? 'flash-ok' : ''}`}
+            disabled={!daemonRunning || tabs.length === 0}
+            onClick={() => setPickElementMode((prev) => !prev)}
+            title={
+              pickElementMode
+                ? 'Pick Element ACTIVE — click any element on the browser viewport to send its CSS selector & DOM to the composer'
+                : 'Pick Element (click any UI element on the canvas to attach its selector & DOM to chat)'
+            }
+            aria-label="Pick DOM Element for Agent"
+          >
+            <Icon name={pickFlash ? 'check' : 'crosshair'} size={13} />
+          </button>
+
           <button
             type="button"
             className={`cp-action-icon-btn ${extFlash ? 'flash-ok' : ''}`}
@@ -1425,6 +1543,54 @@ export default function BrowserPane({
           </button>
         </div>
       </div>
+
+      {showErrorsPopover && totalTabIssues > 0 && (
+        <div className="browser-dl-popover" onClick={(e) => e.stopPropagation()}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px',
+              paddingBottom: '6px',
+              borderBottom: '1px solid var(--border-hairline)',
+            }}
+          >
+            <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', fontWeight: 700, letterSpacing: '0.1em', color: '#fca5a5' }}>
+              CONSOLE & NETWORK ISSUES ({totalTabIssues})
+            </span>
+            <div style={{ display: 'flex', gap: '5px' }}>
+              <button type="button" className="subbar-util-btn active" onClick={handleAttachErrorsToComposer}>
+                + SEND TO AGENT
+              </button>
+              <button
+                type="button"
+                className="fav-chip"
+                onClick={() => {
+                  sendWs({ type: 'clear_telemetry' });
+                  setShowErrorsPopover(false);
+                }}
+              >
+                CLEAR
+              </button>
+            </div>
+          </div>
+          {consoleErrors.map((err, idx) => (
+            <div key={`ce-${idx}`} className="dl-item-card">
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: '#fca5a5', overflowWrap: 'anywhere' }}>
+                [{err.source || 'error'}] {err.text}
+              </span>
+            </div>
+          ))}
+          {failedRequests.map((req, idx) => (
+            <div key={`fr-${idx}`} className="dl-item-card">
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: '#fcd34d', overflowWrap: 'anywhere' }}>
+                {req.method || 'GET'} {req.status || req.errorText} · {req.url}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
 
       {showDownloadsPopover && (
         <div className="browser-dl-popover" onClick={(e) => e.stopPropagation()}>
@@ -2432,7 +2598,7 @@ export default function BrowserPane({
             <canvas
               ref={canvasRef}
               tabIndex={0}
-              className={`browser-screencast-canvas ${controlMode ? 'interactive' : ''}`}
+              className={`browser-screencast-canvas ${controlMode || pickElementMode ? 'interactive' : ''}`}
               onContextMenu={(e) => controlMode && e.preventDefault()}
               onMouseDown={(e) => handlePointerMouse('mousePressed', e)}
               onMouseUp={(e) => handlePointerMouse('mouseReleased', e)}

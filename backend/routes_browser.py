@@ -1581,6 +1581,66 @@ async def clear_browser_lease_human_hold(lease: str):
 MAX_FULL_PAGE_HEIGHT = 12000
 MAX_SAVED_SHOT_BYTES = 25 * 1024 * 1024
 MAX_STAGED_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_DIAGNOSTIC_MD_BYTES = 256 * 1024
+MAX_BRIDGE_TELEMETRY_ITEMS = 25
+
+
+class SaveDiagnosticReportRequest(BaseModel):
+    kind: str = "errors"
+    url: str = ""
+    content_markdown: str
+
+
+def _write_private_diagnostic_md(md_text: str, prefix: str, slug_raw: str) -> tuple[str, str, int]:
+    clean_slug = re.sub(r"[^a-zA-Z0-9._-]", "-", slug_raw or "page").strip("-") or "page"
+    ts_ms = int(time.time() * 1000)
+    filename = f"{prefix}-{clean_slug[:40]}-{ts_ms}.md"
+    shots_dir = _get_shots_dir()
+    full_path = os.path.join(shots_dir, filename)
+    encoded = md_text.encode("utf-8", errors="replace")[:MAX_DIAGNOSTIC_MD_BYTES]
+    fd = os.open(full_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, encoded)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(full_path, 0o600)
+    except OSError:
+        pass
+    return filename, full_path, len(encoded)
+
+
+def _disk_telemetry_path(target_id: str) -> str:
+    safe_tid = re.sub(r"[^A-Za-z0-9._-]", "_", target_id or "unknown")[:128] or "unknown"
+    return os.path.join(_get_state_dir(), "telemetry", f"{safe_tid}.json")
+
+
+def _read_disk_tab_telemetry(target_id: str) -> tuple[list[dict], list[dict]]:
+    if not target_id:
+        return [], []
+    raw = _read_json_file(_disk_telemetry_path(target_id), None)
+    if not isinstance(raw, dict):
+        return [], []
+    ce = [x for x in (raw.get("consoleErrors") or []) if isinstance(x, dict)][-MAX_BRIDGE_TELEMETRY_ITEMS:]
+    fr = [x for x in (raw.get("failedRequests") or []) if isinstance(x, dict)][-MAX_BRIDGE_TELEMETRY_ITEMS:]
+    return ce, fr
+
+
+@router.post("/api/browser/diagnostics/save", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def save_browser_diagnostic_markdown(req: SaveDiagnosticReportRequest):
+    """Persist a console/network error log or DOM inspection markdown into 0600 shots/ for composer attachment (#331)."""
+    md_text = (req.content_markdown or "").strip()
+    if not md_text:
+        raise HTTPException(status_code=400, detail="Empty diagnostic markdown")
+    host_slug = urllib.parse.urlparse(req.url or "").netloc or "browser"
+    prefix = re.sub(r"[^a-z0-9_-]", "", (req.kind or "errors").lower())[:20] or "errors"
+    filename, full_path, num_bytes = _write_private_diagnostic_md(md_text, prefix, host_slug)
+    return {
+        "filename": filename,
+        "path": full_path,
+        "bytes": num_bytes,
+        "size": _format_file_size(num_bytes),
+    }
 
 
 class UploadStagingRequest(BaseModel):
@@ -1957,12 +2017,54 @@ class _CdpPageBridge:
         self._pending: dict[int, asyncio.Future] = {}
         self._reader_task: asyncio.Task | None = None
         self._closed = False
+        init_ce, init_fr = _read_disk_tab_telemetry(target_id)
+        self._console_errors: list[dict] = list(init_ce)
+        self._failed_requests: list[dict] = list(init_fr)
+        self._req_meta: dict[str, dict] = {}
+
+    async def _push_telemetry(self) -> None:
+        if self._closed:
+            return
+        try:
+            await self.client_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "tab_telemetry",
+                        "target_id": self.target_id,
+                        "console_errors": self._console_errors[-MAX_BRIDGE_TELEMETRY_ITEMS:],
+                        "failed_requests": self._failed_requests[-MAX_BRIDGE_TELEMETRY_ITEMS:],
+                    }
+                )
+            )
+        except Exception:
+            pass
+
+    async def clear_telemetry(self) -> None:
+        self._console_errors.clear()
+        self._failed_requests.clear()
+        try:
+            tpath = _disk_telemetry_path(self.target_id)
+            if os.path.exists(tpath):
+                os.unlink(tpath)
+        except OSError:
+            pass
+        await self._push_telemetry()
 
     async def connect_and_start(self) -> None:
         self.cdp_ws = await websockets.connect(self.ws_url, max_size=16 * 1024 * 1024)
         _ACTIVE_BROWSER_BRIDGES.add(self)
         self._reader_task = asyncio.create_task(self._reader_loop())
         await self.send_cmd("Page.enable")
+        try:
+            await self.send_cmd("Runtime.enable", {}, timeout=1.5)
+        except Exception:
+            pass
+        try:
+            await self.send_cmd("Network.enable", {}, timeout=1.5)
+        except Exception:
+            pass
+        if self._console_errors or self._failed_requests:
+            await self._push_telemetry()
         try:
             await self.send_cmd("DOM.enable", {}, timeout=1.5)
         except Exception:
@@ -2126,6 +2228,75 @@ class _CdpPageBridge:
                             }
                         )
                     )
+                elif method == "Runtime.consoleAPICalled":
+                    if params.get("type") == "error":
+                        parts = [
+                            str(a.get("value") if a.get("value") is not None else a.get("description") or "")
+                            for a in (params.get("args") or [])
+                            if isinstance(a, dict)
+                        ]
+                        txt = " ".join(p for p in parts if p).strip()[:320]
+                        if txt:
+                            self._console_errors.append(
+                                {"ts": int(time.time() * 1000), "source": "console.error", "text": txt}
+                            )
+                            self._console_errors = self._console_errors[-MAX_BRIDGE_TELEMETRY_ITEMS:]
+                            await self._push_telemetry()
+                elif method == "Runtime.exceptionThrown":
+                    details = params.get("exceptionDetails") or {}
+                    exc_obj = details.get("exception") if isinstance(details.get("exception"), dict) else {}
+                    txt = str(exc_obj.get("description") or details.get("text") or "Uncaught exception").strip()[:320]
+                    self._console_errors.append(
+                        {
+                            "ts": int(time.time() * 1000),
+                            "source": "exception",
+                            "text": txt,
+                            "url": str(details.get("url") or "")[:200],
+                        }
+                    )
+                    self._console_errors = self._console_errors[-MAX_BRIDGE_TELEMETRY_ITEMS:]
+                    await self._push_telemetry()
+                elif method == "Network.requestWillBeSent":
+                    req_id = params.get("requestId")
+                    req_obj = params.get("request") if isinstance(params.get("request"), dict) else {}
+                    if req_id and req_obj:
+                        self._req_meta[str(req_id)] = {
+                            "method": str(req_obj.get("method") or "GET"),
+                            "url": str(req_obj.get("url") or ""),
+                        }
+                        if len(self._req_meta) > 200:
+                            oldest = next(iter(self._req_meta))
+                            self._req_meta.pop(oldest, None)
+                elif method == "Network.responseReceived":
+                    resp = params.get("response") if isinstance(params.get("response"), dict) else {}
+                    status_code = int(resp.get("status") or 0)
+                    if status_code >= 400:
+                        meta = self._req_meta.get(str(params.get("requestId") or ""), {})
+                        self._failed_requests.append(
+                            {
+                                "ts": int(time.time() * 1000),
+                                "method": meta.get("method", "GET"),
+                                "url": str(resp.get("url") or meta.get("url") or "")[:240],
+                                "status": status_code,
+                                "statusText": str(resp.get("statusText") or "")[:80],
+                            }
+                        )
+                        self._failed_requests = self._failed_requests[-MAX_BRIDGE_TELEMETRY_ITEMS:]
+                        await self._push_telemetry()
+                elif method == "Network.loadingFailed":
+                    if not params.get("canceled"):
+                        meta = self._req_meta.get(str(params.get("requestId") or ""), {})
+                        self._failed_requests.append(
+                            {
+                                "ts": int(time.time() * 1000),
+                                "method": meta.get("method", "GET"),
+                                "url": str(meta.get("url") or "")[:240],
+                                "status": 0,
+                                "errorText": str(params.get("errorText") or "Network loading failed")[:120],
+                            }
+                        )
+                        self._failed_requests = self._failed_requests[-MAX_BRIDGE_TELEMETRY_ITEMS:]
+                        await self._push_telemetry()
         except asyncio.CancelledError:
             pass
         except Exception as exc:
@@ -2457,6 +2628,93 @@ async def browser_viewport_ws(websocket: WebSocket):
                     await websocket.send_text(
                         json.dumps({"type": "clipboard_copied", "target_id": bridge.target_id, "text": ""})
                     )
+            elif mtype == "clear_telemetry":
+                await bridge.clear_telemetry()
+            elif mtype == "inspect_element":
+                px = float(msg.get("x", 0))
+                py = float(msg.get("y", 0))
+                inspect_js = f"""(() => {{
+                  const el = document.elementFromPoint({px}, {py});
+                  if (!el) return null;
+                  const buildSelector = (node) => {{
+                    if (node.id) return `${{node.tagName.toLowerCase()}}#${{CSS.escape ? CSS.escape(node.id) : node.id}}`;
+                    const parts = [];
+                    let cur = node;
+                    for (let d = 0; d < 4 && cur && cur.nodeType === 1 && cur !== document.body; d++) {{
+                      let seg = cur.tagName.toLowerCase();
+                      if (cur.id) {{
+                        seg += `#${{CSS.escape ? CSS.escape(cur.id) : cur.id}}`;
+                        parts.unshift(seg);
+                        break;
+                      }}
+                      const cls = Array.from(cur.classList || []).slice(0, 2).join('.');
+                      if (cls) seg += `.${{cls}}`;
+                      parts.unshift(seg);
+                      cur = cur.parentElement;
+                    }}
+                    return parts.join(' > ') || node.tagName.toLowerCase();
+                  }};
+                  const r = el.getBoundingClientRect();
+                  const cs = window.getComputedStyle(el);
+                  return {{
+                    url: location.href,
+                    tag: el.tagName.toLowerCase(),
+                    id: el.id || '',
+                    selector: buildSelector(el),
+                    classes: Array.from(el.classList || []).join(' '),
+                    role: el.getAttribute('role') || '',
+                    ariaLabel: el.getAttribute('aria-label') || '',
+                    dataTestId: el.getAttribute('data-testid') || '',
+                    text: String(el.innerText || el.value || '').trim().slice(0, 240),
+                    outerHTML: String(el.outerHTML || '').slice(0, 420),
+                    rect: {{ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }},
+                    styles: {{
+                      display: cs.display,
+                      position: cs.position,
+                      zIndex: cs.zIndex,
+                      color: cs.color,
+                      backgroundColor: cs.backgroundColor,
+                    }},
+                  }};
+                }})()"""
+                try:
+                    res = await bridge.send_cmd(
+                        "Runtime.evaluate",
+                        {"expression": inspect_js, "returnByValue": True},
+                        timeout=3.0,
+                    )
+                    el_info = (res.get("result") or {}).get("value")
+                    if not isinstance(el_info, dict):
+                        raise RuntimeError("No DOM element found at clicked coordinates")
+                    md_lines = [
+                        f"# Picked Browser Element (`{el_info.get('selector', '')}`)",
+                        f"- **URL:** `{el_info.get('url', '')}`",
+                        f"- **Selector:** `{el_info.get('selector', '')}`",
+                        f"- **Tag / Classes:** `<{el_info.get('tag', '')}>` · `{el_info.get('classes', '')}`",
+                        f"- **Bounds:** `{el_info.get('rect', {})}`",
+                        f"- **Computed Styles:** `{el_info.get('styles', {})}`",
+                    ]
+                    if el_info.get("text"):
+                        md_lines.append(f"- **Visible Text:** {el_info['text']!r}")
+                    if el_info.get("outerHTML"):
+                        md_lines.extend(["", "```html", str(el_info["outerHTML"]), "```"])
+                    md_doc = "\n".join(md_lines) + "\n"
+                    host_slug = urllib.parse.urlparse(str(el_info.get("url") or "")).netloc or "element"
+                    fname, fpath, fbytes = _write_private_diagnostic_md(md_doc, "element", host_slug)
+                    await websocket.send_text(
+                        json.dumps(
+                            {
+                                "type": "element_inspected",
+                                "target_id": bridge.target_id,
+                                "element": el_info,
+                                "filename": fname,
+                                "path": fpath,
+                                "size": _format_file_size(fbytes),
+                            }
+                        )
+                    )
+                except Exception as exc:
+                    await websocket.send_text(json.dumps({"type": "error", "message": f"Pick Element failed: {exc}"}))
     except WebSocketDisconnect:
         pass
     except Exception as exc:
