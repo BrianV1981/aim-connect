@@ -23,6 +23,10 @@ export default function BrowserPane({
 }) {
   const [daemonRunning, setDaemonRunning] = useState(false);
   const [startingDaemon, setStartingDaemon] = useState(false);
+  const [isHeadless, setIsHeadless] = useState(true);
+  const [hasDisplay, setHasDisplay] = useState(true);
+  const [cleanSignIn, setCleanSignIn] = useState({ active: false, pid: 0, url: '' });
+  const [switchingWindowMode, setSwitchingWindowMode] = useState(false);
   const [tabs, setTabs] = useState([]);
   const [favorites, setFavorites] = useState([]);
   const [activeTargetId, setActiveTargetId] = useState('');
@@ -106,6 +110,11 @@ export default function BrowserPane({
       if (!res.ok) return null;
       const data = await res.json();
       setDaemonRunning(Boolean(data.running));
+      if (typeof data.headless === 'boolean') setIsHeadless(data.headless);
+      if (typeof data.has_display === 'boolean') setHasDisplay(data.has_display);
+      if (data.clean_signin && typeof data.clean_signin === 'object') {
+        setCleanSignIn(data.clean_signin);
+      }
       if (Array.isArray(data.favorites)) {
         setFavorites(data.favorites);
       }
@@ -650,6 +659,118 @@ export default function BrowserPane({
     setTimeout(() => setExtFlash(false), 1400);
   };
 
+  const authHeaders = () => {
+    const tok =
+      apiToken ||
+      localStorage.getItem('aim-token') ||
+      localStorage.getItem('aim-api-token') ||
+      '';
+    return {
+      'Content-Type': 'application/json',
+      ...(tok ? { 'x-api-token': tok } : {}),
+    };
+  };
+
+  const handleToggleHostWindow = async () => {
+    if (switchingWindowMode) return;
+    const nextAction = daemonRunning && !isHeadless ? 'hide' : 'show';
+    setSwitchingWindowMode(true);
+    setStatusMsg(
+      nextAction === 'show'
+        ? 'Opening live :9222 browser window on host desktop...'
+        : 'Docking live browser back to headless mode...'
+    );
+    try {
+      const res = await fetch('/api/browser/host-window', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          action: nextAction,
+          url: candidateUrl || 'https://accounts.google.com',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusMsg(data.detail || 'Could not switch host window mode');
+        return;
+      }
+      setDaemonRunning(Boolean(data.running));
+      setIsHeadless(Boolean(data.headless));
+      const nextTabs = (data.tabs || []).filter((t) => !closingIdsRef.current.has(t.id));
+      setTabs(nextTabs);
+      const nextTid = nextTabs.find((t) => t.id === activeTargetRef.current)?.id || nextTabs[0]?.id || '';
+      if (nextTid) {
+        setActiveTargetId(nextTid);
+        activeTargetRef.current = nextTid;
+        connectScreencast(nextTid);
+      }
+      setStatusMsg('');
+    } catch (err) {
+      setStatusMsg(`Host window switch failed: ${err.message}`);
+    } finally {
+      setSwitchingWindowMode(false);
+    }
+  };
+
+  const handleStartCleanSignIn = async (overrideUrl = '') => {
+    if (switchingWindowMode) return;
+    setSwitchingWindowMode(true);
+    setStatusMsg('Launching stock zero-CDP Chrome on host desktop for trusted Sign-In / 2FA...');
+    try {
+      const res = await fetch('/api/browser/clean-signin', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          url: overrideUrl || candidateUrl || 'https://accounts.google.com',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusMsg(data.detail || 'Clean Sign-In launch failed');
+        return;
+      }
+      setDaemonRunning(Boolean(data.running));
+      if (data.clean_signin) setCleanSignIn(data.clean_signin);
+      setStatusMsg('');
+    } catch (err) {
+      setStatusMsg(`Clean Sign-In failed: ${err.message}`);
+    } finally {
+      setSwitchingWindowMode(false);
+    }
+  };
+
+  const handleResumeCleanSignIn = async (mode = 'headless') => {
+    if (switchingWindowMode) return;
+    setSwitchingWindowMode(true);
+    setStatusMsg('Saving cookies and resuming :9222 Co-Pilot mirror...');
+    try {
+      const res = await fetch('/api/browser/clean-signin/resume', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ mode }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusMsg(data.detail || 'Resume failed');
+        return;
+      }
+      setCleanSignIn(data.clean_signin || { active: false, pid: 0, url: '' });
+      setDaemonRunning(Boolean(data.running));
+      setIsHeadless(Boolean(data.headless));
+      const nextTabs = (data.tabs || []).filter((t) => !closingIdsRef.current.has(t.id));
+      setTabs(nextTabs);
+      const nextTid = nextTabs[0]?.id || '';
+      setActiveTargetId(nextTid);
+      activeTargetRef.current = nextTid;
+      setStatusMsg('');
+      if (nextTid) connectScreencast(nextTid);
+    } catch (err) {
+      setStatusMsg(`Resume failed: ${err.message}`);
+    } finally {
+      setSwitchingWindowMode(false);
+    }
+  };
+
   const handleScreenshotToChat = async (ev) => {
     const captureFull = Boolean(shotFullPage || ev?.shiftKey);
     try {
@@ -814,6 +935,36 @@ export default function BrowserPane({
                 <Icon name="key" size={12} />
                 <span>TYPE / 2FA</span>
               </button>
+              {hasDisplay && (
+                <>
+                  <button
+                    type="button"
+                    className={`fav-chip ${!isHeadless ? 'active' : ''}`}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                    disabled={switchingWindowMode}
+                    onClick={handleToggleHostWindow}
+                    title={
+                      !isHeadless
+                        ? 'Live :9222 Chrome window is open on your host desktop — click to dock back to headless'
+                        : 'Pop out the actual live mirrored :9222 Chrome window onto your host desktop (WSLg)'
+                    }
+                  >
+                    <Icon name="monitor" size={12} />
+                    <span>{!isHeadless ? 'DOCK WINDOW' : 'POPOUT LIVE'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`fav-chip ${cleanSignIn?.active ? 'active' : ''}`}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                    disabled={switchingWindowMode}
+                    onClick={() => handleStartCleanSignIn()}
+                    title="Temporarily pause :9222 CDP and open stock zero-CDP Chrome on the exact profile so Google Sign-In / Passkeys / 2FA never block automation"
+                  >
+                    <Icon name="shield" size={12} />
+                    <span>CLEAN LOGIN</span>
+                  </button>
+                </>
+              )}
             </>
           )}
         </div>
@@ -823,8 +974,8 @@ export default function BrowserPane({
             type="button"
             className={`cp-action-icon-btn ${extFlash ? 'flash-ok' : ''}`}
             onClick={handleOpenExternalBrowser}
-            title={`Open in External Browser (${candidateUrl || 'about:blank'})`}
-            aria-label="Open in External Browser"
+            title={`Open URL in Client Device Browser — separate cookies (${candidateUrl || 'about:blank'})`}
+            aria-label="Open URL in Client Device Browser"
           >
             <Icon name={extFlash ? 'check' : 'externalLink'} size={13} />
           </button>
@@ -1161,6 +1312,18 @@ export default function BrowserPane({
                 <Icon name="gamepad" size={12} />
                 <span>{takeoverActive ? 'IN CONTROL · 2FA READY' : 'TAKE CONTROL & 2FA'}</span>
               </button>
+              {hasDisplay && (
+                <button
+                  type="button"
+                  className="fav-chip"
+                  disabled={switchingWindowMode}
+                  onClick={() => handleStartCleanSignIn(waitingTab.url || '')}
+                  title="Google blocking sign-in? Pause CDP and open stock desktop Chrome on this exact profile to complete 2FA"
+                >
+                  <Icon name="shield" size={11} />
+                  <span>CLEAN DESKTOP LOGIN</span>
+                </button>
+              )}
               {hasLinkedFleetSession && onSendSessionCommand && (
                 <button
                   type="button"
@@ -1374,19 +1537,66 @@ export default function BrowserPane({
         )}
 
         {!daemonRunning ? (
-          <div className="browser-offline-placeholder" style={{ margin: 'auto', textAlign: 'center', padding: '24px' }}>
-            <p style={{ margin: '0 0 12px 0', color: 'var(--text-secondary)', fontSize: '12.5px', fontFamily: 'var(--font-mono)' }}>
-              {statusMsg || 'Headless CDP browser daemon is idle on :9222 (0% RAM/CPU).'}
-            </p>
-            <button
-              type="button"
-              className="neon-cta-btn"
-              disabled={startingDaemon}
-              onClick={handleStartBrowser}
-            >
-              <Icon name="globe" size={14} />
-              <span>{startingDaemon ? 'LAUNCHING CHROMIUM...' : 'LAUNCH CO-PILOT BROWSER'}</span>
-            </button>
+          <div className="browser-offline-placeholder" style={{ margin: 'auto', textAlign: 'center', padding: '24px', maxWidth: '520px' }}>
+            {cleanSignIn?.active ? (
+              <>
+                <p style={{ margin: '0 0 8px 0', color: 'var(--accent)', fontSize: '12px', fontWeight: 700, fontFamily: 'var(--font-mono)' }}>
+                  CLEAN HOST SIGN-IN WINDOW OPEN (PID {cleanSignIn.pid})
+                </p>
+                <p style={{ margin: '0 0 14px 0', color: 'var(--text-secondary)', fontSize: '11.5px', fontFamily: 'var(--font-mono)', lineHeight: 1.5 }}>
+                  Stock Chrome is open on your host desktop without CDP flags ({cleanSignIn.url || 'accounts.google.com'}). Complete Google login / 2FA there, then resume Co-Pilot (or simply close that Chrome window).
+                </p>
+                <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="neon-cta-btn"
+                    disabled={switchingWindowMode}
+                    onClick={() => handleResumeCleanSignIn('headless')}
+                  >
+                    <Icon name="check" size={14} />
+                    <span>{switchingWindowMode ? 'RESUMING...' : 'SAVE COOKIES & RESUME CO-PILOT'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="subbar-util-btn"
+                    disabled={switchingWindowMode}
+                    onClick={() => handleResumeCleanSignIn('headed')}
+                  >
+                    <Icon name="monitor" size={13} />
+                    <span>RESUME WITH HOST POPOUT</span>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p style={{ margin: '0 0 12px 0', color: 'var(--text-secondary)', fontSize: '12.5px', fontFamily: 'var(--font-mono)' }}>
+                  {statusMsg || 'Headless CDP browser daemon is idle on :9222 (0% RAM/CPU).'}
+                </p>
+                <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="neon-cta-btn"
+                    disabled={startingDaemon || switchingWindowMode}
+                    onClick={handleStartBrowser}
+                  >
+                    <Icon name="globe" size={14} />
+                    <span>{startingDaemon ? 'LAUNCHING CHROME...' : 'LAUNCH CO-PILOT BROWSER'}</span>
+                  </button>
+                  {hasDisplay && (
+                    <button
+                      type="button"
+                      className="subbar-util-btn"
+                      disabled={startingDaemon || switchingWindowMode}
+                      onClick={() => handleStartCleanSignIn()}
+                      title="Open stock desktop Chrome first to sign into Google without CDP flags"
+                    >
+                      <Icon name="shield" size={13} />
+                      <span>CLEAN GOOGLE SIGN-IN</span>
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         ) : (
           <div className="browser-canvas-wrap" style={{ flex: 1, minHeight: 0, position: 'relative' }}>

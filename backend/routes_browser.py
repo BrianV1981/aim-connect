@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import threading
@@ -556,14 +557,266 @@ def _merge_tabs_with_leases(raw_targets: list[dict]) -> list[dict]:
     return enriched
 
 
-async def _collect_browser_status(target_id: str = "") -> dict:
+def _build_gui_spawn_env(
+    base_env: dict[str, str] | None = None,
+    x11_dir: str | None = None,
+) -> tuple[dict[str, str], bool]:
+    """Build subprocess env with WSLg / Linux X11 & Wayland sockets injected when running under systemd (#327)."""
+    env = dict(base_env if base_env is not None else os.environ)
+    if os.name == "nt":
+        return env, True
+
+    resolved_x11 = x11_dir or env.get("AIM_X11_SOCKET_DIR") or "/tmp/.X11-unix"
+    if not env.get("DISPLAY") and os.path.exists(os.path.join(resolved_x11, "X0")):
+        env["DISPLAY"] = ":0"
+
+    uid = os.getuid() if hasattr(os, "getuid") else 1000
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    if not env.get("WAYLAND_DISPLAY") and os.path.exists(os.path.join(runtime_dir, "wayland-0")):
+        env["WAYLAND_DISPLAY"] = "wayland-0"
+        env.setdefault("XDG_RUNTIME_DIR", runtime_dir)
+
+    has_display = bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+    return env, has_display
+
+
+def _clean_signin_state_path() -> str:
+    return os.path.join(_get_state_dir(), "clean_signin.json")
+
+
+def _get_clean_signin_status(is_pid_alive_fn: Callable[[int], bool] = _is_pid_alive) -> dict:
+    raw = _read_json_file(_clean_signin_state_path(), None)
+    if not isinstance(raw, dict) or not raw.get("active"):
+        return {"active": False, "pid": 0, "url": ""}
+    pid = int(raw.get("pid") or 0)
+    if pid > 0 and is_pid_alive_fn(pid):
+        return {
+            "active": True,
+            "pid": pid,
+            "url": str(raw.get("url") or ""),
+            "startedAt": int(raw.get("startedAt") or 0),
+        }
+    return {"active": False, "pid": 0, "url": ""}
+
+
+async def _stop_cdp_daemon_process() -> bool:
+    """Detach screencast bridges and gracefully stop the loopback CDP browser so SQLite cookies flush (#327, #328)."""
+    for bridge in list(_ACTIVE_BROWSER_BRIDGES):
+        try:
+            await bridge.close()
+        except Exception:
+            pass
+
+    port = _get_cdp_port()
+    profile_dir = _get_profile_dir()
+    pid_file = os.path.join(profile_dir, ".aim-browser-cdp.pid")
+
+    try:
+        ver = await _cdp_http_json("/json/version", timeout=1.0)
+        raw_bws = (ver or {}).get("webSocketDebuggerUrl") or ""
+        if raw_bws:
+            bws_url = _validate_cdp_browser_ws_url(raw_bws, port)
+            async with websockets.connect(bws_url, max_size=2 * 1024 * 1024) as bws:
+                await bws.send(json.dumps({"id": 1, "method": "Browser.close", "params": {}}))
+                await asyncio.sleep(0.15)
+    except Exception:
+        pass
+
+    pid = 0
+    try:
+        with open(pid_file, "r", encoding="utf-8") as fh:
+            pid = int((fh.read() or "").strip() or 0)
+    except Exception:
+        pid = 0
+
+    if pid > 0 and _is_pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(20):
+            if not _is_pid_alive(pid):
+                break
+            await asyncio.sleep(0.12)
+        if _is_pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    for _ in range(15):
+        try:
+            await _cdp_http_json("/json/version", timeout=0.4)
+            await asyncio.sleep(0.15)
+        except Exception:
+            break
+
+    try:
+        if os.path.exists(pid_file):
+            os.unlink(pid_file)
+    except OSError:
+        pass
+    return True
+
+
+async def _spawn_cdp_process(
+    initial_url: str = "about:blank",
+    use_headless: bool = True,
+    visible_window: bool = False,
+) -> dict:
+    binary = _find_browser_binary()
+    if not binary:
+        raise HTTPException(
+            status_code=503,
+            detail="No Chrome/Chromium binary found on host. Install google-chrome-stable or set BROWSER_BIN.",
+        )
+
+    port = _get_cdp_port()
+    profile_dir = _get_profile_dir()
+    spawn_env, _ = _build_gui_spawn_env()
+
+    args = [
+        binary,
+        "--disable-dev-shm-usage",
+        "--password-store=basic",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
+        f"--remote-debugging-address={CDP_LOOPBACK_HOST}",
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--window-size=1280,800",
+    ]
+    if use_headless:
+        args.append("--headless=new")
+    elif not visible_window:
+        args.append("--start-minimized")
+    args.append(initial_url)
+
+    proc = subprocess.Popen(
+        args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=spawn_env,
+    )
+    pid_file = os.path.join(profile_dir, ".aim-browser-cdp.pid")
+    try:
+        with open(pid_file, "w", encoding="utf-8") as f:
+            f.write(str(proc.pid))
+    except OSError:
+        pass
+
+    for _ in range(25):
+        status = await _collect_browser_status()
+        if status["running"]:
+            return {**status, "started": True, "headless": use_headless}
+        await asyncio.sleep(0.25)
+
+    raise HTTPException(status_code=504, detail=f"Chrome CDP did not start on {CDP_LOOPBACK_HOST}:{port}")
+
+
+async def _restore_saved_tabs_and_leases(saved_tabs: list[dict]) -> None:
+    """Re-bind saved tab URLs and lease metadata onto a freshly restarted :9222 browser (#327)."""
+    if not saved_tabs:
+        return
+    try:
+        targets = await _cdp_http_json("/json/list", timeout=2.0)
+    except Exception:
+        targets = []
+    pages = [t for t in (targets if isinstance(targets, list) else []) if isinstance(t, dict) and t.get("type") == "page"]
+    restored_leases: dict[str, dict] = {}
+    new_order: list[str] = []
+    now_ms = int(time.time() * 1000)
+
+    first = saved_tabs[0]
+    if pages:
+        first_tid = pages[0].get("id", "")
+        if first_tid:
+            new_order.append(first_tid)
+            if first.get("lease"):
+                restored_leases[first["lease"]] = {
+                    "lease": first["lease"],
+                    "targetId": first_tid,
+                    "actor": first.get("actor") or first["lease"],
+                    "session": first.get("session") or "",
+                    "url": first.get("url") or "about:blank",
+                    "title": first.get("title") or "",
+                    "waitingForHuman": first.get("waitingForHuman"),
+                    "updatedAt": now_ms,
+                }
+
+    for extra in saved_tabs[1:]:
+        raw_u = extra.get("url") or "about:blank"
+        try:
+            clean_u = _normalize_nav_url(raw_u)
+        except ValueError:
+            clean_u = "about:blank"
+        try:
+            created = await _cdp_open_tab(clean_u, background=True)
+            tid = created.get("id", "")
+            if tid:
+                new_order.append(tid)
+                if extra.get("lease"):
+                    restored_leases[extra["lease"]] = {
+                        "lease": extra["lease"],
+                        "targetId": tid,
+                        "actor": extra.get("actor") or extra["lease"],
+                        "session": extra.get("session") or "",
+                        "url": clean_u,
+                        "title": extra.get("title") or "",
+                        "waitingForHuman": extra.get("waitingForHuman"),
+                        "updatedAt": now_ms,
+                    }
+        except Exception:
+            continue
+
+    if new_order:
+        _KNOWN_TAB_ORDER[:] = new_order
+    if restored_leases:
+        _write_leases(restored_leases)
+
+
+async def _reconcile_exited_clean_signin() -> None:
+    """Auto-resume :9222 when the Operator closes the desktop Clean Sign-In Chrome window directly (#327)."""
+    cpath = _clean_signin_state_path()
+    raw = _read_json_file(cpath, None)
+    if not isinstance(raw, dict) or not raw.get("active"):
+        return
+    pid = int(raw.get("pid") or 0)
+    if pid > 0 and _is_pid_alive(pid):
+        return
+    saved_tabs = raw.get("saved_tabs") if isinstance(raw.get("saved_tabs"), list) else []
+    fallback_url = str(raw.get("url") or (saved_tabs[0].get("url") if saved_tabs else "about:blank") or "about:blank")
+    try:
+        os.unlink(cpath)
+    except OSError:
+        pass
+    try:
+        await _spawn_cdp_process(initial_url=fallback_url, use_headless=True, visible_window=False)
+        if saved_tabs:
+            await _restore_saved_tabs_and_leases(saved_tabs)
+    except Exception:
+        pass
+
+
+async def _collect_browser_status(target_id: str = "", _reconcile: bool = True) -> dict:
+    if _reconcile and os.path.exists(_clean_signin_state_path()):
+        await _reconcile_exited_clean_signin()
     port = _get_cdp_port()
     hud = _read_hud(target_id=target_id)
     favorites = _read_favorites()
+    _, has_display = _build_gui_spawn_env()
+    clean_signin = _get_clean_signin_status()
     try:
         version_info = await _cdp_http_json("/json/version", timeout=1.5)
         targets = await _cdp_http_json("/json/list", timeout=1.5)
         tabs = _merge_tabs_with_leases(targets if isinstance(targets, list) else [])
+        ua_sig = f"{version_info.get('User-Agent', '')} {version_info.get('Browser', '')}"
+        is_headless = bool(re.search(r"headlesschrome", ua_sig, re.IGNORECASE))
         waiting_leases = [
             {
                 "lease": t["lease"],
@@ -577,6 +830,9 @@ async def _collect_browser_status(target_id: str = "") -> dict:
         ]
         return {
             "running": True,
+            "headless": is_headless,
+            "has_display": has_display,
+            "clean_signin": clean_signin,
             "cdp_port": port,
             "browser": version_info.get("Browser", "Chromium"),
             "tabs": tabs,
@@ -587,6 +843,9 @@ async def _collect_browser_status(target_id: str = "") -> dict:
     except Exception:
         return {
             "running": False,
+            "headless": True,
+            "has_display": has_display,
+            "clean_signin": clean_signin,
             "cdp_port": port,
             "browser": "",
             "tabs": [],
@@ -600,7 +859,7 @@ def _find_browser_binary() -> str | None:
     env_bin = (os.environ.get("BROWSER_BIN") or "").strip()
     if env_bin and (os.path.isfile(env_bin) or shutil.which(env_bin)):
         return env_bin
-    for candidate in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"):
+    for candidate in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "chrome"):
         resolved = shutil.which(candidate)
         if resolved:
             return resolved
@@ -683,9 +942,22 @@ async def get_browser_status(target_id: str = ""):
     return await _collect_browser_status(target_id=clean_tid)
 
 
+class HostWindowRequest(BaseModel):
+    action: str = "show"  # show | hide
+    url: str = ""
+
+
+class CleanSignInRequest(BaseModel):
+    url: str = ""
+
+
+class CleanSignInResumeRequest(BaseModel):
+    mode: str = "headless"  # headless | headed
+
+
 @router.post("/api/browser/start", dependencies=[Depends(verify_token), Depends(require_admin)])
 async def start_browser_daemon(req: BrowserStartRequest | None = None):
-    """Idempotently start local loopback Chromium CDP daemon on 127.0.0.1 (#240)."""
+    """Idempotently start local loopback Chromium CDP daemon on 127.0.0.1 (#240, #326, #327)."""
     body = req or BrowserStartRequest()
     try:
         initial_url = _normalize_nav_url(body.url)
@@ -696,58 +968,171 @@ async def start_browser_daemon(req: BrowserStartRequest | None = None):
     if current["running"]:
         return {**current, "started": False}
 
-    binary = _find_browser_binary()
-    if not binary:
+    use_headless = body.mode != "headed"
+    visible_win = body.mode == "headed_visible"
+    return await _spawn_cdp_process(initial_url=initial_url, use_headless=use_headless, visible_window=visible_win)
+
+
+@router.post("/api/browser/host-window", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def toggle_host_browser_window(req: HostWindowRequest | None = None):
+    """Pop out the live :9222 Chrome profile onto the host/WSLg desktop or dock back to headless (#327)."""
+    body = req or HostWindowRequest()
+    action = (body.action or "show").strip().lower()
+    if action not in ("show", "hide"):
+        raise HTTPException(status_code=400, detail="action must be 'show' or 'hide'")
+
+    _, has_display = _build_gui_spawn_env()
+    if action == "show" and not has_display:
         raise HTTPException(
-            status_code=503,
-            detail="No Chromium/Chrome binary found on host. Install chromium or set BROWSER_BIN.",
+            status_code=409,
+            detail="No host GUI display (WSLg / X11 / Wayland) detected on server.",
         )
 
-    port = _get_cdp_port()
-    profile_dir = _get_profile_dir()
-    # Default mode="auto" to --headless=new so Chromium never pops onto the Operator's WSL2/Linux desktop (#258)
-    use_headless = body.mode != "headed"
+    current = await _collect_browser_status()
+    saved_tabs = list(current.get("tabs") or [])
+    fallback_url = "https://accounts.google.com"
+    if body.url:
+        try:
+            fallback_url = _normalize_nav_url(body.url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    elif saved_tabs:
+        fallback_url = saved_tabs[0].get("url") or "about:blank"
 
+    if action == "show":
+        if current.get("running") and not current.get("headless", True):
+            try:
+                _, ws_url, _ = await _resolve_target_ws(saved_tabs[0]["id"] if saved_tabs else "")
+                async with websockets.connect(ws_url, max_size=4 * 1024 * 1024) as cdp_ws:
+                    await cdp_ws.send(json.dumps({"id": 1, "method": "Browser.getWindowForTarget", "params": {}}))
+                    win_msg = json.loads(await asyncio.wait_for(cdp_ws.recv(), timeout=2.0))
+                    wid = (win_msg.get("result") or {}).get("windowId")
+                    if wid is not None:
+                        await cdp_ws.send(
+                            json.dumps(
+                                {"id": 2, "method": "Browser.setWindowBounds", "params": {"windowId": wid, "bounds": {"windowState": "normal"}}}
+                            )
+                        )
+                        await asyncio.wait_for(cdp_ws.recv(), timeout=2.0)
+                    await cdp_ws.send(json.dumps({"id": 3, "method": "Page.bringToFront", "params": {}}))
+            except Exception:
+                pass
+            return await _collect_browser_status()
+
+        await _stop_cdp_daemon_process()
+        await _spawn_cdp_process(initial_url=fallback_url, use_headless=False, visible_window=True)
+        if saved_tabs:
+            await _restore_saved_tabs_and_leases(saved_tabs)
+        return await _collect_browser_status()
+
+    # action == "hide": return headed window cleanly to background --headless=new
+    await _stop_cdp_daemon_process()
+    await _spawn_cdp_process(initial_url=fallback_url, use_headless=True, visible_window=False)
+    if saved_tabs:
+        await _restore_saved_tabs_and_leases(saved_tabs)
+    return await _collect_browser_status()
+
+
+@router.post("/api/browser/clean-signin", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def start_clean_host_signin(req: CleanSignInRequest | None = None):
+    """Pause :9222 CDP and open stock zero-CDP Chrome on ~/.cache/aim-browser-profile for Google OAuth/2FA (#327)."""
+    body = req or CleanSignInRequest()
+    spawn_env, has_display = _build_gui_spawn_env()
+    if not has_display:
+        raise HTTPException(
+            status_code=409,
+            detail="No host GUI display (WSLg / X11 / Wayland) detected on server.",
+        )
+
+    binary = _find_browser_binary()
+    if not binary:
+        raise HTTPException(status_code=503, detail="No Chrome/Chromium binary found on host.")
+
+    current = await _collect_browser_status()
+    saved_tabs = list(current.get("tabs") or [])
+    raw_target_url = (body.url or "").strip() or (saved_tabs[0].get("url") if saved_tabs else "") or "https://accounts.google.com"
+    try:
+        clean_url = _normalize_nav_url(raw_target_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if clean_url == "about:blank":
+        clean_url = "https://accounts.google.com"
+
+    await _stop_cdp_daemon_process()
+
+    profile_dir = _get_profile_dir()
     args = [
         binary,
-        "--disable-dev-shm-usage",
-        "--disable-background-timer-throttling",
-        "--disable-backgrounding-occluded-windows",
-        "--disable-renderer-backgrounding",
-        "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
-        f"--remote-debugging-address={CDP_LOOPBACK_HOST}",
-        f"--remote-debugging-port={port}",
+        "--password-store=basic",
         f"--user-data-dir={profile_dir}",
         "--no-first-run",
         "--no-default-browser-check",
-        "--window-size=1280,800",
+        "--window-size=1280,860",
+        clean_url,
     ]
-    if use_headless:
-        args.append("--headless=new")
-    else:
-        args.append("--start-minimized")
-    args.append(initial_url)
-
     proc = subprocess.Popen(
         args,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+        env=spawn_env,
     )
-    pid_file = os.path.join(profile_dir, ".aim-browser-cdp.pid")
+    _write_json_atomic(
+        _clean_signin_state_path(),
+        {
+            "active": True,
+            "pid": proc.pid,
+            "url": clean_url,
+            "startedAt": int(time.time() * 1000),
+            "saved_tabs": saved_tabs,
+        },
+    )
+    return await _collect_browser_status()
+
+
+@router.post("/api/browser/clean-signin/resume", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def resume_from_clean_signin(req: CleanSignInResumeRequest | None = None):
+    """Gracefully close stock Clean Sign-In Chrome (flushing Google cookies) and resume :9222 Co-Pilot (#327)."""
+    body = req or CleanSignInResumeRequest()
+    cpath = _clean_signin_state_path()
+    raw = _read_json_file(cpath, {})
+    saved_tabs = raw.get("saved_tabs") if isinstance(raw, dict) and isinstance(raw.get("saved_tabs"), list) else []
+    fallback_url = (
+        (saved_tabs[0].get("url") if saved_tabs else "")
+        or (raw.get("url") if isinstance(raw, dict) else "")
+        or "about:blank"
+    )
+    pid = int(raw.get("pid") or 0) if isinstance(raw, dict) else 0
+    if pid > 0 and _is_pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(25):
+            if not _is_pid_alive(pid):
+                break
+            await asyncio.sleep(0.12)
+        if _is_pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
     try:
-        with open(pid_file, "w", encoding="utf-8") as f:
-            f.write(str(proc.pid))
+        if os.path.exists(cpath):
+            os.unlink(cpath)
     except OSError:
         pass
 
-    for _ in range(25):
-        status = await _collect_browser_status()
-        if status["running"]:
-            return {**status, "started": True, "headless": use_headless}
-        await asyncio.sleep(0.3)
-
-    raise HTTPException(status_code=504, detail=f"Chromium CDP did not start on {CDP_LOOPBACK_HOST}:{port}")
+    use_headless = (body.mode or "headless").strip().lower() != "headed"
+    await _spawn_cdp_process(
+        initial_url=fallback_url,
+        use_headless=use_headless,
+        visible_window=not use_headless,
+    )
+    if saved_tabs:
+        await _restore_saved_tabs_and_leases(saved_tabs)
+    return await _collect_browser_status()
 
 
 async def _cdp_open_tab(clean_url: str, background: bool = False) -> dict:
