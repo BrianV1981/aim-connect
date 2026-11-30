@@ -22,6 +22,16 @@ def _resolve_rp_id(request: Request) -> str:
     return host.split(":")[0].strip() or "localhost"
 
 
+def _resolve_origin(request: Request) -> str:
+    """Resolve expected WebAuthn origin, honoring X-Forwarded-Proto: https behind tailscale serve / cloudflared (#338)."""
+    explicit = (request.headers.get("origin") or "").strip()
+    if explicit:
+        return explicit
+    host = request.headers.get("host") or request.url.netloc
+    scheme = "https" if request.headers.get("x-forwarded-proto") == "https" else request.url.scheme
+    return f"{scheme}://{host}"
+
+
 class WebAuthnVerifyReq(BaseModel):
     response: dict
 
@@ -45,7 +55,7 @@ def webauthn_register_verify(req: WebAuthnVerifyReq, request: Request, x_api_tok
     role, username = _get_user_from_token(x_api_token)
     user_key = username or "admin"
     rp_id = _resolve_rp_id(request)
-    origin = request.headers.get("origin") or f"{request.url.scheme}://{request.headers.get('host', request.url.netloc)}"
+    origin = _resolve_origin(request)
     success = webauthn_mgr.verify_registration(user_key, req.response, rp_id=rp_id, origin=origin)
     if not success:
         raise HTTPException(status_code=400, detail="Registration failed")
@@ -70,9 +80,7 @@ def webauthn_auth_verify(req: WebAuthnAuthVerifyReq, request: Request):
         user_name = "admin"
         
     rp_id = _resolve_rp_id(request)
-    origin = request.headers.get("origin") or f"{request.url.scheme}://{request.headers.get('host', request.url.netloc)}"
-    if request.headers.get('x-forwarded-proto') == 'https' and not request.headers.get("origin"):
-        origin = f"https://{request.headers.get('host', request.url.netloc)}"
+    origin = _resolve_origin(request)
     success = webauthn_mgr.verify_authentication(user_name, req.response, rp_id=rp_id, origin=origin)
     if not success:
         raise HTTPException(status_code=401, detail="Authentication failed")

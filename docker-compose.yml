@@ -9,12 +9,15 @@ services:
         required: false
     environment:
       - ALLOW_HTTP=${ALLOW_HTTP:-true}
+      - AIM_TAILSCALE_MODE=${AIM_TAILSCALE_MODE:-false}
     volumes:
       - ./workspace:/app/workspace
       - aim-auth-data:/app/auth_data
+      - aim-tools-data:/app/.local
     restart: unless-stopped
     stdin_open: true
     tty: true
 
 volumes:
   aim-auth-data:
+  aim-tools-data:

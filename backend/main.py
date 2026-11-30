@@ -1,4 +1,5 @@
 import glob
+import ipaddress
 import subprocess
 import sys
 
@@ -77,15 +78,40 @@ app.add_middleware(
 )
 
 # --- HTTPS Enforcement Middleware ---
+_TAILSCALE_IPV4_NET = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_IPV6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+
+
+def is_tailscale_client_ip(host: str) -> bool:
+    """Return True iff host is inside Tailscale's WireGuard CGNAT (100.64.0.0/10) or ULA (fd7a:115c:a1e0::/48) ranges (#338)."""
+    if not host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return False
+    if addr.version == 4:
+        return addr in _TAILSCALE_IPV4_NET
+    return addr in _TAILSCALE_IPV6_NET
+
+
+def is_tailscale_mode_enabled() -> bool:
+    return (os.environ.get("AIM_TAILSCALE_MODE") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 @app.middleware("http")
 async def enforce_https(request: Request, call_next):
-    """Reject plaintext HTTP unless running on localhost or ALLOW_HTTP is set."""
+    """Reject plaintext HTTP unless running on localhost, Tailscale mode (100.64/10), or ALLOW_HTTP is set."""
     if ALLOW_HTTP:
         return await call_next(request)
 
     # Always allow localhost and test clients (dev mode)
     client_host = request.client.host if request.client else ""
     if client_host in ("127.0.0.1", "::1", "localhost", "testclient"):
+        return await call_next(request)
+
+    # Opt-in zero-domain Tailscale mode trusts WireGuard-encrypted tailnet peers while still blocking plain LAN/WAN HTTP (#338)
+    if is_tailscale_mode_enabled() and is_tailscale_client_ip(client_host):
         return await call_next(request)
 
     # Always allow /api/health (Docker HEALTHCHECK runs over HTTP internally)

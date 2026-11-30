@@ -96,10 +96,11 @@ If you prefer running each setup step manually instead of `./scripts/quickstart.
 ## 🐳 Deployment (Docker)
 
 AIM-Connect includes a multi-stage `Dockerfile` and `docker-compose.yml`:
-- **Stage 1** compiles the React frontend bundle.
-- **Stage 2** runs the FastAPI + `tmux` backend as a non-root user (`appuser`) with `/api/health` checks.
-- Persists 3FA hashes, TOTP secrets, and WebAuthn passkeys in the `aim-auth-data` Docker volume (`/app/auth_data`).
+- **Stage 1** compiles the React frontend bundle (`node:20-bookworm-slim`).
+- **Stage 2** runs FastAPI + `tmux` + `git` + `node`/`npm` + `python3` + `ripgrep` + `jq` + `openssh-client` as a non-root user (`appuser`) with `/api/health` checks.
+- Persists 3FA hashes, TOTP secrets, and WebAuthn passkeys in `aim-auth-data` (`/app/auth_data`), and persists user-installed npm/pip agent CLIs in `aim-tools-data` (`/app/.local`).
 - Binds `127.0.0.1:8000` on the host by default (override via `AIM_BIND_HOST` in `.env`).
+- **Honest Docker vs. Bare-Metal Trade-Off:** Docker creates an **isolated container** `tmux` server—it cannot attach to pre-existing `tmux` sessions on your host OS, and embedded Chrome CDP (`:9222`) is not bundled inside the slim image. Use Docker when you want a self-contained sandbox (`docker exec -it aim-connect npm i -g @openai/codex opencode-ai`), and run natively via `./scripts/quickstart.sh && ./startup.sh` when you want to supervise your host machine's existing `tmux` sessions and local Chrome browser.
 
 ```bash
 docker compose up -d --build
@@ -113,8 +114,8 @@ docker logs aim-connect -f   # capture your initial 3FA QR code, password, and p
 Out of the box, `./startup.sh` listens locally on `http://localhost:8000`. Pick the remote access path that fits how you work:
 
 ### 1. Tailscale (Fastest — Zero Domain Required)
-- **With HTTPS & Passkeys (`tailscale serve`):** Install Tailscale on your host and phone, then run `tailscale serve --bg 8000` to get an automatic `https://<machine>.<tailnet>.ts.net` TLS endpoint (supports WebAuthn FaceID/TouchID passkeys with zero public internet exposure).
-- **Direct Tailnet IP (`http://100.x.x.x:8000`):** Set `ALLOW_HTTP=true` in `.env` (WireGuard already encrypts the tunnel; in Docker also set `AIM_BIND_HOST=100.x.x.x`).
+- **Recommended — HTTPS & Passkeys (`./scripts/tailscale-serve.sh`):** Install Tailscale on your host and phone, then run `./scripts/tailscale-serve.sh on` (`tailscale serve --bg 8000`) to get an automatic `https://<machine>.<tailnet>.ts.net` TLS endpoint with WebAuthn FaceID/TouchID passkey support and zero public internet exposure.
+- **Direct Tailnet IP (`http://100.x.x.x:8000`):** Set `AIM_TAILSCALE_MODE=true` in `.env` to trust WireGuard-encrypted Tailscale CGNAT/ULA peers (`100.64.0.0/10`) while still blocking unencrypted Wi-Fi/LAN HTTP (or set `ALLOW_HTTP=true` for custom private subnets; in Docker also set `AIM_BIND_HOST=100.x.x.x`).
 
 ### 2. Cloudflare Tunnel (Clientless Access From Any Browser)
 - Bind port `8000` to your domain with `cloudflared`. AIM-Connect's 3FA + Passkeys + optional `AES-256-GCM` WebSocket E2EE protect your terminal even on a borrowed laptop with no VPN client installed.
