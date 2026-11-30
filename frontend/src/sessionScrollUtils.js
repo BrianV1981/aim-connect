@@ -1,5 +1,66 @@
 export const HOP_BOTTOM_THRESHOLD_PX = 90;
-export const CLASSIC_NEAR_BOTTOM_PX = 180;
+export const SCROLL_REENGAGE_THRESHOLD_PX = 36;
+export const STAGE_MODE_STORAGE_KEY = 'aim-agent-stage-mode';
+export const AUTOSCROLL_STORAGE_KEY = 'aim-session-autoscroll';
+export const GOLD_SCROLL_MIGRATION_KEY = 'aim-chat-autoscroll-gold-v1';
+
+export function ensureGoldScrollMigration(storage) {
+  if (!storage || typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function') {
+    return;
+  }
+  try {
+    if (storage.getItem(GOLD_SCROLL_MIGRATION_KEY) === '1') {
+      return;
+    }
+    storage.setItem(STAGE_MODE_STORAGE_KEY, 'chat');
+    storage.setItem(AUTOSCROLL_STORAGE_KEY, 'true');
+    storage.setItem(GOLD_SCROLL_MIGRATION_KEY, '1');
+  } catch {
+    // Ignore restricted/private storage environments
+  }
+}
+
+export function loadAgentStageMode(storage) {
+  ensureGoldScrollMigration(storage);
+  try {
+    const raw = storage?.getItem?.(STAGE_MODE_STORAGE_KEY);
+    return raw === 'pty' ? 'pty' : 'chat';
+  } catch {
+    return 'chat';
+  }
+}
+
+export function saveAgentStageMode(storage, mode) {
+  const next = mode === 'pty' ? 'pty' : 'chat';
+  try {
+    storage?.setItem?.(GOLD_SCROLL_MIGRATION_KEY, '1');
+    storage?.setItem?.(STAGE_MODE_STORAGE_KEY, next);
+  } catch {
+    // Ignore storage write errors
+  }
+  return next;
+}
+
+export function loadSessionAutoScroll(storage) {
+  ensureGoldScrollMigration(storage);
+  try {
+    const raw = storage?.getItem?.(AUTOSCROLL_STORAGE_KEY);
+    return raw === 'false' ? false : true;
+  } catch {
+    return true;
+  }
+}
+
+export function saveSessionAutoScroll(storage, enabled) {
+  const next = Boolean(enabled);
+  try {
+    storage?.setItem?.(GOLD_SCROLL_MIGRATION_KEY, '1');
+    storage?.setItem?.(AUTOSCROLL_STORAGE_KEY, String(next));
+  } catch {
+    // Ignore storage write errors
+  }
+  return next;
+}
 
 export function computeScrollDistanceFromBottom(scrollHeight, scrollTop, clientHeight) {
   return Math.max(
@@ -17,28 +78,88 @@ export function isViewportScrolledUp(
   return computeScrollDistanceFromBottom(scrollHeight, scrollTop, clientHeight) > threshold;
 }
 
+export function buildLiveStreamSignature({
+  activeSession = '',
+  turns = [],
+  optimisticCount = 0,
+  fleetStatus = '',
+} = {}) {
+  const list = Array.isArray(turns) ? turns : [];
+  const lastTurn = list[list.length - 1];
+  const tools = Array.isArray(lastTurn?.tools) ? lastTurn.tools : [];
+  const lastTool = tools.length > 0 ? String(tools[tools.length - 1] || '') : '';
+  return [
+    activeSession || '',
+    list.length,
+    lastTurn?.idx ?? '',
+    (lastTurn?.user || '').length,
+    tools.length,
+    lastTool.length,
+    lastTool.slice(-32),
+    (lastTurn?.body || '').length,
+    (lastTurn?.spoken || '').length,
+    Number(optimisticCount) || 0,
+    fleetStatus || '',
+  ].join(':');
+}
+
+export function resolveScrollPinOnScroll({
+  wasPinned = true,
+  distanceFromBottomPx = 0,
+  scrollTopDeltaPx = 0,
+  isProgrammatic = false,
+  reengageThresholdPx = SCROLL_REENGAGE_THRESHOLD_PX,
+} = {}) {
+  const dist = Math.max(0, Number(distanceFromBottomPx) || 0);
+  const delta = Number(scrollTopDeltaPx) || 0;
+
+  // Reaching the bottom always re-engages smart stick-to-bottom.
+  if (dist <= reengageThresholdPx) {
+    return true;
+  }
+
+  // Never drop pin state during our own programmatic scroll adjustments.
+  if (isProgrammatic) {
+    return Boolean(wasPinned);
+  }
+
+  // Real upward movement (scrollbar drag / momentum / wheel scrollTop decrease) disengages immediately.
+  if (delta < -2) {
+    return false;
+  }
+
+  // Container resize (gate banner, composer auto-grow, split resize) or appended content without upward
+  // scrollTop motion preserves the existing pin state so layout shifts never falsely lock autoscroll.
+  return Boolean(wasPinned);
+}
+
 export function decideTurnScrollAction({
-  autoScroll = false,
+  autoScroll = true,
+  autoScrollToggledOn = false,
   wasPinnedBeforeUpdate = true,
   postRenderDistancePx = 0,
   optimisticAdded = false,
-}) {
+} = {}) {
+  const dist = Math.max(0, Number(postRenderDistancePx) || 0);
+
+  // Industry gold standard: submitting your own message or turning Auto-Scroll ON always anchors to bottom.
+  if (optimisticAdded || autoScrollToggledOn) {
+    return { shouldScrollToBottom: true, markUnseenBelow: false };
+  }
+
   if (autoScroll) {
-    if (optimisticAdded || wasPinnedBeforeUpdate) {
+    if (wasPinnedBeforeUpdate) {
       return { shouldScrollToBottom: true, markUnseenBelow: false };
     }
     return {
       shouldScrollToBottom: false,
-      markUnseenBelow: postRenderDistancePx > HOP_BOTTOM_THRESHOLD_PX,
+      markUnseenBelow: dist > HOP_BOTTOM_THRESHOLD_PX,
     };
   }
 
-  // Default (Auto-Scroll OFF): preserve classic non-intrusive reading flow (#261, #277)
-  if (postRenderDistancePx < CLASSIC_NEAR_BOTTOM_PX) {
-    return { shouldScrollToBottom: true, markUnseenBelow: false };
-  }
+  // Explicit Parked Reading Mode (Auto-Scroll OFF): keep viewport parked and light ↓ NEW when content extends below.
   return {
     shouldScrollToBottom: false,
-    markUnseenBelow: postRenderDistancePx > HOP_BOTTOM_THRESHOLD_PX,
+    markUnseenBelow: dist > HOP_BOTTOM_THRESHOLD_PX,
   };
 }

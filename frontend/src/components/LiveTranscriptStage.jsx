@@ -4,14 +4,18 @@ import MarkdownBody from './MarkdownBody';
 import { extractOperatorTurnAttachments } from '../shotMarkupUtils';
 import {
   HOP_BOTTOM_THRESHOLD_PX,
+  buildLiveStreamSignature,
   computeScrollDistanceFromBottom,
   decideTurnScrollAction,
+  resolveScrollPinOnScroll,
 } from '../sessionScrollUtils';
 import {
   computeTurnsSignature,
   shouldShowFreshSessionReset,
 } from '../slashCommandUtils';
 import { resolveGateBannerModel } from '../gatePromptUtils';
+
+const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
 export default function LiveTranscriptStage({
   activeSession = '',
@@ -20,7 +24,7 @@ export default function LiveTranscriptStage({
   operatorSide = 'right',
   termFontSize = 14,
   termTheme = 'match',
-  autoScroll = false,
+  autoScroll = true,
   optimisticMessages = [],
   resetMarker = null,
   onSnapshotMeta,
@@ -43,37 +47,134 @@ export default function LiveTranscriptStage({
   const [isScrolledUp, setIsScrolledUp] = useState(false);
   const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
   const scrollRef = useRef(null);
+  const contentRef = useRef(null);
   const activeSessionRef = useRef(activeSession);
   const onSnapshotMetaRef = useRef(onSnapshotMeta);
+  const autoScrollRef = useRef(autoScroll);
+  const prevAutoScrollRef = useRef(autoScroll);
   const needsBottomAnchorRef = useRef(true);
   const wasPinnedRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const programmaticUntilRef = useRef(0);
+  const rafScrollIdRef = useRef(0);
+  const touchLastYRef = useRef(null);
   const prevOptimisticLenRef = useRef(0);
   const lastTurnSigRef = useRef('');
   const prevTurnCountRef = useRef(0);
 
   activeSessionRef.current = activeSession;
   onSnapshotMetaRef.current = onSnapshotMeta;
+  autoScrollRef.current = autoScroll;
+
+  const scrollToBottomInstant = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    programmaticUntilRef.current = nowMs() + 140;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+    if (rafScrollIdRef.current) {
+      window.cancelAnimationFrame(rafScrollIdRef.current);
+    }
+    rafScrollIdRef.current = window.requestAnimationFrame(() => {
+      rafScrollIdRef.current = 0;
+      const node = scrollRef.current;
+      if (!node) return;
+      programmaticUntilRef.current = nowMs() + 140;
+      node.scrollTop = node.scrollHeight;
+      lastScrollTopRef.current = node.scrollTop;
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (rafScrollIdRef.current) {
+        window.cancelAnimationFrame(rafScrollIdRef.current);
+      }
+    };
+  }, []);
 
   const handleStreamScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     const dist = computeScrollDistanceFromBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
+    const deltaTop = el.scrollTop - lastScrollTopRef.current;
+    lastScrollTopRef.current = el.scrollTop;
+    const isProgrammatic = nowMs() < programmaticUntilRef.current;
+
+    wasPinnedRef.current = resolveScrollPinOnScroll({
+      wasPinned: wasPinnedRef.current,
+      distanceFromBottomPx: dist,
+      scrollTopDeltaPx: deltaTop,
+      isProgrammatic,
+    });
+
     const up = dist > HOP_BOTTOM_THRESHOLD_PX;
-    wasPinnedRef.current = !up;
     setIsScrolledUp((prev) => (prev === up ? prev : up));
     if (!up) {
       setHasUnseenBelow((prev) => (prev ? false : prev));
     }
   }, []);
 
+  const handleStreamWheel = useCallback((e) => {
+    if (e.deltaY < -2) {
+      wasPinnedRef.current = false;
+    }
+  }, []);
+
+  const handleStreamTouchStart = useCallback((e) => {
+    touchLastYRef.current = e.touches?.[0]?.clientY ?? null;
+  }, []);
+
+  const handleStreamTouchMove = useCallback((e) => {
+    const curY = e.touches?.[0]?.clientY;
+    if (typeof curY !== 'number') return;
+    if (touchLastYRef.current !== null && curY - touchLastYRef.current > 5) {
+      // Dragging finger downward scrolls viewport upward -> disengage stick-to-bottom immediately.
+      wasPinnedRef.current = false;
+    }
+    touchLastYRef.current = curY;
+  }, []);
+
   const hopToBottom = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
     wasPinnedRef.current = true;
     setHasUnseenBelow(false);
     setIsScrolledUp(false);
-    el.scrollTop = el.scrollHeight;
-  }, []);
+    scrollToBottomInstant();
+  }, [scrollToBottomInstant]);
+
+  const handleStreamKeyDown = useCallback((e) => {
+    if (e.key === 'PageUp' || e.key === 'ArrowUp' || e.key === 'Home') {
+      wasPinnedRef.current = false;
+    } else if (e.key === 'End') {
+      hopToBottom();
+    }
+  }, [hopToBottom]);
+
+  // Keep viewport glued to bottom across composer growth, waiting gate-banner mounts,
+  // split-pane resizes, and async Markdown/card layout shifts whenever pinned (#334).
+  useEffect(() => {
+    const scrollEl = scrollRef.current;
+    const contentEl = contentRef.current;
+    if (!scrollEl || typeof ResizeObserver === 'undefined') return undefined;
+
+    const observer = new ResizeObserver(() => {
+      const node = scrollRef.current;
+      if (!node) return;
+      if (needsBottomAnchorRef.current || (autoScrollRef.current && wasPinnedRef.current)) {
+        scrollToBottomInstant();
+        setIsScrolledUp((prev) => (prev ? false : prev));
+        setHasUnseenBelow((prev) => (prev ? false : prev));
+      } else {
+        const dist = computeScrollDistanceFromBottom(node.scrollHeight, node.scrollTop, node.clientHeight);
+        const up = dist > HOP_BOTTOM_THRESHOLD_PX;
+        setIsScrolledUp((prev) => (prev === up ? prev : up));
+      }
+    });
+
+    observer.observe(scrollEl);
+    if (contentEl) observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [activeSession, scrollToBottomInstant]);
 
   const fetchLiveTurns = useCallback(async (isInitial = false, targetSession = activeSession) => {
     if (!targetSession) return;
@@ -109,6 +210,7 @@ export default function LiveTranscriptStage({
   useEffect(() => {
     needsBottomAnchorRef.current = true;
     wasPinnedRef.current = true;
+    lastScrollTopRef.current = 0;
     prevOptimisticLenRef.current = 0;
     lastTurnSigRef.current = '';
     prevTurnCountRef.current = 0;
@@ -133,14 +235,21 @@ export default function LiveTranscriptStage({
     return () => clearInterval(timer);
   }, [activeSession, fetchLiveTurns]);
 
-  // Always anchor at the bottom when clicking a session or mounting Chat View;
-  // on subsequent live polls, honor optional Auto-Scroll or default parked reading mode (#261, #277).
+  // Gold-standard stick-to-bottom controller (#261, #277, #334):
+  // Anchor on session open, user submit, or toggling Auto-Scroll ON; follow streaming tools/replies while pinned.
   useLayoutEffect(() => {
     const el = scrollRef.current;
+    const autoScrollToggledOn = Boolean(autoScroll && !prevAutoScrollRef.current);
+    prevAutoScrollRef.current = autoScroll;
+
     if (!el || turnsData.loadedFor !== activeSession) return undefined;
 
-    const lastTurn = turnsData.turns[turnsData.turns.length - 1];
-    const sig = `${activeSession}:${turnsData.turns.length}:${lastTurn?.body?.length || 0}:${lastTurn?.spoken?.length || 0}:${optimisticMessages.length}`;
+    const sig = buildLiveStreamSignature({
+      activeSession,
+      turns: turnsData.turns,
+      optimisticCount: optimisticMessages.length,
+      fleetStatus: fleetItem?.status || '',
+    });
     const optimisticAdded = optimisticMessages.length > prevOptimisticLenRef.current;
     prevOptimisticLenRef.current = optimisticMessages.length;
 
@@ -150,29 +259,27 @@ export default function LiveTranscriptStage({
       lastTurnSigRef.current = sig;
       setIsScrolledUp(false);
       setHasUnseenBelow(false);
-      el.scrollTop = el.scrollHeight;
-      const raf = window.requestAnimationFrame(() => {
-        if (scrollRef.current) {
-          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-        }
-      });
-      return () => window.cancelAnimationFrame(raf);
+      scrollToBottomInstant();
+      return undefined;
     }
 
-    if (sig === lastTurnSigRef.current) return undefined;
+    if (sig === lastTurnSigRef.current && !autoScrollToggledOn) return undefined;
     lastTurnSigRef.current = sig;
 
     const dist = computeScrollDistanceFromBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
     const decision = decideTurnScrollAction({
       autoScroll,
+      autoScrollToggledOn,
       wasPinnedBeforeUpdate: wasPinnedRef.current,
       postRenderDistancePx: dist,
       optimisticAdded,
     });
 
     if (decision.shouldScrollToBottom) {
-      wasPinnedRef.current = true;
-      el.scrollTop = el.scrollHeight;
+      if (autoScroll) {
+        wasPinnedRef.current = true;
+      }
+      scrollToBottomInstant();
       setIsScrolledUp(false);
       setHasUnseenBelow(false);
     } else {
@@ -183,7 +290,15 @@ export default function LiveTranscriptStage({
       }
     }
     return undefined;
-  }, [activeSession, autoScroll, turnsData.loadedFor, turnsData.turns, optimisticMessages.length]);
+  }, [
+    activeSession,
+    autoScroll,
+    turnsData.loadedFor,
+    turnsData.turns,
+    optimisticMessages.length,
+    fleetItem?.status,
+    scrollToBottomInstant,
+  ]);
 
   const overrideStyle =
     termTheme === 'hacker'
@@ -219,205 +334,216 @@ export default function LiveTranscriptStage({
 
   return (
     <div className="live-transcript-stage" style={overrideStyle}>
-      <div className="stream-scroll" ref={scrollRef} onScroll={handleStreamScroll}>
-        {isFreshReset && (
-          <div className="fresh-session-banner">
-            <Icon name="zap" size={14} />
-            <span>
-              Fresh {vesselLabel} session started (<code>/new</code>) — send your first prompt below.
-            </span>
-          </div>
-        )}
-        {loading && visibleTurns.length === 0 && !isFreshReset ? (
-          <div className="fleet-empty-state">Loading live structured session turns...</div>
-        ) : visibleTurns.length === 0 && pendingOptimistic.length === 0 ? (
-          isFreshReset ? null : (
-            <div className="fleet-empty-state">
-              No structured turns recorded yet for {activeSession}. Send a directive below or switch to RAW TERM.
+      <div
+        className="stream-scroll"
+        ref={scrollRef}
+        tabIndex={0}
+        onScroll={handleStreamScroll}
+        onWheel={handleStreamWheel}
+        onTouchStart={handleStreamTouchStart}
+        onTouchMove={handleStreamTouchMove}
+        onKeyDown={handleStreamKeyDown}
+      >
+        <div className="stream-scroll-content" ref={contentRef}>
+          {isFreshReset && (
+            <div className="fresh-session-banner">
+              <Icon name="zap" size={14} />
+              <span>
+                Fresh {vesselLabel} session started (<code>/new</code>) — send your first prompt below.
+              </span>
             </div>
-          )
-        ) : (
-          visibleTurns.map((turn) => (
-            <div key={`turn-${turn.idx}`} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              <div className={`transmission-block op-style-${operatorStyle} op-side-${operatorSide}`}>
-                <div className="transmission-header" style={{ color: 'var(--op-accent, var(--text-muted))' }}>
-                  {operatorSide === 'right' ? (
-                    <>
-                      <div className="transmission-rule" />
-                      <span>[OPERATOR // {turn.stamp || 'TURN'}]</span>
-                      <span className="op-dot-ind" />
-                    </>
-                  ) : (
-                    <>
-                      <span className="op-dot-ind" />
-                      <span>[OPERATOR // {turn.stamp || 'TURN'}]</span>
-                      <div className="transmission-rule" />
-                    </>
-                  )}
-                </div>
-                <div
-                  className="transmission-body-operator"
-                  style={{ fontSize: `${termFontSize}px`, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
-                >
-                  {(() => {
-                    const parsedOp = extractOperatorTurnAttachments(turn.user);
-                    return (
-                      <>
-                        {parsedOp.cleanText && <div>{parsedOp.cleanText}</div>}
-                        {parsedOp.attachments.length > 0 && (
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                            {parsedOp.attachments.map((att) => (
-                              <div key={att.id} className="chat-shot-attachment-card">
-                                <Icon name="camera" size={12} />
-                                <button
-                                  type="button"
-                                  className="shot-link-btn"
-                                  onClick={() => onOpenFileLink?.(att.path)}
-                                  title={`Preview ${att.path} in Files`}
-                                >
-                                  {att.filename}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="shot-chip-icon-btn"
-                                  onClick={() => onDownloadAttachment?.(att)}
-                                  title={`Download ${att.filename}`}
-                                  aria-label={`Download ${att.filename}`}
-                                >
-                                  <Icon name="downloadSm" size={11} />
-                                </button>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </>
-                    );
-                  })()}
-                </div>
+          )}
+          {loading && visibleTurns.length === 0 && !isFreshReset ? (
+            <div className="fleet-empty-state">Loading live structured session turns...</div>
+          ) : visibleTurns.length === 0 && pendingOptimistic.length === 0 ? (
+            isFreshReset ? null : (
+              <div className="fleet-empty-state">
+                No structured turns recorded yet for {activeSession}. Send a directive below or switch to RAW TERM.
               </div>
-
-              {(turn.tools?.length > 0 || turn.body || turn.spoken) && (
-                <div className="transmission-block">
-                  <div className="transmission-header" style={{ color: 'var(--accent)' }}>
-                    <span
-                      style={{
-                        width: '7px',
-                        height: '7px',
-                        borderRadius: '50%',
-                        background: 'var(--accent)',
-                        boxShadow: '0 0 8px var(--accent)',
-                      }}
-                    />
-                    <span>[J.O.S.H.U.A. // {vesselLabel} ENGINE]</span>
-                    <div className="transmission-rule" />
+            )
+          ) : (
+            visibleTurns.map((turn) => (
+              <div key={`turn-${turn.idx}`} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                <div className={`transmission-block op-style-${operatorStyle} op-side-${operatorSide}`}>
+                  <div className="transmission-header" style={{ color: 'var(--op-accent, var(--text-muted))' }}>
+                    {operatorSide === 'right' ? (
+                      <>
+                        <div className="transmission-rule" />
+                        <span>[OPERATOR // {turn.stamp || 'TURN'}]</span>
+                        <span className="op-dot-ind" />
+                      </>
+                    ) : (
+                      <>
+                        <span className="op-dot-ind" />
+                        <span>[OPERATOR // {turn.stamp || 'TURN'}]</span>
+                        <div className="transmission-rule" />
+                      </>
+                    )}
                   </div>
-                  <div className="transmission-body-agent">
-                    {Array.isArray(turn.tools) && turn.tools.length > 0 && (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                        {turn.tools.map((tStr, i) => (
-                          <div
-                            key={`${turn.idx}-t-${i}`}
-                            className="tool-exec-pill"
-                            style={{ fontSize: `${Math.max(11, termFontSize - 1)}px`, overflowWrap: 'anywhere' }}
-                          >
-                            <Icon name="terminal" size={12} />
-                            <span>{tStr}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+                  <div
+                    className="transmission-body-operator"
+                    style={{ fontSize: `${termFontSize}px`, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
+                  >
+                    {(() => {
+                      const parsedOp = extractOperatorTurnAttachments(turn.user);
+                      return (
+                        <>
+                          {parsedOp.cleanText && <div>{parsedOp.cleanText}</div>}
+                          {parsedOp.attachments.length > 0 && (
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                              {parsedOp.attachments.map((att) => (
+                                <div key={att.id} className="chat-shot-attachment-card">
+                                  <Icon name="camera" size={12} />
+                                  <button
+                                    type="button"
+                                    className="shot-link-btn"
+                                    onClick={() => onOpenFileLink?.(att.path)}
+                                    title={`Preview ${att.path} in Files`}
+                                  >
+                                    {att.filename}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="shot-chip-icon-btn"
+                                    onClick={() => onDownloadAttachment?.(att)}
+                                    title={`Download ${att.filename}`}
+                                    aria-label={`Download ${att.filename}`}
+                                  >
+                                    <Icon name="downloadSm" size={11} />
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
+                </div>
 
-                    {turn.body && (
-                      <MarkdownBody
-                        content={turn.body}
-                        fontSize={termFontSize}
-                        onOpenFileLink={onOpenFileLink}
+                {(turn.tools?.length > 0 || turn.body || turn.spoken) && (
+                  <div className="transmission-block">
+                    <div className="transmission-header" style={{ color: 'var(--accent)' }}>
+                      <span
+                        style={{
+                          width: '7px',
+                          height: '7px',
+                          borderRadius: '50%',
+                          background: 'var(--accent)',
+                          boxShadow: '0 0 8px var(--accent)',
+                        }}
                       />
-                    )}
+                      <span>[J.O.S.H.U.A. // {vesselLabel} ENGINE]</span>
+                      <div className="transmission-rule" />
+                    </div>
+                    <div className="transmission-body-agent">
+                      {Array.isArray(turn.tools) && turn.tools.length > 0 && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                          {turn.tools.map((tStr, i) => (
+                            <div
+                              key={`${turn.idx}-t-${i}`}
+                              className="tool-exec-pill"
+                              style={{ fontSize: `${Math.max(11, termFontSize - 1)}px`, overflowWrap: 'anywhere' }}
+                            >
+                              <Icon name="terminal" size={12} />
+                              <span>{tStr}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
 
-                    {turn.spoken && (
-                      <div className="spoken-brief-card" style={{ fontSize: `${termFontSize}px` }}>
+                      {turn.body && (
+                        <MarkdownBody
+                          content={turn.body}
+                          fontSize={termFontSize}
+                          onOpenFileLink={onOpenFileLink}
+                        />
+                      )}
+
+                      {turn.spoken && (
+                        <div className="spoken-brief-card" style={{ fontSize: `${termFontSize}px` }}>
+                          <button
+                            type="button"
+                            className="ghost-btn"
+                            style={{ height: '24px', padding: '0 5px', color: 'var(--accent-secondary)', flexShrink: 0 }}
+                            onClick={() => onSpeakText?.(turn.spoken)}
+                            title="Speak this summary aloud"
+                          >
+                            <Icon name="volume" size={14} />
+                          </button>
+                          <div style={{ overflowWrap: 'anywhere' }}>{turn.spoken}</div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+
+          {pendingOptimistic.map((msg) => (
+            <div
+              key={msg.id}
+              className={`transmission-block op-style-${operatorStyle} op-side-${operatorSide}`}
+            >
+              <div className="transmission-header" style={{ color: 'var(--op-accent, var(--text-muted))' }}>
+                {operatorSide === 'right' ? (
+                  <>
+                    <div className="transmission-rule" />
+                    <span>[OPERATOR // LIVE]</span>
+                    <span className="op-dot-ind" />
+                  </>
+                ) : (
+                  <>
+                    <span className="op-dot-ind" />
+                    <span>[OPERATOR // LIVE]</span>
+                    <div className="transmission-rule" />
+                  </>
+                )}
+              </div>
+              <div
+                className="transmission-body-operator"
+                style={{ fontSize: `${termFontSize}px`, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
+              >
+                {msg.text && <div>{msg.text}</div>}
+                {Array.isArray(msg.attachments) && msg.attachments.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                    {msg.attachments.map((att) => (
+                      <div key={att.id} className="chat-shot-attachment-card">
+                        <Icon name="camera" size={12} />
                         <button
                           type="button"
-                          className="ghost-btn"
-                          style={{ height: '24px', padding: '0 5px', color: 'var(--accent-secondary)', flexShrink: 0 }}
-                          onClick={() => onSpeakText?.(turn.spoken)}
-                          title="Speak this summary aloud"
+                          className="shot-link-btn"
+                          onClick={() => onOpenFileLink?.(att.path)}
+                          title={`Preview ${att.path} in Files`}
                         >
-                          <Icon name="volume" size={14} />
+                          {att.filename}
                         </button>
-                        <div style={{ overflowWrap: 'anywhere' }}>{turn.spoken}</div>
+                        {att.dims && <span style={{ color: 'var(--text-muted)' }}>· {att.dims}</span>}
+                        <button
+                          type="button"
+                          className="shot-chip-icon-btn"
+                          onClick={() => onDownloadAttachment?.(att)}
+                          title={`Download ${att.filename}`}
+                          aria-label={`Download ${att.filename}`}
+                        >
+                          <Icon name="downloadSm" size={11} />
+                        </button>
                       </div>
-                    )}
+                    ))}
                   </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
-          ))
-        )}
+          ))}
 
-        {pendingOptimistic.map((msg) => (
-          <div
-            key={msg.id}
-            className={`transmission-block op-style-${operatorStyle} op-side-${operatorSide}`}
-          >
-            <div className="transmission-header" style={{ color: 'var(--op-accent, var(--text-muted))' }}>
-              {operatorSide === 'right' ? (
-                <>
-                  <div className="transmission-rule" />
-                  <span>[OPERATOR // LIVE]</span>
-                  <span className="op-dot-ind" />
-                </>
-              ) : (
-                <>
-                  <span className="op-dot-ind" />
-                  <span>[OPERATOR // LIVE]</span>
-                  <div className="transmission-rule" />
-                </>
-              )}
+          {fleetItem?.status === 'THINKING' && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--accent-secondary)' }}>
+              <span className="state-indicator thinking" />
+              <span>{activeSession} is executing tools / reasoning...</span>
             </div>
-            <div
-              className="transmission-body-operator"
-              style={{ fontSize: `${termFontSize}px`, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
-            >
-              {msg.text && <div>{msg.text}</div>}
-              {Array.isArray(msg.attachments) && msg.attachments.length > 0 && (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                  {msg.attachments.map((att) => (
-                    <div key={att.id} className="chat-shot-attachment-card">
-                      <Icon name="camera" size={12} />
-                      <button
-                        type="button"
-                        className="shot-link-btn"
-                        onClick={() => onOpenFileLink?.(att.path)}
-                        title={`Preview ${att.path} in Files`}
-                      >
-                        {att.filename}
-                      </button>
-                      {att.dims && <span style={{ color: 'var(--text-muted)' }}>· {att.dims}</span>}
-                      <button
-                        type="button"
-                        className="shot-chip-icon-btn"
-                        onClick={() => onDownloadAttachment?.(att)}
-                        title={`Download ${att.filename}`}
-                        aria-label={`Download ${att.filename}`}
-                      >
-                        <Icon name="downloadSm" size={11} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        ))}
-
-        {fleetItem?.status === 'THINKING' && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--accent-secondary)' }}>
-            <span className="state-indicator thinking" />
-            <span>{activeSession} is executing tools / reasoning...</span>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {isScrolledUp && (

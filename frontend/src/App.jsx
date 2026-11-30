@@ -13,6 +13,13 @@ import AuthScreen from './components/AuthScreen';
 import DeleteSessionModal from './components/DeleteSessionModal';
 import FleetSidebar from './components/FleetSidebar';
 import { reconcileUnreadSessions } from './fleetFilterUtils';
+import {
+  AUTOSCROLL_STORAGE_KEY,
+  loadAgentStageMode,
+  loadSessionAutoScroll,
+  saveAgentStageMode,
+  saveSessionAutoScroll,
+} from './sessionScrollUtils';
 import CommandPalette from './components/CommandPalette';
 import TokenGrabberModal from './components/TokenGrabberModal';
 import FileExplorer from './components/FileExplorer';
@@ -417,15 +424,17 @@ function App() {
     [persistSessionLayout]
   );
   const [agentStageMode, setAgentStageModeState] = useState(() =>
-    localStorage.getItem('aim-agent-stage-mode') === 'chat' ? 'chat' : 'pty'
+    loadAgentStageMode(typeof window !== 'undefined' ? window.localStorage : null)
   );
   const agentStageModeRef = useRef(agentStageMode);
   agentStageModeRef.current = agentStageMode;
   const setAgentStageMode = useCallback((mode) => {
-    const next = mode === 'chat' ? 'chat' : 'pty';
+    const next = saveAgentStageMode(
+      typeof window !== 'undefined' ? window.localStorage : null,
+      mode
+    );
     agentStageModeRef.current = next;
     setAgentStageModeState(next);
-    localStorage.setItem('aim-agent-stage-mode', next);
   }, []);
   const [tmuxStageMode, setTmuxStageMode] = useState('grid'); // grid | pty
   const [optimisticChatBySession, setOptimisticChatBySession] = useState({});
@@ -916,8 +925,9 @@ function App() {
   const [docsSingleTabMode, setDocsSingleTabMode] = useState(
     () => localStorage.getItem('aim-docs-single-tab') === 'true'
   );
-  const [sessionAutoScroll, setSessionAutoScroll] = useState(
-    () => localStorage.getItem('aim-session-autoscroll') === 'true'
+  // Gold-standard stick-to-bottom ON by default ('aim-session-autoscroll', #277 / #334)
+  const [sessionAutoScroll, setSessionAutoScroll] = useState(() =>
+    loadSessionAutoScroll(typeof window !== 'undefined' ? window.localStorage : null)
   );
   const [xtermScrolledUp, setXtermScrolledUp] = useState(false);
   const [editorFontSize, setEditorFontSize] = useState(() =>
@@ -3351,20 +3361,23 @@ function App() {
                       <span>{agentStageMode === 'chat' ? 'CHAT VIEW' : 'RAW TERM'}</span>
                     </button>
                   )}
-                  {!isRawTmux && (
+                  {!isRawTmux && agentStageMode === 'chat' && (
                     <button
                       type="button"
                       className={`subbar-util-btn ${sessionAutoScroll ? 'active' : ''}`}
                       style={{ padding: '0 6px' }}
                       onClick={() => {
-                        setSessionAutoScroll((prev) => {
-                          const next = !prev;
-                          localStorage.setItem('aim-session-autoscroll', String(next));
-                          return next;
-                        });
+                        setSessionAutoScroll((prev) =>
+                          saveSessionAutoScroll(
+                            typeof window !== 'undefined' ? window.localStorage : null,
+                            !prev
+                          )
+                        );
                       }}
                       title={`Auto-Scroll to Latest Reply: ${
-                        sessionAutoScroll ? 'ON (click to turn OFF)' : 'OFF (click to follow new replies)'
+                        sessionAutoScroll
+                          ? 'ON (pauses when you scroll up — click to turn OFF)'
+                          : 'OFF (parked reading mode — click to follow new replies)'
                       }`}
                       aria-label="Toggle Session Auto-Scroll"
                     >

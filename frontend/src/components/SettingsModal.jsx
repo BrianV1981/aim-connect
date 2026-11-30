@@ -3,6 +3,7 @@ import { registerWebAuthn } from '../webauthn';
 import Icon from './Icons';
 import InfoBubble from './InfoBubble';
 import { SETTINGS_HELP } from '../settingsHelp';
+import { saveSessionAutoScroll } from '../sessionScrollUtils';
 
 const TTS_VOICES = [
   { id: 'piper:en_GB-alan-medium', label: 'Offline Piper — Alan (UK J.O.S.H.U.A. / JARVIS)' },
@@ -65,7 +66,7 @@ export default function SettingsModal({
   setFilesHideDotfiles,
   docsSingleTabMode = false,
   setDocsSingleTabMode,
-  sessionAutoScroll = false,
+  sessionAutoScroll = true,
   setSessionAutoScroll,
   sessionLayoutMode = 'per-session',
   setSessionLayoutMode,
@@ -75,7 +76,7 @@ export default function SettingsModal({
   setEditorFontSize,
   editorWordWrap = true,
   setEditorWordWrap,
-  agentStageMode = 'pty',
+  agentStageMode = 'chat',
   setAgentStageMode,
   splitWidthPct = 48,
   onSetSplitPreset,
@@ -1046,9 +1047,11 @@ export default function SettingsModal({
                       type="checkbox"
                       checked={Boolean(sessionAutoScroll)}
                       onChange={(e) => {
-                        const next = e.target.checked;
+                        const next = saveSessionAutoScroll(
+                          typeof window !== 'undefined' ? window.localStorage : null,
+                          e.target.checked
+                        );
                         setSessionAutoScroll?.(next);
-                        localStorage.setItem('aim-session-autoscroll', String(next));
                       }}
                     />
                   </label>

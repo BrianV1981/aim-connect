@@ -4861,10 +4861,16 @@ mark.find-hit-mark.active-hit {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
+  outline: none;
   padding: 18px 22px 26px;
+}
+
+.stream-scroll-content {
   display: flex;
   flex-direction: column;
   gap: 20px;
+  min-height: min-content;
 }
 
 .transmission-block {

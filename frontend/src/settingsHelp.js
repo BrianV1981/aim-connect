@@ -50,9 +50,9 @@ export const SETTINGS_HELP = {
       'LEFT matches Windows File Explorer. RIGHT puts the folder list on the outer edge so the chat and the code you are reading sit right next to each other.',
   },
   agentStage: {
-    summary: 'What you see first when you open an AI agent session: a clean chat, or the raw terminal.',
+    summary: 'What you see first when you open an AI agent session: a clean chat (default), or the raw terminal.',
     details:
-      'CHAT VIEW shows the conversation like a messaging app, with formatting and without terminal clutter. RAW TERMINAL shows exactly what the agent’s command window shows. You can switch at any time inside a session; this only sets the default.',
+      'CHAT VIEW (default) shows the conversation like a messaging app, with formatting and without terminal clutter. RAW TERMINAL shows exactly what the agent’s command window shows. You can switch at any time inside a session; this only sets the default.',
   },
   editorFont: {
     summary: 'Text size in the code editor and the document preview.',
@@ -78,9 +78,9 @@ export const SETTINGS_HELP = {
       'Normally every document you click opens in a new tab. With this on, links between documents (README, notes, the project wiki) open in the same tab, like browsing a website.',
   },
   autoScroll: {
-    summary: 'Automatically jump to the newest message when the AI agent replies.',
+    summary: 'Follow new messages automatically as the AI agent works (pauses the moment you scroll up).',
     details:
-      'Off by default so a long reply never yanks you away from what you are reading. When it is off, tap the floating ↓ button to jump to the bottom whenever you want.',
+      'On by default so new tool steps and replies stay in view, and pauses right away whenever you scroll up to read earlier messages. Turn it off if you always want the page to stay put and use the floating ↓ button instead.',
   },
   paneMemory: {
     summary: 'Whether each project remembers its own open panels, or one layout follows you everywhere.',

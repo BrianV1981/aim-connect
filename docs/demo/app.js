@@ -1918,9 +1918,9 @@ const state = {
   operatorStyle: localStorage.getItem('proto-op-style') || 'cyan', // 'cyan' | 'gold' | 'emerald' | 'grey'
   operatorSide: localStorage.getItem('proto-op-side') || 'right',  // 'right' | 'left'
 
-  // Live Cockpit Stage & Scroll State (#260, #272, #277)
+  // Live Cockpit Stage & Scroll State (#260, #272, #277, #334)
   agentStageMode: 'chat', // 'chat' | 'pty'
-  sessionAutoScroll: false, // OFF by default (#277)
+  sessionAutoScroll: true, // ON by default with upward scroll-lock (#334)
   chatScrolledUp: false,
   chatUnseenBelow: false,
 
@@ -5249,15 +5249,19 @@ function render() {
                       ${state.agentStageMode === 'chat' ? ICONS.message : ICONS.terminal}
                       <span>${state.agentStageMode === 'chat' ? 'CHAT VIEW' : 'RAW TERM'}</span>
                     </button>
-                    <button
+                    ${
+                      state.agentStageMode === 'chat'
+                        ? `<button
                       type="button"
                       class="subbar-util-btn ${state.sessionAutoScroll ? 'active' : ''}"
                       style="padding:0 6px;"
                       data-act="toggle-autoscroll"
-                      title="Auto-Scroll to Latest Reply: ${state.sessionAutoScroll ? 'ON (click to turn OFF)' : 'OFF (parked reading mode — click to follow new replies)'}"
+                      title="Auto-Scroll to Latest Reply: ${state.sessionAutoScroll ? 'ON (pauses when you scroll up — click to turn OFF)' : 'OFF (parked reading mode — click to follow new replies)'}"
                     >
                       ${ICONS.arrowDownToLine}
-                    </button>
+                    </button>`
+                        : ''
+                    }
                   `
                   }
                   <button type="button" class="subbar-util-btn ${state.pasteBadge ? 'active' : ''}" data-act="paste-clip" title="Bracketed Paste from Clipboard">
