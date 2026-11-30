@@ -145,4 +145,10 @@ def logout(x_api_token: str = Header(None)):
 @router.get("/api/health")
 def health_check() -> dict:
     """Health check endpoint for Docker and monitoring watchdogs."""
-    return {"status": "ok", "service": "aim-connect"}
+    from feature_flags import is_hosted_modules_enabled
+
+    return {
+        "status": "ok",
+        "service": "aim-connect",
+        "hosted_modules_enabled": is_hosted_modules_enabled(),
+    }

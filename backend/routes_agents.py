@@ -29,6 +29,7 @@ from sandbox_smtp import (
     verify_sandbox_relay_token,
 )
 from dashboard_jwt import verify_dashboard_jwt
+from feature_flags import require_hosted_modules_enabled
 import logging
 
 router = APIRouter()
@@ -42,7 +43,10 @@ SANDBOX_RELAY_MAX_BODY_BYTES = 512 * 1024
 
 _verify_dashboard_jwt = verify_dashboard_jwt
 
-@router.post("/api/sync_csv/{agent_id}", dependencies=[Depends(verify_token), Depends(require_admin)])
+@router.post(
+    "/api/sync_csv/{agent_id}",
+    dependencies=[Depends(require_hosted_modules_enabled), Depends(verify_token), Depends(require_admin)],
+)
 async def sync_csv(agent_id: str, file: UploadFile = File(...)):
     """
     Multi-Tenant Database Ingestion:
@@ -160,7 +164,7 @@ def _workspace_dir_from_token(token: str) -> tuple[str, str]:
     return wid, os.path.join(AGENT_WORKSPACES_DIR, f"agent-{wid}")
 
 
-@router.get("/api/joshua/ready")
+@router.get("/api/joshua/ready", dependencies=[Depends(require_hosted_modules_enabled)])
 async def joshua_ready(token: str = "", harness: str = "opencode"):
     """Pre-chat gate: is this harness allowed to take a line? (#189)"""
     wid, workspace_dir = _workspace_dir_from_token(token)
@@ -185,7 +189,7 @@ async def joshua_ready(token: str = "", harness: str = "opencode"):
     }
 
 
-@router.post("/api/grok/oauth/init")
+@router.post("/api/grok/oauth/init", dependencies=[Depends(require_hosted_modules_enabled)])
 async def init_grok_oauth(agent_id: str = "", token: str = "", force: str = ""):
     wid, workspace_dir = _workspace_dir_from_token(token)
     os.makedirs(os.path.join(workspace_dir, "grok_data"), exist_ok=True)
@@ -284,7 +288,7 @@ async def init_grok_oauth(agent_id: str = "", token: str = "", force: str = ""):
     logger.warning("GROK_DEVICE_AUTH seat=%s parse_failed=1", wid)
     return {"error": "Failed to parse device code from Grok CLI.", "output": "\n".join(captured_output), "workspace_id": wid}
 
-@router.get("/api/grok/oauth/status")
+@router.get("/api/grok/oauth/status", dependencies=[Depends(require_hosted_modules_enabled)])
 async def get_grok_oauth_status(agent_id: str = "", token: str = ""):
     wid, workspace_dir = _workspace_dir_from_token(token)
     if grok_auth_ready(workspace_dir):
@@ -294,7 +298,7 @@ async def get_grok_oauth_status(agent_id: str = "", token: str = ""):
         return {"status": mem["status"], "workspace_id": wid, "source": "memory"}
     return {"status": grok_auth_state(workspace_dir), "workspace_id": wid, "source": "disk"}
 
-@router.get("/history/{agent_id}")
+@router.get("/history/{agent_id}", dependencies=[Depends(require_hosted_modules_enabled)])
 async def get_history(agent_id: str, token: str = Query(None), limit: int = Query(3, description="Number of reincarnations to show")):
     try:
         payload = _verify_dashboard_jwt(token)
@@ -464,7 +468,7 @@ async def get_history(agent_id: str, token: str = Query(None), limit: int = Quer
     html += "<script>window.scrollTo(0, document.body.scrollHeight);</script></body></html>"
     return HTMLResponse(html)
 
-@router.get("/download/{agent_id}")
+@router.get("/download/{agent_id}", dependencies=[Depends(require_hosted_modules_enabled)])
 async def download_file(agent_id: str, filepath: str = Query(...), token: str = Query(None)):
     try:
         payload = _verify_dashboard_jwt(token)
@@ -551,7 +555,7 @@ def _send_sandbox_relay_mime(
             client.sendmail(envelope_from, [recipient], msg.as_string())
 
 
-@router.post("/api/sandbox/email-relay")
+@router.post("/api/sandbox/email-relay", dependencies=[Depends(require_hosted_modules_enabled)])
 async def sandbox_email_relay(
     req: SandboxEmailRelayRequest,
     request: Request,

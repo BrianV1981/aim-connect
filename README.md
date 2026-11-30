@@ -52,7 +52,7 @@ On first launch, `./startup.sh` prints your **TOTP QR code**, **Admin Password**
 *   **Split-Pane Monaco IDE & Git Diff:** Browse files, read project docs in 1-tab reader mode, preview audio/video/images inline, edit code safely, and inspect working-tree Git diffs side-by-side with your terminal.
 *   **Cross-Fleet Forensics, History & Token Grabber:** Search tool calls and transcripts across sessions via read-only SQLite `FTS5`, browse multi-session `HISTORY` with `.md` Flight Record export, and grab URLs (with automatic secret-query redaction), paths, IPs, and git SHAs from `2,000`-line scrollback.
 *   **`🔊` Offline & Cloud Neural TTS:** Listen to spoken agent completion summaries hands-free via local offline `piper-tts` ONNX models, Microsoft Edge Neural voices, or browser Web Speech fallback.
-*   **Multi-Server Switcher & Optional Sandbox Gateway:** Jump between multiple AIM-Connect machines (`Workstation`, `VPS`, `Lab`) with color-coded PWA icons, or enable optional `bwrap` multi-tenant sandbox seats signed by `AIM_GATEWAY_SIGNING_SECRET`.
+*   **Multi-Server Switcher & Optional Sandbox Gateway:** Jump between multiple AIM-Connect machines (`Workstation`, `VPS`, `Lab`) with color-coded PWA icons, or opt in (`AIM_ENABLE_HOSTED_MODULES=true`, default `false`) to run multi-tenant `bwrap` sandbox seats signed by `AIM_GATEWAY_SIGNING_SECRET`.
 
 ---
 

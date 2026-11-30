@@ -489,6 +489,7 @@ def get_frontend_build_id(dist_dir: str | None = None) -> str:
     return build_id
 
 
+from feature_flags import is_hosted_modules_enabled, require_hosted_modules_enabled
 from routes_auth import router as auth_router
 from routes_sessions import router as sessions_router
 from routes_files import router as files_router
@@ -501,17 +502,20 @@ from routes_forensics import router as forensics_router
 from routes_browser import router as browser_router
 from routes_joshua_analyst import router as joshua_analyst_router
 
+_hosted_schema_default = is_hosted_modules_enabled()
+_hosted_deps = [Depends(require_hosted_modules_enabled)]
+
 app.include_router(auth_router)
 app.include_router(sessions_router)
 app.include_router(files_router)
 app.include_router(agents_router)
-app.include_router(fleet_router)
+app.include_router(fleet_router, dependencies=_hosted_deps, include_in_schema=_hosted_schema_default)
 app.include_router(webauthn_router)
 app.include_router(ws_router)
-app.include_router(api_router)
+app.include_router(api_router, dependencies=_hosted_deps, include_in_schema=_hosted_schema_default)
 app.include_router(forensics_router)
 app.include_router(browser_router)
-app.include_router(joshua_analyst_router)
+app.include_router(joshua_analyst_router, dependencies=_hosted_deps, include_in_schema=_hosted_schema_default)
 
 frontend_path = os.path.join(os.path.dirname(__file__), "../frontend/dist")
 
