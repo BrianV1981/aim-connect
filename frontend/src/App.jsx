@@ -15,10 +15,12 @@ import FleetSidebar from './components/FleetSidebar';
 import { reconcileUnreadSessions } from './fleetFilterUtils';
 import {
   AUTOSCROLL_STORAGE_KEY,
+  RAW_TERM_EXIT_SUPPRESS_MS,
   loadAgentStageMode,
   loadSessionAutoScroll,
   saveAgentStageMode,
   saveSessionAutoScroll,
+  shouldShowRawTermHopBottom,
 } from './sessionScrollUtils';
 import CommandPalette from './components/CommandPalette';
 import TokenGrabberModal from './components/TokenGrabberModal';
@@ -930,6 +932,9 @@ function App() {
     loadSessionAutoScroll(typeof window !== 'undefined' ? window.localStorage : null)
   );
   const [xtermScrolledUp, setXtermScrolledUp] = useState(false);
+  const [rawTermCopyModeOptimistic, setRawTermCopyModeOptimistic] = useState(false);
+  const rawTermWheelUpAtRef = useRef(0);
+  const rawTermExitedAtRef = useRef(0);
   const [editorFontSize, setEditorFontSize] = useState(() =>
     parseInt(localStorage.getItem('aim-editor-fontsize') || '13', 10)
   );
@@ -1693,6 +1698,9 @@ function App() {
     applyWorkspacePaneState(resolved.pane, resolved.splitMode);
     setPreferredBrowserTargetId(resolved.browserTargetId);
     pendingSessionBottomScrollRef.current = true;
+    rawTermWheelUpAtRef.current = 0;
+    rawTermExitedAtRef.current = 0;
+    setRawTermCopyModeOptimistic(false);
     if (term.current) {
       try {
         term.current.scrollToBottom?.();
@@ -1714,6 +1722,38 @@ function App() {
       }
     }
   };
+
+  const exitRawTermCopyMode = useCallback(async (sessionName = activeSessionRef.current) => {
+    rawTermExitedAtRef.current = Date.now();
+    rawTermWheelUpAtRef.current = 0;
+    setRawTermCopyModeOptimistic(false);
+    setXtermScrolledUp(false);
+    try {
+      term.current?.scrollToBottom?.();
+    } catch {}
+    if (!sessionName) return;
+    try {
+      await fetch(`/api/sessions/${encodeURIComponent(sessionName)}/exit-copy-mode`, {
+        method: 'POST',
+      });
+    } catch {
+      // Non-fatal; fast fleet refresh reconciles state
+    }
+    scheduleFastFleetRefresh();
+  }, [scheduleFastFleetRefresh]);
+
+  useEffect(() => {
+    const matched = fleet.find((f) => f.session_name === activeSession);
+    const serverInCopy = Boolean(matched?.in_copy_mode);
+    const now = Date.now();
+    if (serverInCopy) {
+      if (now - rawTermExitedAtRef.current >= RAW_TERM_EXIT_SUPPRESS_MS) {
+        setRawTermCopyModeOptimistic((prev) => (prev ? prev : true));
+      }
+    } else if (now - rawTermWheelUpAtRef.current >= RAW_TERM_EXIT_SUPPRESS_MS) {
+      setRawTermCopyModeOptimistic((prev) => (prev ? false : prev));
+    }
+  }, [fleet, activeSession]);
 
   const sendSessionCommand = async (sessionName, command, vessel = '') => {
     const matched = fleet.find((f) => f.session_name === sessionName);
@@ -2189,6 +2229,10 @@ function App() {
     const writeDisp = term.current.onWriteParsed?.(syncXtermScrollState);
 
     term.current.onData((data) => {
+      if (data === 'q' || data === '\x1b') {
+        rawTermExitedAtRef.current = Date.now();
+        setRawTermCopyModeOptimistic(false);
+      }
       if (ws.current && ws.current.readyState === WebSocket.OPEN) {
         if (data.startsWith('\x1b[200~') && data.endsWith('\x1b[201~')) {
           const inner = data.slice(6, -6).replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n+$/, '');
@@ -2329,8 +2373,19 @@ function App() {
       }
     };
 
+    const handleWheelCapture = (e) => {
+      if (isNativeScrollModeRef.current) return;
+      if (e.deltaY < -4 && activeSessionRef.current) {
+        rawTermWheelUpAtRef.current = Date.now();
+        rawTermExitedAtRef.current = 0;
+        setRawTermCopyModeOptimistic(true);
+        scheduleFastFleetRefresh();
+      }
+    };
+
     const termEl = terminalRef.current;
     if (termEl) {
+      termEl.addEventListener('wheel', handleWheelCapture, { capture: true, passive: true });
       termEl.addEventListener('touchstart', handleTouchStart, { passive: false });
       termEl.addEventListener('touchmove', handleTouchMove, { passive: false });
     }
@@ -2340,6 +2395,7 @@ function App() {
       resizeObserver.disconnect();
       window.removeEventListener('keydown', handleGlobalKeyDown);
       if (termEl) {
+        termEl.removeEventListener('wheel', handleWheelCapture, { capture: true });
         termEl.removeEventListener('touchstart', handleTouchStart);
         termEl.removeEventListener('touchmove', handleTouchMove);
       }
@@ -3692,22 +3748,27 @@ function App() {
                       ref={terminalRef}
                     />
                   </div>
-                  {!hideXterm && activeSession && !isNativeScrollMode && xtermScrolledUp && (
-                    <button
-                      type="button"
-                      className="hop-bottom-fab"
-                      onClick={() => {
-                        try {
-                          term.current?.scrollToBottom?.();
-                        } catch {}
-                        setXtermScrolledUp(false);
-                      }}
-                      title="Hop to bottom of terminal"
-                      aria-label="Hop to bottom of terminal"
-                    >
-                      <Icon name="arrowDown" size={14} />
-                    </button>
-                  )}
+                  {!hideXterm &&
+                    activeSession &&
+                    !isNativeScrollMode &&
+                    shouldShowRawTermHopBottom({
+                      xtermScrolledUp,
+                      serverInCopyMode: Boolean(activeFleetItem?.in_copy_mode),
+                      optimisticCopyMode: rawTermCopyModeOptimistic,
+                      exitedAgoMs: rawTermExitedAtRef.current
+                        ? Date.now() - rawTermExitedAtRef.current
+                        : Infinity,
+                    }) && (
+                      <button
+                        type="button"
+                        className="hop-bottom-fab"
+                        onClick={() => exitRawTermCopyMode(activeSession)}
+                        title="Exit scrollback (copy-mode) & jump to live terminal bottom"
+                        aria-label="Hop to bottom of terminal"
+                      >
+                        <Icon name="arrowDown" size={14} />
+                      </button>
+                    )}
                   {showLiveChat && (
                     <LiveTranscriptStage
                       activeSession={activeSession}

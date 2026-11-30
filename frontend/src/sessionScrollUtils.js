@@ -163,3 +163,23 @@ export function decideTurnScrollAction({
     markUnseenBelow: dist > HOP_BOTTOM_THRESHOLD_PX,
   };
 }
+
+export const RAW_TERM_EXIT_SUPPRESS_MS = 2400;
+
+export function shouldShowRawTermHopBottom({
+  xtermScrolledUp = false,
+  serverInCopyMode = false,
+  optimisticCopyMode = false,
+  exitedAgoMs = Infinity,
+  suppressWindowMs = RAW_TERM_EXIT_SUPPRESS_MS,
+} = {}) {
+  const recentlyExited =
+    Number.isFinite(Number(exitedAgoMs)) &&
+    Number(exitedAgoMs) >= 0 &&
+    Number(exitedAgoMs) < suppressWindowMs;
+  if (recentlyExited) {
+    return Boolean(xtermScrolledUp || optimisticCopyMode);
+  }
+  return Boolean(xtermScrolledUp || optimisticCopyMode || serverInCopyMode);
+}
+

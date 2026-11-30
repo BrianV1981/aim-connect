@@ -928,7 +928,7 @@ def collect_fleet_telemetry(allowed_sessions: list[str]) -> tuple[list[dict], li
     ):
         return list(_FLEET_SNAPSHOT_CACHE["fleet"]), list(_FLEET_SNAPSHOT_CACHE["panes"])
 
-    fmt = "#{session_name}@@@#{window_index}@@@#{window_name}@@@#{pane_index}@@@#{pane_current_command}@@@#{pane_current_path}@@@#{pane_pid}@@@#{session_attached}@@@#{window_activity}"
+    fmt = "#{session_name}@@@#{window_index}@@@#{window_name}@@@#{pane_index}@@@#{pane_current_command}@@@#{pane_current_path}@@@#{pane_pid}@@@#{session_attached}@@@#{window_activity}@@@#{pane_in_mode}"
     res = subprocess.run(["tmux", "list-panes", "-a", "-F", fmt], capture_output=True, text=True)
     if res.returncode != 0:
         return [], []
@@ -954,6 +954,7 @@ def collect_fleet_telemetry(allowed_sessions: list[str]) -> tuple[list[dict], li
             continue
         sess_name, win_idx, win_name, pane_idx, cmd, path, pid_str, attached_str = parts[:8]
         win_activity = parts[8].strip() if len(parts) >= 9 else ""
+        in_copy_mode = (parts[9].strip() == "1") if len(parts) >= 10 else False
         if sess_name not in allowed_set:
             continue
 
@@ -1040,6 +1041,7 @@ def collect_fleet_telemetry(allowed_sessions: list[str]) -> tuple[list[dict], li
             "is_worktree": is_worktree,
             "pid": int(pid_str) if pid_str.isdigit() else None,
             "attached": attached_str == "1",
+            "in_copy_mode": in_copy_mode,
             **telemetry,
         }
         panes.append(pane_obj)
@@ -1071,6 +1073,7 @@ def collect_fleet_telemetry(allowed_sessions: list[str]) -> tuple[list[dict], li
                 "has_browser_lease": bool(leased_tid or browser_human_hold),
                 "browser_tab_id": leased_tid,
                 "browser_waiting_for_human": browser_human_hold,
+                "in_copy_mode": False,
                 "window_count": 0,
                 "pane_count": 0,
                 "panes": [],
@@ -1133,6 +1136,7 @@ def collect_fleet_telemetry(allowed_sessions: list[str]) -> tuple[list[dict], li
             "browser_tab_id": leased_tid,
             "browser_waiting_for_human": browser_human_hold,
             "attached": primary["attached"],
+            "in_copy_mode": any(bool(p.get("in_copy_mode")) for p in sess_panes),
             "window_count": len({p["window_index"] for p in sess_panes}),
             "pane_count": len(sess_panes),
             "panes": sess_panes,
@@ -1447,6 +1451,43 @@ def send_session_command(name: str, req: SessionCommandRequest) -> dict:
         return {"status": "sent", "session": name, "command": cmd_text}
     except subprocess.CalledProcessError as e:
         raise HTTPException(status_code=500, detail=f"Tmux command injection failed: {e.stderr or str(e)}")
+
+
+@router.post("/api/sessions/{name}/exit-copy-mode", dependencies=[Depends(verify_token)])
+def exit_session_copy_mode(name: str, x_api_token: str = Header(None)) -> dict:
+    """Safely exit tmux copy-mode (-q) on panes of a session without injecting stray keystrokes (#335)."""
+    if not SESSION_NAME_RE.match(name):
+        raise HTTPException(status_code=400, detail="Invalid session name.")
+
+    role, prefix = _get_user_from_token(x_api_token)
+    if role != "admin" and (not prefix or not name.startswith(prefix)):
+        raise HTTPException(status_code=403, detail="Access denied for this session.")
+
+    listed = subprocess.run(
+        ["tmux", "list-panes", "-s", "-t", name, "-F", "#{session_name}:#{window_index}.#{pane_index}@@@#{pane_in_mode}"],
+        capture_output=True,
+        text=True,
+    )
+    if listed.returncode != 0:
+        raise HTTPException(status_code=404, detail=f"Tmux session '{name}' not found.")
+
+    exited_panes: list[str] = []
+    for raw_line in listed.stdout.splitlines():
+        if not raw_line.strip():
+            continue
+        parts = raw_line.split("@@@")
+        pane_target = parts[0].strip()
+        in_mode = len(parts) >= 2 and parts[1].strip() == "1"
+        if pane_target and in_mode:
+            subprocess.run(
+                ["tmux", "copy-mode", "-q", "-t", pane_target],
+                capture_output=True,
+                text=True,
+            )
+            exited_panes.append(pane_target)
+
+    _FLEET_SNAPSHOT_CACHE["ts"] = 0.0
+    return {"status": "ok", "session": name, "exited_panes": exited_panes}
 
 
 class SessionRequest(BaseModel):
