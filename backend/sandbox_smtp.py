@@ -12,10 +12,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import shlex
+import socket
 from typing import Iterable, Mapping
 
 DEFAULT_SANDBOX_EMAIL_RELAY_URL = "http://127.0.0.1:8000/api/sandbox/email-relay"
@@ -118,6 +120,24 @@ def verify_sandbox_relay_token(token: str, signing_secret: str) -> str | None:
         return None
 
 
+def _resolve_san_safe_smtp_host(host_val: str) -> str:
+    """Resolve raw IPv4/IPv6 SMTP literals to their reverse PTR hostname so strict STARTTLS SAN checks succeed (#341)."""
+    candidate = (host_val or "").strip()
+    if not candidate or candidate in ("127.0.0.1", "::1"):
+        return candidate
+    try:
+        ipaddress.ip_address(candidate)
+    except ValueError:
+        return candidate
+    try:
+        ptr_host = (socket.gethostbyaddr(candidate)[0] or "").strip().rstrip(".")
+        if ptr_host and "." in ptr_host:
+            return ptr_host
+    except Exception:
+        pass
+    return candidate
+
+
 def smtp_values(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """Return resolved SMTP configuration supporting AIM_SMTP_* primary keys and LEADDEED_SMTP_* fallback."""
     src = os.environ if environ is None else environ
@@ -125,6 +145,8 @@ def smtp_values(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     for neutral_key, legacy_key in SMTP_ENV_ALIASES:
         val = (src.get(neutral_key) or src.get(legacy_key) or "").strip()
         if val:
+            if neutral_key == "AIM_SMTP_HOST":
+                val = _resolve_san_safe_smtp_host(val)
             out[neutral_key] = val
             out[legacy_key] = val
     return out

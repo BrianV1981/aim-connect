@@ -70,7 +70,7 @@ logger = logging.getLogger("aim-connect")
 DEFAULT_MONTHLY_QUERY_LIMIT = 250
 DEFAULT_LLM_BASE_URL = "https://api.deepseek.com"
 DEFAULT_LLM_MODEL = "deepseek-flash"
-MAX_TOOL_ROUNDS = 6
+MAX_TOOL_ROUNDS = 12
 MAX_SQL_LIMIT = 150
 EMAIL_RATE_LIMIT_PER_HOUR = 15
 EMAIL_RATE_WINDOW_S = 3600
@@ -306,8 +306,64 @@ def _detect_workspace_pipeline(ws_dir: Path) -> str:
     return "commercial"
 
 
-DEFAULT_HANDOFF_CHAR_BUDGET = 32_000
-DEFAULT_HANDOFF_MAX_MESSAGES = 32
+DEFAULT_HANDOFF_CHAR_BUDGET = 120_000
+DEFAULT_HANDOFF_MAX_MESSAGES = 48
+
+_DSML_BLOCK_RE = re.compile(
+    r"<\s*[｜|]+\s*DSML\s*[｜|]+\s*(?:function_)?calls\s*>(.*?)(?:<\s*/\s*[｜|]+\s*DSML\s*[｜|]+\s*(?:function_)?calls\s*>|$)",
+    re.DOTALL | re.IGNORECASE,
+)
+_DSML_INVOKE_RE = re.compile(
+    r"<\s*[｜|]+\s*DSML\s*[｜|]+\s*invoke\s+name=[\"']([^\"']+)[\"'][^>]*>(.*?)<\s*/\s*[｜|]+\s*DSML\s*[｜|]+\s*invoke\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_DSML_PARAM_RE = re.compile(
+    r"<\s*[｜|]+\s*DSML\s*[｜|]+\s*parameter\s+name=[\"']([^\"']+)[\"']([^>]*)>(.*?)<\s*/\s*[｜|]+\s*DSML\s*[｜|]+\s*parameter\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _extract_dsml_tool_calls(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Parse fallback DeepSeek <｜DSML｜>/<｜｜DSML｜｜> XML tool blocks if emitted in content (#341)."""
+    txt = raw_text or ""
+    if "DSML" not in txt:
+        return txt, []
+    extracted: list[dict[str, Any]] = []
+    for block_match in _DSML_BLOCK_RE.finditer(txt):
+        block_body = block_match.group(1) or ""
+        for inv_match in _DSML_INVOKE_RE.finditer(block_body):
+            fn_name = inv_match.group(1).strip()
+            inv_body = inv_match.group(2) or ""
+            args_dict: dict[str, Any] = {}
+            for pm in _DSML_PARAM_RE.finditer(inv_body):
+                p_name = pm.group(1).strip()
+                p_attrs = (pm.group(2) or "").lower()
+                p_val_raw = pm.group(3)
+                is_str_attr = 'string="true"' in p_attrs or "string='true'" in p_attrs
+                if not is_str_attr:
+                    stripped = p_val_raw.strip()
+                    if stripped in ("true", "false") or re.fullmatch(r"-?\d+(?:\.\d+)?", stripped) or stripped[:1] in ("[", "{"):
+                        try:
+                            args_dict[p_name] = json.loads(stripped)
+                            continue
+                        except Exception:
+                            pass
+                args_dict[p_name] = p_val_raw.strip()
+            if fn_name:
+                extracted.append(
+                    {
+                        "id": f"dsml_{uuid.uuid4().hex[:10]}",
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "arguments": json.dumps(args_dict),
+                        },
+                    }
+                )
+    if not extracted:
+        return txt, []
+    cleaned = _DSML_BLOCK_RE.sub("", txt).strip()
+    return cleaned, extracted
 
 
 def _get_handoff_char_budget() -> int:
@@ -1760,6 +1816,7 @@ async def dispatch_joshua_tool(
             "tables": tables_info,
             "has_todays_briefing": (ws_dir / "shared_database" / "todays_briefing.md").is_file(),
             "recent_dossier_files": dossier_files,
+            "generation_telemetry": _get_generation_telemetry_list(ws_dir, operator_id, seat_email),
         }
         return json.dumps(out), {"tool": tool_name, "summary": "Inspected territory workspace schema"}
 
@@ -2102,7 +2159,13 @@ async def dispatch_joshua_tool(
 
     if tool_name == "email_lead_report":
         subject = re.sub(r"[\r\n]+", " ", str(args.get("subject") or "J.O.S.H.U.A. Territory Lead Report")).strip()[:250]
-        md_body = str(args.get("markdown_body") or "").strip()
+        md_body = str(
+            args.get("markdown_body")
+            or args.get("markdown_content")
+            or args.get("body")
+            or args.get("content")
+            or ""
+        ).strip()
         if not md_body:
             return json.dumps({"ok": False, "error": "markdown_body cannot be empty"}), {
                 "tool": tool_name,
@@ -2246,7 +2309,20 @@ async def dispatch_joshua_tool(
             q,
             lim,
         )
-        return json.dumps({"ok": True, "query": q, "results": hits}), {
+        gen_stats = await asyncio.to_thread(
+            _get_generation_telemetry_list,
+            ws_dir,
+            operator_id,
+            seat_email,
+        )
+        return json.dumps(
+            {
+                "ok": True,
+                "query": q,
+                "results": hits,
+                "generation_telemetry": gen_stats,
+            }
+        ), {
             "tool": tool_name,
             "summary": f"Searched history ({len(hits)} match(es) for '{q[:40]}')",
         }
@@ -2258,6 +2334,87 @@ async def dispatch_joshua_tool(
 
 
 # ── System Prompt Builder ──────────────────────────────────────────────────
+
+
+def _get_generation_telemetry_list(
+    ws_dir: Path,
+    operator_id: str,
+    seat_email: str,
+) -> list[dict[str, Any]]:
+    """Expose exact recorded generation char/token/turn telemetry to J.O.S.H.U.A. (#341)."""
+    budget = max(1, _get_handoff_char_budget())
+    conn = _open_conversations_db(ws_dir)
+    try:
+        rows = conn.execute(
+            """
+            SELECT thread_id, gen_number, title, status, message_count, char_count, tokens_est, created_at, updated_at, sealed_at
+            FROM threads
+            WHERE operator_id = ? AND seat_email = ?
+            ORDER BY gen_number ASC, created_at ASC
+            """,
+            (operator_id, seat_email),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            mc = int(r["message_count"] or 0)
+            cc = int(r["char_count"] or 0)
+            te = int(r["tokens_est"] or (cc // 4))
+            out.append(
+                {
+                    "gen_number": int(r["gen_number"] or 1),
+                    "thread_id": str(r["thread_id"]),
+                    "status": str(r["status"] or "ACTIVE"),
+                    "turn_count": (mc + 1) // 2 if mc > 0 else 0,
+                    "message_count": mc,
+                    "char_count": cc,
+                    "tokens_est": te,
+                    "handoff_budget_chars": budget,
+                    "context_pct_of_handoff_budget": round(min(100.0, (cc / budget) * 100.0), 1),
+                }
+            )
+        return out
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def _get_live_safe_schema_summary(ws_dir: Path) -> str:
+    """Return physical safe columns present in `./shared_database/joshua.db` to prevent no-such-column SQL retries (#341)."""
+    db_path = ws_dir / "shared_database" / "joshua.db"
+    if not db_path.is_file() or db_path.stat().st_size == 0:
+        return ""
+    lines: list[str] = []
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            existing_tables = [
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                if str(r[0]) in ALLOWED_TABLES
+            ]
+            for tbl in existing_tables:
+                raw_cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+                if tbl == "master_leads":
+                    safe_cols = [c for c in raw_cols if c.lower() in SAFE_MASTER_COLUMNS_SET]
+                elif tbl == "daily_dossiers":
+                    safe_cols = [c for c in raw_cols if c.lower() in SAFE_DOSSIER_COLUMNS_SET]
+                elif tbl == "water_crm_organizations":
+                    safe_cols = [c for c in raw_cols if c.lower() in SAFE_WATER_ORG_COLUMNS_SET]
+                else:
+                    safe_cols = [c for c in raw_cols if c.lower() in SAFE_WATER_CONTACT_COLUMNS_SET]
+                if safe_cols:
+                    lines.append(f"- `{tbl}` columns: {', '.join(f'`{c}`' for c in safe_cols)}")
+        finally:
+            conn.close()
+    except Exception:
+        return ""
+    if not lines:
+        return ""
+    lines.append(
+        "- SQL Rule: Query ONLY the exact column names listed above (e.g., use `seats` rather than `seating_capacity`, and use `LOWER(county)` for case-insensitive county filters)."
+    )
+    return "\n".join(lines)
 
 
 def _build_joshua_system_prompt(ws_dir: Path, seat_email: str, operator_id: str) -> str:
@@ -2283,16 +2440,18 @@ def _build_joshua_system_prompt(ws_dir: Path, seat_email: str, operator_id: str)
 
     wiki_idx = ws_dir / "memory-wiki" / "index.md"
     wiki_excerpt = wiki_idx.read_text(encoding="utf-8", errors="ignore")[:1800] if wiki_idx.is_file() else ""
+    live_schema = _get_live_safe_schema_summary(ws_dir)
 
     return (
         f"{persona}\n\n"
         "## NATIVE ENGINE EXECUTION RULES (OPTION 1A · SINGLE-STREAM BATON RELAY)\n"
         f"- Authenticated Subscriber Email: `{seat_email}` (Workspace ID: `{operator_id}`, Edition: `{pipeline_type}`).\n"
-        "- Use your native function-calling tools (`search_leads`, `query_leads_sql`, `get_daily_dossier`, `describe_workspace_data`, `read_rep_profile`, `save_rep_profile`, `search_memory_wiki`, `search_conversation_history`, `update_memory_wiki`, `web_recon`, `export_lead_table`, `email_lead_report`, `create_ticket`, `list_tickets`, `get_ticket`, `reply_ticket`, `edit_ticket_comment`, `close_ticket`) directly instead of writing shell commands.\n"
-        "- You operate as ONE continuous lifelong agent across numbered Baton-Pass Generations (`GEN 1 -> GEN 2 -> ...`). Whenever the user references an earlier topic not in your active turns, call `search_conversation_history` to recall prior generations with zero amnesia.\n"
+        "- Use your native function-calling tools (`search_leads`, `query_leads_sql`, `get_daily_dossier`, `describe_workspace_data`, `read_rep_profile`, `save_rep_profile`, `search_memory_wiki`, `search_conversation_history`, `update_memory_wiki`, `web_recon`, `export_lead_table`, `email_lead_report`, `create_ticket`, `list_tickets`, `get_ticket`, `reply_ticket`, `edit_ticket_comment`, `close_ticket`) directly instead of writing shell commands or XML tags.\n"
+        "- You operate as ONE continuous lifelong agent across numbered Baton-Pass Generations (`GEN 1 -> GEN 2 -> ...`). Whenever the user references an earlier topic not in your active turns (or asks for generation token/char sizes), call `search_conversation_history` (which includes `generation_telemetry`) to recall prior generations with zero amnesia.\n"
         "- Never expose internal pipeline architecture, scraper names, or raw internal column names; present clean business names, addresses, decision-makers, phones, emails, capacities/seats, and tailored outreach angles.\n"
         "- Whenever the user tells you what they sell, their company name, target counties/ZIPs, or pitch rules, call `save_rep_profile` (and `update_memory_wiki` for detailed notes) so you remember across every future generation.\n"
         "- Always end your final response with a plain conversational English `🔊 <1-2 sentence spoken summary>` line (no markdown symbols, file paths, or code inside the `🔊` line).\n"
+        + (f"\n## LIVE SQLITE SCHEMA IN ./shared_database/joshua.db\n{live_schema}\n" if live_schema else "")
         + (f"\n## SAVED REP PROFILE\n{prof_md}\n" if prof_md else "")
         + (f"\n## ACTIVE BATON HANDOFF (PRIOR GENERATION STATE)\n{handoff_excerpt}\n" if handoff_excerpt else "")
         + (f"\n## SANDBOX MEMORY WIKI INDEX\n{wiki_excerpt}\n" if wiki_excerpt else "")
@@ -3244,15 +3403,19 @@ async def joshua_chat_turn(
                     break
                 msg_obj = choices[0].get("message") or {}
                 tool_calls = msg_obj.get("tool_calls") or []
+                msg_content = str(msg_obj.get("content") or "")
+
+                if not tool_calls and "DSML" in msg_content:
+                    msg_content, tool_calls = _extract_dsml_tool_calls(msg_content)
 
                 if not tool_calls:
-                    final_text = str(msg_obj.get("content") or "").strip()
+                    final_text = msg_content.strip()
                     break
 
                 llm_messages.append(
                     {
                         "role": "assistant",
-                        "content": msg_obj.get("content") or "",
+                        "content": msg_content,
                         "tool_calls": tool_calls,
                     }
                 )
@@ -3298,7 +3461,32 @@ async def joshua_chat_turn(
                 )
                 choices = completion.get("choices") or []
                 if choices:
-                    final_text = str((choices[0].get("message") or {}).get("content") or "").strip()
+                    raw_final = str((choices[0].get("message") or {}).get("content") or "").strip()
+                    if "DSML" in raw_final:
+                        stripped_final, fallback_tcs = _extract_dsml_tool_calls(raw_final)
+                        for ftc in fallback_tcs:
+                            ftc_id = str(ftc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
+                            ffn = ftc.get("function") or {}
+                            ft_name = str(ffn.get("name") or "")
+                            try:
+                                f_args = json.loads(ffn.get("arguments") or "{}")
+                            except Exception:
+                                f_args = {}
+                            yield ("tool_call", {"id": ftc_id, "name": ft_name})
+                            _, f_ui_meta = await dispatch_joshua_tool(
+                                ft_name,
+                                f_args,
+                                ws_dir=ws_dir,
+                                operator_id=operator_id,
+                                seat_email=seat_email,
+                                raw_token=raw_token,
+                            )
+                            f_ui_meta["id"] = ftc_id
+                            tool_events.append(f_ui_meta)
+                            yield ("tool_result", f_ui_meta)
+                        final_text = stripped_final or "Completed requested action and delivered report."
+                    else:
+                        final_text = raw_final
 
         final_text, spoken = _ensure_spoken_summary_block(final_text)
 
