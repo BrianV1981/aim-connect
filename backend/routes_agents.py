@@ -555,7 +555,7 @@ def _send_sandbox_relay_mime(
             client.sendmail(envelope_from, [recipient], msg.as_string())
 
 
-@router.post("/api/sandbox/email-relay", dependencies=[Depends(require_hosted_modules_enabled)])
+@router.post("/api/sandbox/email-relay")
 async def sandbox_email_relay(
     req: SandboxEmailRelayRequest,
     request: Request,

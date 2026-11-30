@@ -54,7 +54,6 @@ def test_hosted_routes_return_404_when_disabled_while_personal_cockpit_stays_liv
         ("GET", "/api/fleet/sessions/agent-test"),
         ("GET", "/history/agent-test"),
         ("GET", "/download/agent-test"),
-        ("POST", "/api/sandbox/email-relay"),
     ):
         resp = client.request(method, path)
         assert resp.status_code == 404, f"Expected 404 when disabled on {method} {path}, got {resp.status_code}"

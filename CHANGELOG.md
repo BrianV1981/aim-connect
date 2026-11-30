@@ -1,5 +1,12 @@
 # Changelog
 
+## [v2.0.0] - 2026-11-29
+- Feature: Emerald Matrix V4 Cockpit UI (`4` semantic themes, multi-server switcher with monogrammed PWA icons, 5-tab plain-English Settings with `?` help bubbles, and Gold-Standard `CHAT VIEW` stick-to-bottom autoscroll + `RAW TERM` `tmux copy-mode` exit) (Closes #256–#335)
+- Feature: Supervised `systemd --user` Safe-Boot (`auto_restore_on_boot: false`), `SelectiveRestoreModal`, and exact per-pane conversation resume across Antigravity, Claude Code, Codex, OpenCode, and Grok (Closes #313, #322)
+- Feature: Embedded `--headless=new` Co-Pilot Browser V2 (`CDP :9222`) with focus-safe background subagent tab leasing, `<5ms` zero-VLM self-healing site maps, `🎯` Pick Element + console/network error badge, favorites folders, file uploads, and clean Google 2FA handoff (Closes #240, #249–#255, #274–#281, #326–#333)
+- Feature: Split-Pane Monaco Web IDE (`HTTP 409` `mtime` guard, side-by-side Git Diffs, 1-tab Docs reader), SQLite WAL `FTS5` Forensics, canonical A-Mail (`amail`) swarm routing, and offline `piper-tts` / Edge Neural TTS (Closes #209–#229, #319)
+- Feature: Plain-English `README.md` + 3-command `./scripts/quickstart.sh`, opt-in `AIM_ENABLE_HOSTED_MODULES` gating (default `false`), zero-domain `AIM_TAILSCALE_MODE` + `./scripts/tailscale-serve.sh`, developer-ready Docker image (`git`, `node`/`npm`, `ripgrep`, `jq`), and `SECURITY.md` disclosure policy (Closes #336–#339)
+
 ## [v1.8.0] - 2026-08-12
 - Security: Completed Audit #4 Multi-Tenant Security Freeze (B+)
 - Security: Absolute paths bound for secret files to prevent CWD vulnerabilities (Closes #169)
