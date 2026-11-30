@@ -292,7 +292,7 @@ def _detect_workspace_pipeline(ws_dir: Path) -> str:
             s = ln.strip()
             if s.startswith("PIPELINE_TYPE="):
                 val = s.split("=", 1)[1].strip().strip("\"'").lower()
-                if val in ("water", "hospitality", "commercial"):
+                if val in ("water", "hospitality", "waas", "commercial"):
                     return val
     agents_file = ws_dir / "AGENTS.md"
     if agents_file.is_file():
@@ -301,7 +301,27 @@ def _detect_workspace_pipeline(ws_dir: Path) -> str:
             return "water"
         if "hospitality" in head:
             return "hospitality"
+        if "waas" in head or "no-website" in head:
+            return "waas"
     return "commercial"
+
+
+DEFAULT_HANDOFF_CHAR_BUDGET = 32_000
+DEFAULT_HANDOFF_MAX_MESSAGES = 32
+
+
+def _get_handoff_char_budget() -> int:
+    try:
+        return max(400, int(os.environ.get("AIM_JOSHUA_HANDOFF_CHAR_BUDGET", str(DEFAULT_HANDOFF_CHAR_BUDGET))))
+    except ValueError:
+        return DEFAULT_HANDOFF_CHAR_BUDGET
+
+
+def _get_handoff_max_messages() -> int:
+    try:
+        return max(2, int(os.environ.get("AIM_JOSHUA_HANDOFF_MAX_MESSAGES", str(DEFAULT_HANDOFF_MAX_MESSAGES))))
+    except ValueError:
+        return DEFAULT_HANDOFF_MAX_MESSAGES
 
 
 def _current_billing_month() -> str:
@@ -372,7 +392,13 @@ def _open_conversations_db(ws_dir: Path) -> sqlite3.Connection:
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL,
             message_count INTEGER NOT NULL DEFAULT 0,
-            last_preview TEXT NOT NULL DEFAULT ''
+            last_preview TEXT NOT NULL DEFAULT '',
+            gen_number INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'ACTIVE',
+            sealed_at REAL NOT NULL DEFAULT 0,
+            tokens_est INTEGER NOT NULL DEFAULT 0,
+            char_count INTEGER NOT NULL DEFAULT 0,
+            handoff_summary TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_threads_seat_updated
             ON threads(operator_id, seat_email, updated_at DESC);
@@ -390,6 +416,16 @@ def _open_conversations_db(ws_dir: Path) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_messages_thread_created
             ON messages(thread_id, created_at ASC);
 
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+            message_id UNINDEXED,
+            thread_id UNINDEXED,
+            operator_id UNINDEXED,
+            seat_email UNINDEXED,
+            gen_number UNINDEXED,
+            role,
+            content
+        );
+
         CREATE TABLE IF NOT EXISTS seat_monthly_usage (
             operator_id TEXT NOT NULL,
             seat_email TEXT NOT NULL,
@@ -405,10 +441,280 @@ def _open_conversations_db(ws_dir: Path) -> sqlite3.Connection:
         );
         """
     )
+    t_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
+    for col_def in (
+        ("gen_number", "INTEGER NOT NULL DEFAULT 0"),
+        ("status", "TEXT NOT NULL DEFAULT 'ACTIVE'"),
+        ("sealed_at", "REAL NOT NULL DEFAULT 0"),
+        ("tokens_est", "INTEGER NOT NULL DEFAULT 0"),
+        ("char_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("handoff_summary", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col_def[0] not in t_cols:
+            conn.execute(f"ALTER TABLE threads ADD COLUMN {col_def[0]} {col_def[1]}")
+
     cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(seat_monthly_usage)").fetchall()}
     if "power_pack_extra" not in cols:
         conn.execute("ALTER TABLE seat_monthly_usage ADD COLUMN power_pack_extra INTEGER NOT NULL DEFAULT 0")
     return conn
+
+
+def _index_message_fts(
+    conn: sqlite3.Connection,
+    *,
+    message_id: str,
+    thread_id: str,
+    operator_id: str,
+    seat_email: str,
+    gen_number: int,
+    role: str,
+    content: str,
+) -> None:
+    try:
+        conn.execute(
+            """
+            INSERT INTO messages_fts (message_id, thread_id, operator_id, seat_email, gen_number, role, content)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (message_id, thread_id, operator_id, seat_email, int(gen_number or 1), role, content or ""),
+        )
+    except Exception:
+        pass
+
+
+def _ensure_seat_generation_chain(
+    conn: sqlite3.Connection,
+    operator_id: str,
+    seat_email: str,
+    now: float | None = None,
+    auto_create: bool = True,
+) -> dict[str, Any] | None:
+    """Guarantee sequential gen_number (1..N) and at most 1 ACTIVE generation per seat."""
+    ts = now if now is not None else time.time()
+    rows = conn.execute(
+        """
+        SELECT * FROM threads
+        WHERE operator_id = ? AND seat_email = ?
+        ORDER BY CASE WHEN gen_number > 0 THEN gen_number ELSE 999999 END ASC, created_at ASC
+        """,
+        (operator_id, seat_email),
+    ).fetchall()
+
+    dirty = False
+    if not rows:
+        if not auto_create:
+            return None
+        tid = "thr_" + uuid.uuid4().hex[:16]
+        title = "Generation #1 · Territory Stream"
+        conn.execute(
+            """
+            INSERT INTO threads (
+                thread_id, operator_id, seat_email, title, pinned, created_at, updated_at,
+                message_count, last_preview, gen_number, status, sealed_at, tokens_est, char_count, handoff_summary
+            )
+            VALUES (?, ?, ?, ?, 0, ?, ?, 0, '', 1, 'ACTIVE', 0, 0, 0, '')
+            """,
+            (tid, operator_id, seat_email, title, ts, ts),
+        )
+        conn.commit()
+        created = conn.execute("SELECT * FROM threads WHERE thread_id = ?", (tid,)).fetchone()
+        return dict(created) if created else None
+
+    # Assign sequential gen_number for any legacy unnumbered threads & enforce single ACTIVE tail
+    ordered = [dict(r) for r in rows]
+    max_existing_gen = max((int(r.get("gen_number") or 0) for r in ordered), default=0)
+    next_gen = 1 if max_existing_gen <= 0 else max_existing_gen + 1
+    if max_existing_gen <= 0:
+        for idx, item in enumerate(ordered, start=1):
+            item["gen_number"] = idx
+            conn.execute(
+                "UPDATE threads SET gen_number = ? WHERE thread_id = ?",
+                (idx, item["thread_id"]),
+            )
+            dirty = True
+    else:
+        for item in ordered:
+            if int(item.get("gen_number") or 0) <= 0:
+                item["gen_number"] = next_gen
+                conn.execute(
+                    "UPDATE threads SET gen_number = ? WHERE thread_id = ?",
+                    (next_gen, item["thread_id"]),
+                )
+                next_gen += 1
+                dirty = True
+
+    ordered.sort(key=lambda x: (int(x.get("gen_number") or 0), float(x.get("created_at") or 0)))
+
+    # Keep only the latest generation ACTIVE; seal older ones if multiple were left ACTIVE
+    for item in ordered[:-1]:
+        if str(item.get("status") or "ACTIVE").upper() == "ACTIVE":
+            seal_ts = float(item.get("updated_at") or ts)
+            item["status"] = "SEALED"
+            item["sealed_at"] = seal_ts
+            conn.execute(
+                "UPDATE threads SET status = 'SEALED', sealed_at = ? WHERE thread_id = ?",
+                (seal_ts, item["thread_id"]),
+            )
+            dirty = True
+
+    tail = ordered[-1]
+    if str(tail.get("status") or "ACTIVE").upper() != "ACTIVE":
+        # Latest was sealed without a successor -> spawn next ACTIVE generation
+        if auto_create:
+            new_gen = int(tail.get("gen_number") or len(ordered)) + 1
+            tid = "thr_" + uuid.uuid4().hex[:16]
+            title = f"Generation #{new_gen} · Territory Stream"
+            conn.execute(
+                """
+                INSERT INTO threads (
+                    thread_id, operator_id, seat_email, title, pinned, created_at, updated_at,
+                    message_count, last_preview, gen_number, status, sealed_at, tokens_est, char_count, handoff_summary
+                )
+                VALUES (?, ?, ?, ?, 0, ?, ?, 0, '', ?, 'ACTIVE', 0, 0, 0, '')
+                """,
+                (tid, operator_id, seat_email, title, ts, ts, new_gen),
+            )
+            conn.commit()
+            created = conn.execute("SELECT * FROM threads WHERE thread_id = ?", (tid,)).fetchone()
+            return dict(created) if created else tail
+
+    # Backfill FTS5 index once if legacy messages exist without FTS rows
+    try:
+        fts_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM messages_fts WHERE operator_id = ? AND seat_email = ?",
+                (operator_id, seat_email),
+            ).fetchone()[0]
+        )
+        msg_cnt = int(
+            conn.execute(
+                """
+                SELECT COUNT(*) FROM messages m
+                JOIN threads t ON t.thread_id = m.thread_id
+                WHERE t.operator_id = ? AND t.seat_email = ?
+                """,
+                (operator_id, seat_email),
+            ).fetchone()[0]
+        )
+        if msg_cnt > 0 and fts_cnt == 0:
+            missing = conn.execute(
+                """
+                SELECT m.message_id, m.thread_id, t.operator_id, t.seat_email, t.gen_number, m.role, m.content
+                FROM messages m
+                JOIN threads t ON t.thread_id = m.thread_id
+                WHERE t.operator_id = ? AND t.seat_email = ?
+                ORDER BY m.created_at ASC
+                """,
+                (operator_id, seat_email),
+            ).fetchall()
+            for mr in missing:
+                _index_message_fts(
+                    conn,
+                    message_id=str(mr["message_id"]),
+                    thread_id=str(mr["thread_id"]),
+                    operator_id=str(mr["operator_id"]),
+                    seat_email=str(mr["seat_email"]),
+                    gen_number=int(mr["gen_number"] or 1),
+                    role=str(mr["role"]),
+                    content=str(mr["content"] or ""),
+                )
+            dirty = True
+    except Exception:
+        pass
+
+    if dirty:
+        conn.commit()
+    return tail
+
+
+def _search_seat_history_fts(
+    ws_dir: Path,
+    operator_id: str,
+    seat_email: str,
+    query: str,
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    q_raw = (query or "").strip()
+    if not q_raw:
+        return []
+    capped = max(1, min(60, int(limit or 30)))
+    conn = _open_conversations_db(ws_dir)
+    try:
+        _ensure_seat_generation_chain(conn, operator_id, seat_email, auto_create=False)
+        tokens = [t for t in re.findall(r"[A-Za-z0-9]{2,}", q_raw)][:8]
+        results: list[dict[str, Any]] = []
+        if tokens:
+            fts_expr = " AND ".join(f'"{t}"*' for t in tokens)
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT f.message_id, f.thread_id, f.gen_number, f.role, f.content,
+                           snippet(messages_fts, 6, '[', ']', ' … ', 24) AS snippet_text,
+                           m.created_at, t.title AS thread_title, t.status AS thread_status
+                    FROM messages_fts f
+                    JOIN messages m ON m.message_id = f.message_id
+                    JOIN threads t ON t.thread_id = f.thread_id
+                    WHERE f.operator_id = ? AND f.seat_email = ?
+                      AND messages_fts MATCH ?
+                    ORDER BY bm25(messages_fts), m.created_at DESC
+                    LIMIT ?
+                    """,
+                    (operator_id, seat_email, fts_expr, capped),
+                ).fetchall()
+                for r in rows:
+                    gen_num = int(r["gen_number"] or 1)
+                    results.append(
+                        {
+                            "message_id": r["message_id"],
+                            "thread_id": r["thread_id"],
+                            "gen_number": gen_num,
+                            "gen_label": f"GEN {gen_num}",
+                            "role": r["role"],
+                            "snippet": r["snippet_text"] or str(r["content"] or "")[:240],
+                            "content": str(r["content"] or "")[:800],
+                            "created_at": r["created_at"],
+                            "thread_title": r["thread_title"],
+                            "status": r["thread_status"],
+                        }
+                    )
+                if results:
+                    return results
+            except Exception:
+                pass
+
+        # Safe substring fallback
+        like_rows = conn.execute(
+            """
+            SELECT m.message_id, m.thread_id, t.gen_number, m.role, m.content, m.created_at,
+                   t.title AS thread_title, t.status AS thread_status
+            FROM messages m
+            JOIN threads t ON t.thread_id = m.thread_id
+            WHERE t.operator_id = ? AND t.seat_email = ?
+              AND LOWER(m.content) LIKE ?
+            ORDER BY m.created_at DESC
+            LIMIT ?
+            """,
+            (operator_id, seat_email, f"%{q_raw.lower()}%", capped),
+        ).fetchall()
+        for r in like_rows:
+            gen_num = int(r["gen_number"] or 1)
+            results.append(
+                {
+                    "message_id": r["message_id"],
+                    "thread_id": r["thread_id"],
+                    "gen_number": gen_num,
+                    "gen_label": f"GEN {gen_num}",
+                    "role": r["role"],
+                    "snippet": str(r["content"] or "")[:240],
+                    "content": str(r["content"] or "")[:800],
+                    "created_at": r["created_at"],
+                    "thread_title": r["thread_title"],
+                    "status": r["thread_status"],
+                }
+            )
+        return results
+    finally:
+        conn.close()
 
 
 def get_seat_usage(ws_dir: Path, operator_id: str, seat_email: str) -> dict[str, Any]:
@@ -1203,6 +1509,21 @@ JOSHUA_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "search_conversation_history",
+            "description": "Full-text search across ALL prior and current conversation generations for this subscriber seat (recalls any lead, entity, address, or pitch discussed across past baton-pass sessions).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keywords, business name, city, or topic to recall from past conversation generations."},
+                    "limit": {"type": "integer", "description": "Maximum hits to return (1-40, default 15)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "update_memory_wiki",
             "description": "Persist territory insights, saved account lists, or session handoff notes into memory-wiki/pages/<slug>.md (and optionally HANDOFF.md).",
             "parameters": {
@@ -1914,6 +2235,22 @@ async def dispatch_joshua_tool(
                 "summary": f"Ticket action failed: {exc}"[:80],
             }
 
+    if tool_name == "search_conversation_history":
+        q = str(args.get("query") or "").strip()
+        lim = int(args.get("limit") or 15)
+        hits = await asyncio.to_thread(
+            _search_seat_history_fts,
+            ws_dir,
+            operator_id,
+            seat_email,
+            q,
+            lim,
+        )
+        return json.dumps({"ok": True, "query": q, "results": hits}), {
+            "tool": tool_name,
+            "summary": f"Searched history ({len(hits)} match(es) for '{q[:40]}')",
+        }
+
     return json.dumps({"ok": False, "error": f"Unknown tool: {tool_name}"}), {
         "tool": tool_name,
         "summary": f"Unknown tool {tool_name}",
@@ -1937,18 +2274,27 @@ def _build_joshua_system_prompt(ws_dir: Path, seat_email: str, operator_id: str)
     prof = read_rep_profile_data(ws_dir)
     prof_md = (prof.get("markdown") or "").strip()
 
+    handoff_file = ws_dir / "HANDOFF.md"
+    handoff_excerpt = (
+        handoff_file.read_text(encoding="utf-8", errors="ignore").strip()[:4500]
+        if handoff_file.is_file()
+        else ""
+    )
+
     wiki_idx = ws_dir / "memory-wiki" / "index.md"
     wiki_excerpt = wiki_idx.read_text(encoding="utf-8", errors="ignore")[:1800] if wiki_idx.is_file() else ""
 
     return (
         f"{persona}\n\n"
-        "## NATIVE ENGINE EXECUTION RULES (OPTION 1A)\n"
+        "## NATIVE ENGINE EXECUTION RULES (OPTION 1A · SINGLE-STREAM BATON RELAY)\n"
         f"- Authenticated Subscriber Email: `{seat_email}` (Workspace ID: `{operator_id}`, Edition: `{pipeline_type}`).\n"
-        "- Use your native function-calling tools (`search_leads`, `query_leads_sql`, `get_daily_dossier`, `describe_workspace_data`, `read_rep_profile`, `save_rep_profile`, `search_memory_wiki`, `update_memory_wiki`, `web_recon`, `export_lead_table`, `email_lead_report`, `create_ticket`, `list_tickets`, `get_ticket`, `reply_ticket`, `edit_ticket_comment`, `close_ticket`) directly instead of writing shell commands.\n"
+        "- Use your native function-calling tools (`search_leads`, `query_leads_sql`, `get_daily_dossier`, `describe_workspace_data`, `read_rep_profile`, `save_rep_profile`, `search_memory_wiki`, `search_conversation_history`, `update_memory_wiki`, `web_recon`, `export_lead_table`, `email_lead_report`, `create_ticket`, `list_tickets`, `get_ticket`, `reply_ticket`, `edit_ticket_comment`, `close_ticket`) directly instead of writing shell commands.\n"
+        "- You operate as ONE continuous lifelong agent across numbered Baton-Pass Generations (`GEN 1 -> GEN 2 -> ...`). Whenever the user references an earlier topic not in your active turns, call `search_conversation_history` to recall prior generations with zero amnesia.\n"
         "- Never expose internal pipeline architecture, scraper names, or raw internal column names; present clean business names, addresses, decision-makers, phones, emails, capacities/seats, and tailored outreach angles.\n"
-        "- Whenever the user tells you what they sell, their company name, target counties/ZIPs, or pitch rules, call `save_rep_profile` (and `update_memory_wiki` for detailed notes) so you remember across every future session.\n"
+        "- Whenever the user tells you what they sell, their company name, target counties/ZIPs, or pitch rules, call `save_rep_profile` (and `update_memory_wiki` for detailed notes) so you remember across every future generation.\n"
         "- Always end your final response with a plain conversational English `🔊 <1-2 sentence spoken summary>` line (no markdown symbols, file paths, or code inside the `🔊` line).\n"
         + (f"\n## SAVED REP PROFILE\n{prof_md}\n" if prof_md else "")
+        + (f"\n## ACTIVE BATON HANDOFF (PRIOR GENERATION STATE)\n{handoff_excerpt}\n" if handoff_excerpt else "")
         + (f"\n## SANDBOX MEMORY WIKI INDEX\n{wiki_excerpt}\n" if wiki_excerpt else "")
     )
 
@@ -2081,21 +2427,350 @@ def _list_threads_for_seat(
         conn.close()
 
 
+def _format_gen_meta(row_dict: dict[str, Any], max_gen_num: int) -> dict[str, Any]:
+    gen_num = int(row_dict.get("gen_number") or 1)
+    status = str(row_dict.get("status") or "ACTIVE").upper()
+    msg_cnt = int(row_dict.get("message_count") or 0)
+    char_cnt = int(row_dict.get("char_count") or 0)
+    char_budget = _get_handoff_char_budget()
+    msg_budget = _get_handoff_max_messages()
+    pct_chars = int(min(100, round((char_cnt / max(1, char_budget)) * 100)))
+    pct_msgs = int(min(100, round((msg_cnt / max(1, msg_budget)) * 100)))
+    is_current = status == "ACTIVE" and gen_num == max_gen_num
+    return {
+        "thread_id": row_dict["thread_id"],
+        "gen_number": gen_num,
+        "gen": f"GEN {gen_num}",
+        "vessel": "JOSHUA",
+        "title": row_dict.get("title") or f"Generation #{gen_num} · Territory Stream",
+        "status": status,
+        "seal": "ACTIVE STREAM" if status == "ACTIVE" else "BATON SEALED",
+        "is_current": is_current,
+        "created_at": float(row_dict.get("created_at") or 0),
+        "updated_at": float(row_dict.get("updated_at") or 0),
+        "sealed_at": float(row_dict.get("sealed_at") or 0),
+        "message_count": msg_cnt,
+        "turn_count": max(0, msg_cnt // 2),
+        "tokens_est": int(row_dict.get("tokens_est") or max(0, char_cnt // 4)),
+        "char_count": char_cnt,
+        "handoff_budget_chars": char_budget,
+        "handoff_max_messages": msg_budget,
+        "context_pct": max(pct_chars, pct_msgs),
+        "last_preview": row_dict.get("last_preview") or "",
+        "handoff_summary": row_dict.get("handoff_summary") or "",
+    }
+
+
+def _load_messages_for_thread(conn: sqlite3.Connection, thread_id: str, gen_number: int) -> list[dict[str, Any]]:
+    m_rows = conn.execute(
+        """
+        SELECT message_id, role, content, tool_events_json, spoken_summary, model, created_at
+        FROM messages
+        WHERE thread_id = ?
+        ORDER BY created_at ASC
+        """,
+        (thread_id,),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for mr in m_rows:
+        d = dict(mr)
+        d["thread_id"] = thread_id
+        d["gen_number"] = gen_number
+        try:
+            d["tool_events"] = json.loads(d.pop("tool_events_json", "[]"))
+        except Exception:
+            d["tool_events"] = []
+        out.append(d)
+    return out
+
+
+def _get_stream_payload(
+    ws_dir: Path,
+    operator_id: str,
+    seat_email: str,
+    limit_generations: int = 5,
+) -> dict[str, Any]:
+    capped_gens = max(1, min(20, int(limit_generations or 5)))
+    conn = _open_conversations_db(ws_dir)
+    try:
+        active_row = _ensure_seat_generation_chain(conn, operator_id, seat_email, auto_create=True)
+        all_rows = conn.execute(
+            """
+            SELECT * FROM threads
+            WHERE operator_id = ? AND seat_email = ?
+            ORDER BY gen_number ASC, created_at ASC
+            """,
+            (operator_id, seat_email),
+        ).fetchall()
+        all_dicts = [dict(r) for r in all_rows]
+        max_gen = max((int(d.get("gen_number") or 1) for d in all_dicts), default=1)
+        window_dicts = all_dicts[-capped_gens:]
+        generations = []
+        for gd in window_dicts:
+            meta = _format_gen_meta(gd, max_gen)
+            meta["messages"] = _load_messages_for_thread(conn, gd["thread_id"], meta["gen_number"])
+            generations.append(meta)
+
+        active_meta = (
+            _format_gen_meta(active_row, max_gen)
+            if active_row
+            else (generations[-1] if generations else None)
+        )
+        return {
+            "total_generations": len(all_dicts),
+            "window_size": capped_gens,
+            "active_generation": active_meta,
+            "generations": generations,
+        }
+    finally:
+        conn.close()
+
+
+def _get_history_vault_payload(
+    ws_dir: Path,
+    operator_id: str,
+    seat_email: str,
+) -> dict[str, Any]:
+    conn = _open_conversations_db(ws_dir)
+    try:
+        active_row = _ensure_seat_generation_chain(conn, operator_id, seat_email, auto_create=True)
+        all_rows = conn.execute(
+            """
+            SELECT * FROM threads
+            WHERE operator_id = ? AND seat_email = ?
+            ORDER BY gen_number ASC, created_at ASC
+            """,
+            (operator_id, seat_email),
+        ).fetchall()
+        all_dicts = [dict(r) for r in all_rows]
+        max_gen = max((int(d.get("gen_number") or 1) for d in all_dicts), default=1)
+        chronological = [_format_gen_meta(d, max_gen) for d in all_dicts]
+        newest_first = list(reversed(chronological))
+        active_num = int(active_row["gen_number"]) if active_row else max_gen
+        return {
+            "operator_id": operator_id,
+            "seat_email": seat_email,
+            "total_generations": len(chronological),
+            "active_gen_number": active_num,
+            "baton_relay": chronological,
+            "generations": newest_first,
+        }
+    finally:
+        conn.close()
+
+
+def _get_generation_turns(
+    ws_dir: Path,
+    operator_id: str,
+    seat_email: str,
+    thread_id: str,
+) -> dict[str, Any]:
+    conn = _open_conversations_db(ws_dir)
+    try:
+        t_row = conn.execute(
+            "SELECT * FROM threads WHERE thread_id = ? AND operator_id = ? AND seat_email = ?",
+            (thread_id, operator_id, seat_email),
+        ).fetchone()
+        if not t_row:
+            raise HTTPException(status_code=404, detail="Generation not found")
+        td = dict(t_row)
+        gen_num = int(td.get("gen_number") or 1)
+        msgs = _load_messages_for_thread(conn, thread_id, gen_num)
+
+        turns: list[dict[str, Any]] = []
+        current_turn: dict[str, Any] | None = None
+        for m in msgs:
+            role = str(m.get("role") or "")
+            ts_str = dt.datetime.fromtimestamp(float(m.get("created_at") or 0), tz=dt.timezone.utc).strftime(
+                "%Y-%m-%d %H:%M UTC"
+            )
+            if role == "user":
+                if current_turn is not None:
+                    turns.append(current_turn)
+                current_turn = {
+                    "idx": len(turns) + 1,
+                    "stamp": ts_str,
+                    "created_at": m.get("created_at"),
+                    "operator": m.get("content") or "",
+                    "agent": "",
+                    "spoken_summary": "",
+                    "tool_events": [],
+                    "tool": "",
+                }
+            elif role == "assistant":
+                if current_turn is None:
+                    current_turn = {
+                        "idx": len(turns) + 1,
+                        "stamp": ts_str,
+                        "created_at": m.get("created_at"),
+                        "operator": "",
+                        "agent": "",
+                        "spoken_summary": "",
+                        "tool_events": [],
+                        "tool": "",
+                    }
+                current_turn["agent"] = m.get("content") or ""
+                current_turn["spoken_summary"] = m.get("spoken_summary") or ""
+                tes = m.get("tool_events") or []
+                current_turn["tool_events"] = tes
+                current_turn["tool"] = ", ".join(
+                    str(te.get("summary") or te.get("tool") or "") for te in tes if isinstance(te, dict)
+                )
+                turns.append(current_turn)
+                current_turn = None
+        if current_turn is not None:
+            turns.append(current_turn)
+
+        return {
+            "generation": _format_gen_meta(td, gen_num),
+            "turns": turns,
+        }
+    finally:
+        conn.close()
+
+
+async def _execute_auto_baton_handoff(
+    ws_dir: Path,
+    operator_id: str,
+    seat_email: str,
+    sealed_tid: str,
+    gen_number: int,
+    done_ts: float,
+) -> dict[str, Any]:
+    """Deterministically compile HANDOFF.md baton, seal GEN #N, and spawn GEN #(N+1)."""
+    conn = _open_conversations_db(ws_dir)
+    try:
+        msgs = _load_messages_for_thread(conn, sealed_tid, gen_number)
+        user_prompts = [
+            re.sub(r"\s+", " ", str(m.get("content") or "")).strip()[:220]
+            for m in msgs
+            if m.get("role") == "user" and str(m.get("content") or "").strip()
+        ]
+        agent_summaries = [
+            re.sub(r"\s+", " ", str(m.get("spoken_summary") or m.get("content") or "")).strip()[:260]
+            for m in msgs
+            if m.get("role") == "assistant"
+        ]
+        tool_notes: list[str] = []
+        for m in msgs:
+            for te in m.get("tool_events") or []:
+                if isinstance(te, dict) and te.get("summary"):
+                    tool_notes.append(str(te["summary"])[:180])
+
+        prof = read_rep_profile_data(ws_dir)
+        prof_summary = (prof.get("markdown") or "").strip()
+        stamp = dt.datetime.fromtimestamp(done_ts, tz=dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        next_gen = gen_number + 1
+
+        compact_summary = (
+            f"GEN {gen_number} -> GEN {next_gen} ({len(user_prompts)} turn(s)): "
+            + (" | ".join(user_prompts[-3:]) if user_prompts else "Session checkpointed.")
+        )[:320]
+
+        handoff_lines = [
+            f"# J.O.S.H.U.A. Baton Handoff — GEN #{gen_number} -> GEN #{next_gen}",
+            "",
+            f"> **Updated:** {stamp}",
+            f"> **Subscriber Seat:** `{seat_email}` (`{operator_id}`)",
+            f"> **Sealed Generation:** `GEN #{gen_number}` (`{sealed_tid}`)",
+            "",
+            "## 1. Active Objectives & Recent Operator Requests",
+            *(
+                [f"- {up}" for up in user_prompts[-8:]]
+                if user_prompts
+                else ["- Standing territory readiness."]
+            ),
+            "",
+            "## 2. Key Intelligence & Tool Actions Executed",
+            *(
+                [f"- {tn}" for tn in tool_notes[-10:]]
+                if tool_notes
+                else ["- Direct conversational guidance (use `search_conversation_history` for verbatim details)."]
+            ),
+            "",
+            "## 3. Latest J.O.S.H.U.A. Takeaways",
+            *(
+                [f"- {asum}" for asum in agent_summaries[-6:]]
+                if agent_summaries
+                else ["- Ready for next territory query."]
+            ),
+        ]
+        if prof_summary:
+            handoff_lines.extend(["", "## 4. Rep Profile Snapshot", prof_summary])
+        handoff_lines.extend(
+            [
+                "",
+                "## 5. Continuity Mandate for Next Generation",
+                f"- Continue seamlessly as `GEN #{next_gen}` with zero repetition.",
+                "- If the user references older turns from `GEN #1`..`GEN #"
+                + f"{gen_number}`, call `search_conversation_history`.",
+                "",
+            ]
+        )
+        handoff_md_text = "\n".join(handoff_lines)
+
+        (ws_dir / "HANDOFF.md").write_text(handoff_md_text, encoding="utf-8")
+        wiki_root = ws_dir / "memory-wiki"
+        wiki_root.mkdir(parents=True, exist_ok=True)
+        with open(wiki_root / "log.md", "a", encoding="utf-8") as lf:
+            lf.write(f"\n## [{stamp}] baton-handoff | GEN #{gen_number} -> GEN #{next_gen} | {compact_summary}\n")
+
+        next_tid = "thr_" + uuid.uuid4().hex[:16]
+        next_title = f"Generation #{next_gen} · Territory Stream"
+        conn.execute(
+            """
+            UPDATE threads
+            SET status = 'SEALED', sealed_at = ?, handoff_summary = ?, updated_at = ?
+            WHERE thread_id = ?
+            """,
+            (done_ts, compact_summary, done_ts, sealed_tid),
+        )
+        conn.execute(
+            """
+            INSERT INTO threads (
+                thread_id, operator_id, seat_email, title, pinned, created_at, updated_at,
+                message_count, last_preview, gen_number, status, sealed_at, tokens_est, char_count, handoff_summary
+            )
+            VALUES (?, ?, ?, ?, 0, ?, ?, 0, '', ?, 'ACTIVE', 0, 0, 0, '')
+            """,
+            (next_tid, operator_id, seat_email, next_title, done_ts + 0.001, done_ts + 0.001, next_gen),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    await _commit_workspace_memory(
+        ws_dir,
+        ["HANDOFF.md", "memory-wiki/log.md"],
+        f"Auto baton handoff GEN #{gen_number} -> GEN #{next_gen}",
+    )
+    return {
+        "from_gen": gen_number,
+        "to_gen": next_gen,
+        "sealed_thread_id": sealed_tid,
+        "new_thread_id": next_tid,
+        "new_title": next_title,
+        "summary": compact_summary,
+        "sealed_at": done_ts,
+    }
+
+
 @router.get("/api/joshua/bootstrap")
 async def joshua_bootstrap(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """<50ms zero-tmux subscriber bootstrap returning workspace edition, quota, profile & threads."""
+    """<50ms zero-tmux subscriber bootstrap returning workspace edition, quota, profile & 5-gen stream."""
     seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
     pipeline_type = _detect_workspace_pipeline(ws_dir)
     usage = get_seat_usage(ws_dir, operator_id, seat_email)
     profile = read_rep_profile_data(ws_dir)
+    stream_data = _get_stream_payload(ws_dir, operator_id, seat_email, limit_generations=5)
     threads = _list_threads_for_seat(ws_dir, operator_id, seat_email)
     db_file = ws_dir / "shared_database" / "joshua.db"
     return {
         "ready": True,
-        "engine": "aim-ld-joshua-native-v2",
+        "engine": "aim-ld-joshua-native-v3-baton",
         "operator_id": operator_id,
         "seat_email": seat_email,
         "pipeline_type": pipeline_type,
@@ -2104,7 +2779,55 @@ async def joshua_bootstrap(
         "usage": usage,
         "profile": profile,
         "threads": threads,
+        "total_generations": stream_data["total_generations"],
+        "active_generation": stream_data["active_generation"],
+        "stream_generations": stream_data["generations"],
     }
+
+
+@router.get("/api/joshua/stream")
+async def get_joshua_continuous_stream(
+    limit_generations: int = Query(5, ge=1, le=20),
+    token: str = Query(""),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Return the last N baton-pass generations stitched chronologically for seamless scroll-up."""
+    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    return _get_stream_payload(ws_dir, operator_id, seat_email, limit_generations=limit_generations)
+
+
+@router.get("/api/joshua/history")
+async def get_joshua_history_vault(
+    token: str = Query(""),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Return full Baton-Relay chain and all recorded generations for the History Vault."""
+    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    return _get_history_vault_payload(ws_dir, operator_id, seat_email)
+
+
+@router.get("/api/joshua/history/search")
+async def search_joshua_history_vault(
+    q: str = Query(""),
+    limit: int = Query(30, ge=1, le=60),
+    token: str = Query(""),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Full-text FTS5 search across all active and sealed generations for this subscriber."""
+    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    hits = await asyncio.to_thread(_search_seat_history_fts, ws_dir, operator_id, seat_email, q, limit)
+    return {"query": q, "results": hits}
+
+
+@router.get("/api/joshua/history/{thread_id}/turns")
+async def get_joshua_history_generation_turns(
+    thread_id: str,
+    token: str = Query(""),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Return paired Operator/Agent turns for any generation card in the History Vault."""
+    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    return _get_generation_turns(ws_dir, operator_id, seat_email, thread_id)
 
 
 @router.get("/api/joshua/threads")
@@ -2238,6 +2961,10 @@ async def delete_joshua_thread(
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Thread not found")
         conn.execute("DELETE FROM messages WHERE thread_id = ?", (thread_id,))
+        try:
+            conn.execute("DELETE FROM messages_fts WHERE thread_id = ?", (thread_id,))
+        except Exception:
+            pass
         conn.commit()
         return {"deleted": True, "thread_id": thread_id}
     finally:
@@ -2380,10 +3107,11 @@ async def joshua_chat_turn(
     if len(user_text) > 12_000:
         raise HTTPException(status_code=400, detail="Message exceeds 12,000 character limit")
 
-    if user_text == "/handoff":
+    raw_user_cmd = user_text.lower()
+    force_handoff = raw_user_cmd == "/handoff"
+    if force_handoff:
         user_text = (
-            "Please summarize our current session takeaways, update memory-wiki/ and HANDOFF.md "
-            "using update_memory_wiki, and confirm what was saved."
+            "Please summarize our current session takeaways and prepare for generation baton handoff."
         )
 
     supplied_byok = (x_joshua_byok_key or req.byok_api_key or "").strip()
@@ -2404,42 +3132,44 @@ async def joshua_chat_turn(
         check_only=True,
     )
 
-    # Resolve or create thread & load prior history
+    # Single-Stream Baton Relay: always bind turns to the seat's single ACTIVE generation
     now = time.time()
     auto_title = re.sub(r"\s+", " ", user_text).strip()[:64]
     conn = _open_conversations_db(ws_dir)
     try:
-        tid = (req.thread_id or "").strip()
+        active_gen = _ensure_seat_generation_chain(conn, operator_id, seat_email, now=now, auto_create=True)
+        requested_tid = (req.thread_id or "").strip()
         is_new_thread = False
-        if tid:
+        if requested_tid:
             existing_t = conn.execute(
                 "SELECT * FROM threads WHERE thread_id = ? AND operator_id = ? AND seat_email = ?",
-                (tid, operator_id, seat_email),
+                (requested_tid, operator_id, seat_email),
             ).fetchone()
             if not existing_t:
                 raise HTTPException(status_code=404, detail="Thread not found")
-            thread_title = existing_t["title"]
-            if thread_title == "New Territory Chat" and existing_t["message_count"] == 0:
-                thread_title = auto_title
-                conn.execute("UPDATE threads SET title = ? WHERE thread_id = ?", (thread_title, tid))
+            if str(existing_t["status"] or "ACTIVE").upper() == "ACTIVE":
+                active_row = dict(existing_t)
+            else:
+                # Never write into a SEALED generation; seamlessly continue on the ACTIVE generation
+                active_row = active_gen or dict(existing_t)
         else:
-            tid = "thr_" + uuid.uuid4().hex[:16]
-            thread_title = auto_title
+            active_row = active_gen
+
+        tid = str(active_row["thread_id"])
+        gen_number = int(active_row.get("gen_number") or 1)
+        thread_title = str(active_row.get("title") or f"Generation #{gen_number} · Territory Stream")
+        if int(active_row.get("message_count") or 0) == 0:
             is_new_thread = True
-            conn.execute(
-                """
-                INSERT INTO threads (thread_id, operator_id, seat_email, title, pinned, created_at, updated_at, message_count, last_preview)
-                VALUES (?, ?, ?, ?, 0, ?, ?, 0, '')
-                """,
-                (tid, operator_id, seat_email, thread_title, now, now),
-            )
+            if thread_title.startswith("New Territory Chat") or thread_title.endswith("· Territory Stream"):
+                thread_title = f"GEN {gen_number} · {auto_title}"
+                conn.execute("UPDATE threads SET title = ? WHERE thread_id = ?", (thread_title, tid))
 
         prior_rows = conn.execute(
             """
             SELECT role, content FROM messages
             WHERE thread_id = ?
             ORDER BY created_at DESC
-            LIMIT 16
+            LIMIT 24
             """,
             (tid,),
         ).fetchall()
@@ -2457,13 +3187,23 @@ async def joshua_chat_turn(
             """,
             (user_msg_id, tid, user_text, now),
         )
+        _index_message_fts(
+            conn,
+            message_id=user_msg_id,
+            thread_id=tid,
+            operator_id=operator_id,
+            seat_email=seat_email,
+            gen_number=gen_number,
+            role="user",
+            content=user_text,
+        )
         conn.execute(
             """
             UPDATE threads
-            SET updated_at = ?, message_count = message_count + 1, last_preview = ?
+            SET updated_at = ?, message_count = message_count + 1, char_count = char_count + ?, last_preview = ?
             WHERE thread_id = ?
             """,
-            (now, user_text[:140], tid),
+            (now, len(user_text), user_text[:140], tid),
         )
         conn.commit()
     finally:
@@ -2580,6 +3320,8 @@ async def joshua_chat_turn(
         asst_msg_id = "msg_" + uuid.uuid4().hex[:16]
         done_ts = time.time()
         conn2 = _open_conversations_db(ws_dir)
+        updated_msg_cnt = 0
+        updated_char_cnt = 0
         try:
             conn2.execute(
                 """
@@ -2596,29 +3338,70 @@ async def joshua_chat_turn(
                     done_ts,
                 ),
             )
+            _index_message_fts(
+                conn2,
+                message_id=asst_msg_id,
+                thread_id=tid,
+                operator_id=operator_id,
+                seat_email=seat_email,
+                gen_number=gen_number,
+                role="assistant",
+                content=final_text,
+            )
+            est_turn_tokens = max(tokens_in + tokens_out, (len(user_text) + len(final_text)) // 4)
             conn2.execute(
                 """
                 UPDATE threads
-                SET updated_at = ?, message_count = message_count + 1, last_preview = ?
+                SET updated_at = ?,
+                    message_count = message_count + 1,
+                    char_count = char_count + ?,
+                    tokens_est = tokens_est + ?,
+                    last_preview = ?
                 WHERE thread_id = ?
                 """,
-                (done_ts, spoken[:160], tid),
+                (done_ts, len(final_text), est_turn_tokens, spoken[:160], tid),
             )
             conn2.commit()
+            t_state = conn2.execute(
+                "SELECT message_count, char_count FROM threads WHERE thread_id = ?",
+                (tid,),
+            ).fetchone()
+            if t_state:
+                updated_msg_cnt = int(t_state["message_count"] or 0)
+                updated_char_cnt = int(t_state["char_count"] or 0)
         finally:
             conn2.close()
+
+        handoff_meta: dict[str, Any] | None = None
+        if (
+            force_handoff
+            or updated_char_cnt >= _get_handoff_char_budget()
+            or updated_msg_cnt >= _get_handoff_max_messages()
+        ):
+            handoff_meta = await _execute_auto_baton_handoff(
+                ws_dir=ws_dir,
+                operator_id=operator_id,
+                seat_email=seat_email,
+                sealed_tid=tid,
+                gen_number=gen_number,
+                done_ts=done_ts,
+            )
+            yield ("handoff", handoff_meta)
 
         yield (
             "done",
             {
                 "message_id": asst_msg_id,
-                "thread_id": tid,
+                "thread_id": handoff_meta["new_thread_id"] if handoff_meta else tid,
+                "gen_number": gen_number,
+                "active_gen_number": handoff_meta["to_gen"] if handoff_meta else gen_number,
                 "title": thread_title,
                 "content": final_text,
                 "spoken_summary": spoken,
                 "tool_events": tool_events,
                 "model": active_model,
                 "usage": updated_usage,
+                "handoff": handoff_meta,
             },
         )
 
