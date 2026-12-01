@@ -42,9 +42,6 @@ router = APIRouter()
 logger = logging.getLogger("aim-connect")
 
 COLLAPSED_TOOL_RE = re.compile(r"^[●•]\s*([A-Za-z0-9_.-]+)\((.*)\)(?:\s*\(([^)]*)\))?$")
-FROM_HEADER_RE = re.compile(r"(?:From:\s*|\[FROM:\s*)([a-zA-Z0-9_.-]+)", re.IGNORECASE)
-TO_HEADER_RE = re.compile(r"(?:To:\s*|\[TO:\s*)([a-zA-Z0-9_.-]+)", re.IGNORECASE)
-REPLY_TO_RE = re.compile(r"REPLY_TO:\s*([a-zA-Z0-9_.-]+)", re.IGNORECASE)
 FTS_SAFE_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
 
 

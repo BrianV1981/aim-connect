@@ -354,6 +354,9 @@ def manifest_path(home: str | None = None) -> Path:
     override = os.environ.get("AIM_PANE_SESSIONS_FILE", "").strip()
     if override:
         return Path(override)
+    auth_dir = os.environ.get("AIM_AUTH_DIR", "").strip()
+    if auth_dir and home is None:
+        return Path(auth_dir) / "pane_sessions.json"
     return _home(home) / ".aim_pane_sessions.json"
 
 

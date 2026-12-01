@@ -82,6 +82,9 @@ def _get_settings_file_path(home_dir: str | None = None) -> Path:
     env_override = os.environ.get("AIM_TMUX_SETTINGS_FILE", "").strip()
     if env_override:
         return Path(env_override)
+    auth_dir = os.environ.get("AIM_AUTH_DIR", "").strip()
+    if auth_dir and home_dir is None:
+        return Path(auth_dir) / "tmux_settings.json"
     base_home = Path(home_dir or os.path.expanduser("~"))
     return base_home / ".aim_tmux_settings.json"
 
@@ -90,6 +93,9 @@ def _get_dash_config_path(home_dir: str | None = None) -> Path:
     env_override = os.environ.get("AIM_DASHBOARD_CONFIG_FILE", "").strip()
     if env_override:
         return Path(env_override)
+    auth_dir = os.environ.get("AIM_AUTH_DIR", "").strip()
+    if auth_dir and home_dir is None:
+        return Path(auth_dir) / "dashboard_config.json"
     base_home = Path(home_dir or os.path.expanduser("~"))
     return base_home / ".aim_dashboard.json"
 

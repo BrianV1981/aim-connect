@@ -70,7 +70,6 @@ MAX_AUTH_ATTEMPTS = 5
 MAX_AUTH_ATTEMPT_IPS = 4096
 LOCKOUT_TIME = 300 # 5 minutes
 SESSION_NAME_RE = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
-_last_used_totp = None  # TOTP replay protection
 
 _cors_origins_raw = os.environ.get("CORS_ORIGINS", "*").strip()
 _cors_origins = [o.strip() for o in _cors_origins_raw.split(",") if o.strip()]
@@ -1002,12 +1001,3 @@ else:
     @app.get("/")
     def read_root():
         return {"status": "aim-connect backend running! (Frontend not built in ../frontend/dist)"}
-
-import os
-import re
-import json
-import base64
-import hmac
-import hashlib
-from fastapi.responses import HTMLResponse, FileResponse
-from fastapi import Query

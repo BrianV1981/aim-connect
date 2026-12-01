@@ -954,6 +954,7 @@ function App() {
   const passwordRef = useRef('');
   const harnessRef = useRef('admin');
   const apiTokenRef = useRef(localStorage.getItem('aim-token') || null);
+  const [apiToken, setApiToken] = useState(() => localStorage.getItem('aim-token') || '');
   const clientIdRef = useRef(
     (() => {
       try {
@@ -1087,6 +1088,7 @@ function App() {
   const expireSession = useCallback((reason = 'Session expired — please sign in again') => {
     authRef.current = false;
     apiTokenRef.current = null;
+    setApiToken('');
     e2eeSecretRef.current = '';
     localStorage.removeItem('aim-token');
     localStorage.removeItem('aim-e2ee-secret');
@@ -1851,6 +1853,7 @@ function App() {
 
   const handleWebAuthnLogin = (token, passedE2eeSecret, serverBuildId = '') => {
     apiTokenRef.current = token;
+    setApiToken(token || '');
     localStorage.setItem('aim-token', token);
     if (passedE2eeSecret !== undefined) {
       setE2eeSecret(passedE2eeSecret);
@@ -1886,6 +1889,7 @@ function App() {
         }
         const data = await res.json();
         apiTokenRef.current = data.api_token;
+        setApiToken(data.api_token || '');
         localStorage.setItem('aim-token', data.api_token);
         if (reconcileServerBuildId(data.build_id || res.headers?.get?.('x-aim-build'), 'auth')) {
           return;
@@ -3681,6 +3685,42 @@ function App() {
                   </div>
                   <div
                     style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: '8px',
+                      paddingTop: '4px',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="subbar-util-btn"
+                      style={{ height: '32px', padding: '0 12px' }}
+                      onClick={() => setShowCommandPalette(true)}
+                    >
+                      <Icon name="search" size={13} />
+                      <span>COMMAND PALETTE (⌘K)</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="subbar-util-btn"
+                      style={{ height: '32px', padding: '0 12px' }}
+                      onClick={() => setShowHistory(true)}
+                    >
+                      <Icon name="history" size={13} />
+                      <span>HISTORY VAULT</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="subbar-util-btn"
+                      style={{ height: '32px', padding: '0 12px' }}
+                      onClick={() => openSpawnModal('repo')}
+                    >
+                      <Icon name="plus" size={13} />
+                      <span>+ NEW SESSION</span>
+                    </button>
+                  </div>
+                  <div
+                    style={{
                       fontSize: '12px',
                       color: 'var(--text-muted)',
                       display: 'flex',
@@ -4302,7 +4342,7 @@ function App() {
         <BrowserPane
           isOpen={showBrowser}
           splitMode={effectiveSplitMode}
-          apiToken={apiTokenRef.current}
+          apiToken={apiToken}
           activeSession={activeSession}
           preferredTargetId={preferredBrowserTargetId}
           fleet={fleet}

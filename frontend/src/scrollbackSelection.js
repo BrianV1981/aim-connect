@@ -124,3 +124,46 @@ export async function copyTextToClipboard(text) {
   }
   return copied;
 }
+
+const ANCHOR_TAG_RE = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a>/gi;
+const ALLOWED_OSC8_PROTOCOLS = new Set(['https:', 'http:', 'mailto:']);
+
+function decodeBasicHtmlEntities(raw) {
+  return String(raw || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#x27;/gi, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+function escapeHrefAttr(raw) {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+/**
+ * Sanitize OSC-8 `<a href="...">` links emitted by AnsiUp so only http/https/mailto
+ * open externally (`target="_blank" rel="noopener noreferrer"`) and unsafe protocols
+ * (`javascript:`, `data:`, `file:`) degrade safely to plain text (#358).
+ */
+export function sanitizeScrollbackHtml(rawHtml) {
+  if (!rawHtml) return '';
+  return String(rawHtml).replace(ANCHOR_TAG_RE, (_full, dqHref, sqHref, innerHtml) => {
+    const rawHref = decodeBasicHtmlEntities(dqHref ?? sqHref ?? '').trim();
+    if (!rawHref) return innerHtml;
+    try {
+      const parsed = new URL(rawHref);
+      if (!ALLOWED_OSC8_PROTOCOLS.has(parsed.protocol.toLowerCase())) {
+        return innerHtml;
+      }
+      return `<a href="${escapeHrefAttr(parsed.href)}" target="_blank" rel="noopener noreferrer">${innerHtml}</a>`;
+    } catch {
+      return innerHtml;
+    }
+  });
+}

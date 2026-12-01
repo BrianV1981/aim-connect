@@ -67,10 +67,19 @@ export default function TokenGrabberModal({ isOpen, onClose, activeSession }) {
     }
   };
 
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose?.();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   return (
-    <div className="modal-veil" onClick={onClose}>
+    <div className="modal-veil" role="dialog" aria-modal="true" onClick={onClose}>
       <div
         className="ld-modal-card wide"
         style={{ width: 'min(680px, 95%)' }}

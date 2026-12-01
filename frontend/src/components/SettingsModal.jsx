@@ -417,8 +417,16 @@ export default function SettingsModal({
     }
   };
 
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose?.();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
   return (
-    <div className="modal-overlay modal-veil" onClick={onClose}>
+    <div className="modal-overlay modal-veil" role="dialog" aria-modal="true" onClick={onClose}>
       <div className="ld-modal-card wide" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header-bar">
           <div>

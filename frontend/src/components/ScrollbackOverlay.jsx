@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   copyTextToClipboard,
   getSelectionWithinNode,
+  sanitizeScrollbackHtml,
   shouldPreserveSelectionOnMouseDown,
 } from '../scrollbackSelection';
 import Icon from './Icons';
@@ -59,7 +60,7 @@ const ScrollbackOverlay = memo(function ScrollbackOverlay({
     if (searchQuery.trim()) {
       return { __html: searchResult.html };
     }
-    return { __html: scrollbackContent || '' };
+    return { __html: sanitizeScrollbackHtml(scrollbackContent || '') };
   }, [scrollbackContent, searchQuery, searchResult.html]);
 
   // Move focus onto the overlay shell (or search box when opened via Ctrl+F) on mount (#227, #257)

@@ -1214,7 +1214,6 @@ export default function BrowserPane({
     const tok =
       apiToken ||
       localStorage.getItem('aim-token') ||
-      localStorage.getItem('aim-api-token') ||
       '';
     return {
       'Content-Type': 'application/json',
@@ -1443,7 +1442,6 @@ export default function BrowserPane({
       const tok =
         apiToken ||
         localStorage.getItem('aim-token') ||
-        localStorage.getItem('aim-api-token') ||
         '';
       const res = await fetch(`/api/browser/leases/${encodeURIComponent(leaseKey)}/clear-human`, {
         method: 'POST',

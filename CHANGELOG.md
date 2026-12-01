@@ -1,5 +1,11 @@
 # Changelog
 
+## [v2.0.1] - 2026-12-01
+- Security: Hardened trusted-proxy client IP resolution (`CF-Connecting-IP` / `X-Forwarded-Proto`), `/ws` & `/ws/browser` `Origin` + TLS + `ALLOWED_IPS` gates, server-bound WebAuthn Passkeys (`60s` nonce TTL + atomic challenge consumption), multi-slot TOTP replay protection, and multi-user session prefix RBAC across REST & WebSockets (Closes #349, #350, #354, #358)
+- Security: Upgraded optional WebSocket E2EE to salted `PBKDF2-HMAC-SHA256` (`AIM2` header with `v1` backwards compatibility), hardened Mode B `bwrap` sandboxes (argv-only `tmux` spawn, `--tmpfs /tmp`, read-only CLI binds, unlinked `0600` seat secret injection, `AIM_ADMIN_CLI_EMAILS` allowlist), and routed `GET /api/v1/leads` through metered `SQLITE_SELECT` CTE-safe authorizer (Closes #347, #352, #353, #355)
+- Feature: First-class `Claude Code` parity via unified `backend/harness_registry.py`, `node`/`claude` process detection, `~/.claude/projects/*.jsonl` live `CHAT VIEW` + History Vault + `FTS5` search reader, and `CLAUDE` vessel badges (Closes #348)
+- Fix: Clean-clone Mode A boot (`httpx` in `backend/requirements.txt`, lazy Mode B router import, placeholder secret rejection), locally bundled `monaco-editor` (zero `cdn.jsdelivr.net` CSP dependency), same-origin `window.fetch` token guard, 3-choice Macro import (`Cancel` no-op), `AbortController` session-switch guards, `/app/auth_data` Docker state persistence, and mobile WCAG 1.4.4 zoom + modal dialog accessibility (Closes #346, #351, #357, #358)
+
 ## [v2.0.0] - 2026-11-29
 - Feature: Emerald Matrix V4 Cockpit UI (`4` semantic themes, multi-server switcher with monogrammed PWA icons, 5-tab plain-English Settings with `?` help bubbles, and Gold-Standard `CHAT VIEW` stick-to-bottom autoscroll + `RAW TERM` `tmux copy-mode` exit) (Closes #256–#335)
 - Feature: Supervised `systemd --user` Safe-Boot (`auto_restore_on_boot: false`), `SelectiveRestoreModal`, and exact per-pane conversation resume across Antigravity, Claude Code, Codex, OpenCode, and Grok (Closes #313, #322)

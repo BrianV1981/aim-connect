@@ -134,7 +134,7 @@ export default function MacroLibraryModal({
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay" role="dialog" aria-modal="true" onClick={onClose}>
       <div
         className="modal-card ld-mask-glass"
         style={{ width: 'min(700px, 95vw)', maxHeight: '88vh', display: 'flex', flexDirection: 'column' }}

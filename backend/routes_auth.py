@@ -17,7 +17,25 @@ from main import (
 router = APIRouter()
 logger = logging.getLogger("aim-connect")
 _last_used_totp = None
+_used_totp_cache: dict[tuple[str, str], float] = {}
+TOTP_REPLAY_WINDOW_SEC = 90.0
+MAX_USED_TOTP_ENTRIES = 1024
 _INIT_ALLOWED_IPS = ALLOWED_IPS
+
+
+def _consume_totp_once(username: str, otp: str, now: float) -> bool:
+    """Return True if (username, otp) has not been used within TOTP_REPLAY_WINDOW_SEC (#358)."""
+    key = ((username or "admin").strip().lower(), (otp or "").strip())
+    expired = [k for k, exp_ts in list(_used_totp_cache.items()) if now >= exp_ts]
+    for k in expired:
+        _used_totp_cache.pop(k, None)
+    exp = _used_totp_cache.get(key)
+    if exp is not None and now < exp:
+        return False
+    while len(_used_totp_cache) >= MAX_USED_TOTP_ENTRIES:
+        _used_totp_cache.pop(next(iter(_used_totp_cache)), None)
+    _used_totp_cache[key] = now + TOTP_REPLAY_WINDOW_SEC
+    return True
 
 class AuthRequest(BaseModel):
     token: str
@@ -61,8 +79,8 @@ def auth_api(req: AuthRequest, request: Request) -> dict:
         if not matched_user:
             _fail_auth(client_ip, now)
         
-        # TOTP replay protection
-        if _last_used_totp == req.token:
+        # Multi-slot TOTP replay protection (#358)
+        if not _consume_totp_once(matched_username or "user", req.token, now):
             _fail_auth(client_ip, now)
         _last_used_totp = req.token
         
@@ -97,14 +115,14 @@ def auth_api(req: AuthRequest, request: Request) -> dict:
     if not totp_instance.verify(req.token, valid_window=1):
         _fail_auth(client_ip, now)
 
-    # Step 2b: TOTP replay protection
-    if _last_used_totp == req.token:
-        _fail_auth(client_ip, now)
-    _last_used_totp = req.token
-
     # Step 3: Verify Password
     if not bcrypt.checkpw(req.password.encode('utf-8'), admin_password_hash.encode('utf-8')):
         _fail_auth(client_ip, now)
+
+    # Step 4: Multi-slot TOTP replay protection (#358)
+    if not _consume_totp_once("admin", req.token, now):
+        _fail_auth(client_ip, now)
+    _last_used_totp = req.token
 
     api_token = secrets.token_hex(32)
     if len(VALID_API_TOKENS) >= MAX_TOKENS:

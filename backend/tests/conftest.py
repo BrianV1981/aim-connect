@@ -136,6 +136,8 @@ def _reset_auth_state():
 
     main.auth_attempts.clear()
     routes_auth._last_used_totp = None
+    routes_auth._used_totp_cache.clear()
     yield
     main.auth_attempts.clear()
     routes_auth._last_used_totp = None
+    routes_auth._used_totp_cache.clear()

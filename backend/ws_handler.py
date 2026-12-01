@@ -832,10 +832,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     try:
         await _websocket_endpoint(websocket)
     except Exception as e:
-        print(f"CRASH in websocket_endpoint: {e}", flush=True)
+        logger.error("Unhandled error in websocket_endpoint: %s", e, exc_info=True)
         raise
     finally:
-        print("WEBSOCKET_ENDPOINT EXITED!", flush=True)
+        logger.debug("websocket_endpoint exited")
 
 async def _websocket_endpoint(websocket: WebSocket) -> None:
     """
@@ -1267,7 +1267,7 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                     logger.info(f"WebSocket disconnected ({client_harness} ingest)")
                     break
                 except Exception as e:
-                    print(f"Ingest loop error: {e}", flush=True)
+                    logger.warning("Ingest loop error: %s", e)
                     break
 
         async def egress_task():
@@ -1307,7 +1307,6 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                         except Exception as e:
                             logger.warning(f"OpenCode cursor seed failed: {e}")
             except Exception as e:
-                print(f"Egress task setup error: {e}", flush=True)
                 logger.error(f"Egress task setup error: {e}", exc_info=True)
                 return
             try:
@@ -1387,20 +1386,19 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
             except asyncio.CancelledError:
                 pass
             except Exception as e:
-                print(f"Egress loop error: {e}", flush=True)
                 logger.error(f"Egress loop error: {e}", exc_info=True)
-            print("Egress task finished normally!", flush=True)
+            logger.debug("Egress task finished")
 
         ingest = asyncio.create_task(ingest_task())
         egress = asyncio.create_task(egress_task())
         
         done, pending = await asyncio.wait([ingest, egress], return_when=asyncio.FIRST_COMPLETED)
-        print(f"Tasks finished: {[t.get_name() for t in done]}", flush=True)
+        logger.debug("WS tasks finished: %s", [t.get_name() for t in done])
         for t in done:
             try:
                 t.result()
             except Exception as e:
-                print(f"Task failed: {e}", flush=True)
+                logger.warning("WS background task failed: %s", e)
         
         for p in pending:
             p.cancel()

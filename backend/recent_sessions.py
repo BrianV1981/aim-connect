@@ -26,6 +26,9 @@ def store_path() -> Path:
     override = os.environ.get("AIM_RECENT_SESSIONS_FILE", "").strip()
     if override:
         return Path(override)
+    auth_dir = os.environ.get("AIM_AUTH_DIR", "").strip()
+    if auth_dir:
+        return Path(auth_dir) / "recent_sessions.json"
     return Path(os.path.expanduser("~")) / ".aim_recent_sessions.json"
 
 

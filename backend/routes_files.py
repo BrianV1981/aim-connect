@@ -652,11 +652,27 @@ def delete_file(path: str):
 
 MACROS_FILE = "macros.json"
 
+
+def get_macros_file_path() -> str:
+    """Store macros.json inside AUTH_STATE_DIR (/app/auth_data in Docker) with legacy cwd fallback (#358)."""
+    import main as _main
+
+    auth_dir = os.environ.get("AIM_AUTH_DIR", "").strip() or _main.AUTH_STATE_DIR
+    primary = os.path.join(os.path.abspath(auth_dir), MACROS_FILE)
+    if os.path.isfile(primary):
+        return primary
+    legacy = os.path.join(_main.BACKEND_DIR, MACROS_FILE)
+    if os.path.isfile(legacy) and not os.environ.get("AIM_AUTH_DIR", "").strip():
+        return legacy
+    return primary
+
+
 @router.get("/api/macros", dependencies=[Depends(verify_token), Depends(require_admin)])
 def get_macros():
     try:
-        if os.path.exists(MACROS_FILE):
-            with open(MACROS_FILE, "r", encoding="utf-8") as f:
+        macros_path = get_macros_file_path()
+        if os.path.exists(macros_path):
+            with open(macros_path, "r", encoding="utf-8") as f:
                 return json.load(f)
         return []
     except Exception as e:
@@ -668,8 +684,10 @@ class MacroSaveRequest(BaseModel):
 @router.post("/api/macros", dependencies=[Depends(verify_token), Depends(require_admin)])
 def save_macros(req: MacroSaveRequest):
     try:
-        with open(MACROS_FILE, "w", encoding="utf-8") as f:
-            json.dump(req.macros, f)
+        import main as _main
+
+        macros_path = get_macros_file_path()
+        _main.atomic_write_json_0600(macros_path, req.macros)
         return {"status": "success"}
     except Exception as e:
         return handle_file_error(e)

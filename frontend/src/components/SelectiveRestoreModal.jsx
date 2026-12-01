@@ -96,6 +96,8 @@ export default function SelectiveRestoreModal({
   return (
     <div
       className="modal-veil"
+      role="dialog"
+      aria-modal="true"
       onClick={onClose}
       onKeyDown={(e) => {
         if (e.key === 'Escape') onClose?.();

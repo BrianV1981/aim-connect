@@ -1,10 +1,20 @@
+import { useEffect } from 'react';
 import Icon from './Icons';
 
 export default function DeleteSessionModal({ isOpen, onClose, onConfirm, sessionName }) {
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose?.();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   return (
-    <div className="modal-veil" onClick={onClose}>
+    <div className="modal-veil" role="dialog" aria-modal="true" onClick={onClose}>
       <div
         className="ld-modal-card"
         style={{ padding: '22px', borderColor: 'rgba(239, 68, 68, 0.5)' }}

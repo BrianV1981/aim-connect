@@ -138,6 +138,8 @@ export default function SpawnSessionModal({
   return (
     <div
       className="modal-overlay"
+      role="dialog"
+      aria-modal="true"
       onClick={onClose}
       onKeyDown={(e) => {
         if (e.key === 'Escape') onClose();
