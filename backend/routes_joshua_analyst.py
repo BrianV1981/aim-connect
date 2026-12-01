@@ -36,6 +36,8 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+from email import encoders
+from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate, make_msgid, parseaddr
@@ -986,6 +988,40 @@ def _get_table_columns(db_path: Path, table_name: str) -> set[str]:
         conn.close()
 
 
+def build_google_maps_url(
+    *,
+    business_name: Any = "",
+    address: Any = "",
+    city: Any = "",
+    state: Any = "",
+    zip_code: Any = "",
+) -> str:
+    b = str(business_name or "").strip()
+    a = str(address or "").strip()
+    c = str(city or "").strip()
+    s = str(state or "").strip()
+    z = str(zip_code or "").strip()
+    if not a and not (b and c):
+        return ""
+    loc_tail = " ".join(x for x in (s, z) if x).strip()
+    parts = [p for p in (b, a, c, loc_tail) if p]
+    q = ", ".join(parts)
+    return f"https://www.google.com/maps/search/?api=1&query={urllib.parse.quote_plus(q)}"
+
+
+def build_google_maps_route_url(stops: list[str]) -> str:
+    cleaned = [str(s or "").strip() for s in stops if str(s or "").strip()][:10]
+    if len(cleaned) < 2:
+        return ""
+    origin = urllib.parse.quote_plus(cleaned[0])
+    destination = urllib.parse.quote_plus(cleaned[-1])
+    middle = cleaned[1:-1]
+    if middle:
+        waypoints = urllib.parse.quote_plus("|".join(middle))
+        return f"https://www.google.com/maps/dir/?api=1&origin={origin}&destination={destination}&waypoints={waypoints}"
+    return f"https://www.google.com/maps/dir/?api=1&origin={origin}&destination={destination}"
+
+
 def _scrub_row(
     raw_row: dict[str, Any],
     *,
@@ -1007,6 +1043,16 @@ def _scrub_row(
             if kl in disallowed_physical_cols or kl == "muted":
                 continue
             out[k] = v
+        if out.get("address") and "google_maps_url" not in out:
+            gmap = build_google_maps_url(
+                business_name=out.get("business_name", ""),
+                address=out.get("address", ""),
+                city=out.get("city", ""),
+                state=out.get("state", ""),
+                zip_code=out.get("zip", ""),
+            )
+            if gmap:
+                out["google_maps_url"] = gmap
         return out
 
     row_copy = dict(raw_row)
@@ -1031,6 +1077,15 @@ def _scrub_row(
         cleaned["seating_capacity"] = seating
     if raw_priority not in (None, ""):
         cleaned["signal_tier"] = _white_label_signal_tier(raw_priority)
+    gmap = build_google_maps_url(
+        business_name=cleaned.get("business_name", ""),
+        address=cleaned.get("address", ""),
+        city=cleaned.get("city", ""),
+        state=cleaned.get("state", ""),
+        zip_code=cleaned.get("zip", ""),
+    )
+    if gmap:
+        cleaned["google_maps_url"] = gmap
     return cleaned
 
 
@@ -1363,6 +1418,340 @@ async def save_rep_profile_data(ws_dir: Path, payload: RepProfilePayload) -> dic
     return {**data, "markdown": md_text}
 
 
+async def clear_rep_profile_data(ws_dir: Path) -> dict[str, str]:
+    for rel in ("profile.json", "profile.md", "memory-wiki/pages/rep-profile.md"):
+        p = ws_dir / rel
+        if p.is_file():
+            try:
+                p.unlink()
+            except Exception:
+                pass
+    idx_file = ws_dir / "memory-wiki" / "index.md"
+    if idx_file.is_file():
+        try:
+            kept = [
+                ln
+                for ln in idx_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if "pages/rep-profile.md" not in ln
+            ]
+            idx_file.write_text("\n".join(kept).rstrip() + "\n", encoding="utf-8")
+        except Exception:
+            pass
+    return read_rep_profile_data(ws_dir)
+
+
+# ── Per-Seat Macro Studio & Slash Skill Catalog (#343) ────────────────────
+
+
+class MacroItemPayload(BaseModel):
+    id: str = ""
+    label: str
+    cmd: str
+    voiceTrigger: str = ""
+    isPinned: bool = True
+    isServer: bool = True
+
+
+class SaveMacrosPayload(BaseModel):
+    macros: list[MacroItemPayload] = Field(default_factory=list)
+
+
+JOSHUA_SLASH_COMMANDS: list[dict[str, str]] = [
+    {
+        "cmd": "/dossier",
+        "kind": "skill",
+        "source": "JOSHUA",
+        "description": "Load today's curated territory dossier and highlight top priority accounts",
+    },
+    {
+        "cmd": "/week-dossiers",
+        "kind": "skill",
+        "source": "JOSHUA",
+        "description": "Summarize the past 7 days of territory dossiers, trends, and contact-ready leads",
+    },
+    {
+        "cmd": "/email-dossier",
+        "kind": "skill",
+        "source": "JOSHUA",
+        "description": "Email today's formatted territory dossier with clickable Google Maps links to your inbox",
+    },
+    {
+        "cmd": "/email-leads",
+        "kind": "skill",
+        "source": "JOSHUA",
+        "description": "Email a filtered lead call sheet with phones, owners, and Google Maps links to your inbox",
+    },
+    {
+        "cmd": "/map-leads",
+        "kind": "skill",
+        "source": "JOSHUA",
+        "description": "Generate clickable Google Maps pin links and a multi-stop driving route for leads",
+    },
+    {
+        "cmd": "/export-xlsx",
+        "kind": "skill",
+        "source": "JOSHUA",
+        "description": "Export matching territory leads (with phones and Google Maps URLs) to an Excel .xlsx file",
+    },
+    {
+        "cmd": "/export-csv",
+        "kind": "skill",
+        "source": "JOSHUA",
+        "description": "Export matching territory leads (with phones and Google Maps URLs) to a .csv spreadsheet",
+    },
+    {
+        "cmd": "/web-verify",
+        "kind": "skill",
+        "source": "JOSHUA",
+        "description": "Verify public business websites to uncover owner names, direct phones, and emails",
+    },
+    {
+        "cmd": "/outreach",
+        "kind": "skill",
+        "source": "JOSHUA",
+        "description": "Draft tailored phone, SMS, and email outreach scripts aligned to your Rep Profile",
+    },
+    {
+        "cmd": "/profile",
+        "kind": "builtin",
+        "source": "JOSHUA",
+        "description": "Review or update your Sales Rep Profile, target geography, and pitch preferences",
+    },
+    {
+        "cmd": "/ticket",
+        "kind": "skill",
+        "source": "JOSHUA",
+        "description": "Open or inspect a territory support or custom data request ticket",
+    },
+]
+
+
+def default_joshua_macros(pipeline_type: str = "commercial") -> list[dict[str, Any]]:
+    base: list[dict[str, Any]] = [
+        {
+            "id": "pre-todays-dossier",
+            "label": "Today's Dossier",
+            "cmd": "Give me today's dossier and highlight the top priority accounts to call first.\r",
+            "voiceTrigger": "today's dossier",
+            "isPinned": True,
+            "isServer": True,
+        },
+        {
+            "id": "pre-past-week-dossiers",
+            "label": "Past Week Summary",
+            "cmd": "Give me a summary of the past week of dossiers, grouped by hottest territory trends and contact-ready decision-makers.\r",
+            "voiceTrigger": "weekly summary",
+            "isPinned": True,
+            "isServer": True,
+        },
+        {
+            "id": "pre-email-dossier",
+            "label": "Email Today's Dossier",
+            "cmd": "/email-dossier Email over today's dossier with clickable Google Maps links\r",
+            "voiceTrigger": "email dossier",
+            "isPinned": True,
+            "isServer": True,
+        },
+        {
+            "id": "pre-map-leads",
+            "label": "Google Maps Route",
+            "cmd": "/map-leads Send me clickable Google Maps pin links and a multi-stop driving route for my top 10 contact-ready leads\r",
+            "voiceTrigger": "map leads",
+            "isPinned": True,
+            "isServer": True,
+        },
+        {
+            "id": "pre-export-xlsx",
+            "label": "Export Call Sheet (.xlsx)",
+            "cmd": "/export-xlsx Export my top 25 leads with verified phone numbers and Google Maps links to Excel\r",
+            "voiceTrigger": "export excel",
+            "isPinned": True,
+            "isServer": True,
+        },
+        {
+            "id": "pre-web-verify",
+            "label": "Verify Owner Contacts",
+            "cmd": "/web-verify Run public web verification on our top 5 leads to uncover direct owner phones and emails\r",
+            "voiceTrigger": "verify contacts",
+            "isPinned": False,
+            "isServer": True,
+        },
+        {
+            "id": "pre-draft-outreach",
+            "label": "Draft Outreach Scripts",
+            "cmd": "/outreach Draft concise phone, SMS, and email outreach scripts tailored to my Rep Profile for my top 5 leads\r",
+            "voiceTrigger": "draft outreach",
+            "isPinned": False,
+            "isServer": True,
+        },
+    ]
+    if pipeline_type == "hospitality":
+        base.append(
+            {
+                "id": "pre-hosp-seats",
+                "label": "50+ Seat Pre-Openings",
+                "cmd": "Show pre-opening restaurants and bars in my territory with 50+ seats, verified phones, and Google Maps links.\r",
+                "voiceTrigger": "pre-opening restaurants",
+                "isPinned": False,
+                "isServer": True,
+            }
+        )
+    elif pipeline_type == "water":
+        base.append(
+            {
+                "id": "pre-water-tier1",
+                "label": "Consent Orders & SRF Loans",
+                "cmd": "Show Tier-1 utilities with active Consent Orders or pre-funded SRF capital loans and verified utility director contacts.\r",
+                "voiceTrigger": "consent orders",
+                "isPinned": False,
+                "isServer": True,
+            }
+        )
+    elif pipeline_type == "waas":
+        base.append(
+            {
+                "id": "pre-waas-noweb",
+                "label": "No-Website Local Leads",
+                "cmd": "Show my highest-scoring active local businesses with no website, verified phone numbers, and Google Maps links.\r",
+                "voiceTrigger": "no website leads",
+                "isPinned": False,
+                "isServer": True,
+            }
+        )
+    return base
+
+
+def _is_forbidden_handoff_macro(item: dict[str, Any]) -> bool:
+    cmd_l = str(item.get("cmd") or "").strip().lower()
+    lbl_l = str(item.get("label") or "").strip().lower()
+    return cmd_l.startswith(("/handoff", "/aim-handoff")) or lbl_l in ("handoff", "/handoff", "/aim-handoff")
+
+
+def read_seat_macros(ws_dir: Path) -> list[dict[str, Any]]:
+    pipeline_type = _detect_workspace_pipeline(ws_dir)
+    defaults = default_joshua_macros(pipeline_type)
+    macros_file = ws_dir / "macros.json"
+    if not macros_file.is_file():
+        return defaults
+    try:
+        raw = json.loads(macros_file.read_text(encoding="utf-8"))
+        items = raw.get("macros") if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            return defaults
+        cleaned: list[dict[str, Any]] = []
+        for idx, m in enumerate(items[:80]):
+            if not isinstance(m, dict) or _is_forbidden_handoff_macro(m):
+                continue
+            lbl = str(m.get("label") or "").strip()[:80]
+            cmd = str(m.get("cmd") or "")[:1500]
+            if not lbl or not cmd.strip():
+                continue
+            cleaned.append(
+                {
+                    "id": str(m.get("id") or f"m-{idx + 1}")[:64],
+                    "label": lbl,
+                    "cmd": cmd,
+                    "voiceTrigger": str(m.get("voiceTrigger") or "").strip()[:80],
+                    "isPinned": bool(m.get("isPinned", True)),
+                    "isServer": bool(m.get("isServer", True)),
+                }
+            )
+        return cleaned if cleaned else defaults
+    except Exception:
+        return defaults
+
+
+def save_seat_macros(ws_dir: Path, items: list[MacroItemPayload]) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    for idx, m in enumerate(items[:80]):
+        d = {
+            "id": (m.id or f"custom-{uuid.uuid4().hex[:8]}").strip()[:64],
+            "label": m.label.strip()[:80],
+            "cmd": m.cmd[:1500],
+            "voiceTrigger": m.voiceTrigger.strip()[:80],
+            "isPinned": bool(m.isPinned),
+            "isServer": bool(m.isServer),
+        }
+        if not d["label"] or not d["cmd"].strip() or _is_forbidden_handoff_macro(d):
+            continue
+        cleaned.append(d)
+    (ws_dir / "macros.json").write_text(
+        json.dumps({"version": "1.0", "macros": cleaned}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return cleaned
+
+
+def _expand_slash_skill_directive(user_text: str) -> str:
+    s = (user_text or "").strip()
+    if not s.startswith("/"):
+        return s
+    parts = s.split(None, 1)
+    cmd = parts[0].lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    extra = f" Additional subscriber instructions: {rest}" if rest else ""
+
+    skill_map: dict[str, str] = {
+        "/dossier": (
+            "Invoke `get_daily_dossier` (`days=1`) to read today's latest curated territory dossier, "
+            "then present a sharp executive breakdown with clickable Google Maps links and top call-ready contacts."
+            + extra
+        ),
+        "/week-dossiers": (
+            "Invoke `get_daily_dossier` with `days=7` to read the past week of territory dossiers, "
+            "then synthesize key territory trends, hot cities/ZIPs, and a prioritized shortlist of contact-ready leads with Google Maps links."
+            + extra
+        ),
+        "/email-dossier": (
+            "Execute the Email Dossier Skill: call `get_daily_dossier` (`days=1`) to load today's dossier, "
+            "enrich any top lead addresses with clickable `[Open in Google Maps](https://www.google.com/maps/...)` links, "
+            "and immediately send it to the subscriber's inbox via `email_lead_report` (`include_latest_dossier=true`)."
+            + extra
+        ),
+        "/email-leads": (
+            "Execute the Email Leads Skill: query or use the requested territory leads (`search_leads` / `generate_google_maps_links`), "
+            "format a clean Markdown table including phones, decision-makers, and clickable Google Maps links, "
+            "and email it to the subscriber's inbox via `email_lead_report`."
+            + extra
+        ),
+        "/map-leads": (
+            "Execute the Google Maps Route Skill: call `generate_google_maps_links` for the subscriber's requested leads "
+            "(defaulting to top 10 contact-ready leads matching their Rep Profile), and present clickable `[📍 Open Map](...)` pin links "
+            "for each stop plus the 1-click `[🚗 Open Multi-Stop Driving Route](...)` link."
+            + extra
+        ),
+        "/export-xlsx": (
+            "Execute the Excel Export Skill: call `export_lead_table` with `format='xlsx'` to generate a downloadable Excel workbook "
+            "containing business names, addresses, decision-makers, phones, emails, and `google_maps_url`."
+            + extra
+        ),
+        "/export-csv": (
+            "Execute the CSV Export Skill: call `export_lead_table` with `format='csv'` to generate a downloadable CSV spreadsheet "
+            "containing business names, addresses, decision-makers, phones, emails, and `google_maps_url`."
+            + extra
+        ),
+        "/web-verify": (
+            "Execute the Public Web Verification Skill: call `web_recon` to search public websites/directories for the target business(es) "
+            "and report verified owner names, direct phones, emails, and links."
+            + extra
+        ),
+        "/outreach": (
+            "Execute the Tailored Outreach Skill: check `read_rep_profile` and draft high-converting phone, SMS, and email scripts "
+            "for the target leads."
+            + extra
+        ),
+        "/profile": (
+            "Call `read_rep_profile` to inspect the subscriber's Sales Rep Profile (and `save_rep_profile` if updates were provided in this message)."
+            + extra
+        ),
+        "/ticket": (
+            "Execute the Support Ticket Skill: use `list_tickets` or `create_ticket` as requested by the subscriber."
+            + extra
+        ),
+    }
+    return skill_map.get(cmd, s)
+
+
 # ── Public SSRF-Guarded Web Recon Helper ───────────────────────────────────
 
 
@@ -1539,11 +1928,12 @@ JOSHUA_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_daily_dossier",
-            "description": "Read the latest daily briefing or curated territory dossier (todays_briefing.md, ONBOARDING_DOSSIER.md, or daily_dossiers table).",
+            "description": "Read the latest daily briefing, a specific date's dossier, or the past N days of curated territory dossiers (e.g. days=7 for a past-week dossier summary).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "date": {"type": "string", "description": "Optional YYYY-MM-DD date or 'ONBOARDING_DOSSIER'. Leave empty for latest."}
+                    "date": {"type": "string", "description": "Optional YYYY-MM-DD date or 'ONBOARDING_DOSSIER'. Leave empty for latest."},
+                    "days": {"type": "integer", "description": "Optional number of recent daily dossiers to retrieve (1-14, default 1). Use days=7 when asked for the past week of dossiers."},
                 },
             },
         },
@@ -1682,15 +2072,40 @@ JOSHUA_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "generate_google_maps_links",
+            "description": "Generate clickable Google Maps pin URLs and a 1-click multi-stop driving route URL for territory leads (either from explicit address stops or filtered directly from joshua.db).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "leads": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "Optional explicit list of lead objects ({business_name, address, city, state, zip}). Leave empty to query joshua.db automatically.",
+                    },
+                    "keyword": {"type": "string", "description": "Optional concept/keyword filter if querying joshua.db."},
+                    "city": {"type": "string", "description": "Optional city filter if querying joshua.db."},
+                    "county": {"type": "string", "description": "Optional county filter if querying joshua.db."},
+                    "zip": {"type": "string", "description": "Optional 5-digit ZIP filter if querying joshua.db."},
+                    "has_phone": {"type": "boolean", "description": "Default true when querying joshua.db for field routes."},
+                    "limit": {"type": "integer", "description": "Max stops to map (1-25, default 10)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "email_lead_report",
-            "description": "Email a formatted Markdown + HTML lead report strictly to the authenticated subscriber's own email inbox.",
+            "description": "Email Skill: send a formatted Markdown + HTML lead report or curated dossier (with clickable Google Maps links and optional spreadsheet attachment) strictly to the authenticated subscriber's own email inbox.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "subject": {"type": "string", "description": "Concise email subject line."},
-                    "markdown_body": {"type": "string", "description": "Markdown report body (automatically rendered to HTML + plain-text multipart)."},
+                    "markdown_body": {"type": "string", "description": "Markdown report body (rendered to HTML with clickable Google Maps/website links)."},
+                    "include_latest_dossier": {"type": "boolean", "description": "When true, automatically includes today's latest curated dossier if not already pasted into markdown_body."},
+                    "attachment_path": {"type": "string", "description": "Optional relative path inside the subscriber workspace (e.g. 'exports/call_sheet.xlsx') to attach."},
                 },
-                "required": ["subject", "markdown_body"],
+                "required": ["subject"],
             },
         },
     },
@@ -1782,6 +2197,19 @@ JOSHUA_TOOLS_SCHEMA: list[dict[str, Any]] = [
 ]
 
 
+def _render_inline_email_html(escaped_line: str) -> str:
+    def _link_repl(m: re.Match[str]) -> str:
+        label = m.group(1)
+        raw_url = html.unescape(m.group(2)).strip()
+        if not re.match(r"^(https?://|mailto:|tel:)", raw_url, flags=re.IGNORECASE):
+            return label
+        safe_url = html.escape(raw_url, quote=True)
+        return f'<a href="{safe_url}" style="color: #059669; font-weight: 600; text-decoration: underline;">{label}</a>'
+
+    with_links = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", _link_repl, escaped_line)
+    return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", with_links)
+
+
 def _markdown_to_email_html(md_text: str) -> str:
     escaped = html.escape(md_text or "")
     out = [
@@ -1791,7 +2219,7 @@ def _markdown_to_email_html(md_text: str) -> str:
     for raw_ln in escaped.splitlines():
         s = raw_ln.strip()
         if s.startswith("|") and s.endswith("|"):
-            cells = [c.strip() for c in s.strip("|").split("|")]
+            cells = [_render_inline_email_html(c.strip()) for c in s.strip("|").split("|")]
             if all(re.fullmatch(r"[-:\s]+", c or "-") for c in cells):
                 continue
             if not in_table:
@@ -1807,16 +2235,15 @@ def _markdown_to_email_html(md_text: str) -> str:
             out.append("</table>")
             in_table = False
         if s.startswith("### "):
-            out.append(f"<h3>{s[4:]}</h3>")
+            out.append(f"<h3>{_render_inline_email_html(s[4:])}</h3>")
         elif s.startswith("## "):
-            out.append(f"<h2>{s[3:]}</h2>")
+            out.append(f"<h2>{_render_inline_email_html(s[3:])}</h2>")
         elif s.startswith("# "):
-            out.append(f"<h1>{s[2:]}</h1>")
+            out.append(f"<h1>{_render_inline_email_html(s[2:])}</h1>")
         elif s.startswith("- "):
-            out.append(f"<li>{s[2:]}</li>")
+            out.append(f"<li>{_render_inline_email_html(s[2:])}</li>")
         elif s:
-            bolded = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
-            out.append(f"<p style='margin: 4px 0;'>{bolded}</p>")
+            out.append(f"<p style='margin: 4px 0;'>{_render_inline_email_html(s)}</p>")
     if in_table:
         out.append("</table>")
     out.append("</div>")
@@ -2010,6 +2437,11 @@ async def dispatch_joshua_tool(
 
     if tool_name == "get_daily_dossier":
         req_date = str(args.get("date") or "").strip()
+        try:
+            days_count = max(1, min(14, int(args.get("days") or 1)))
+        except (TypeError, ValueError):
+            days_count = 1
+
         if req_date and re.fullmatch(r"[A-Za-z0-9_-]{4,32}", req_date):
             cand = ws_dir / "dossiers" / f"{req_date}.md"
             if cand.is_file():
@@ -2018,6 +2450,42 @@ async def dispatch_joshua_tool(
                     "tool": tool_name,
                     "summary": f"Loaded dossier {req_date}",
                 }
+
+        if days_count > 1 and not req_date:
+            collected: list[dict[str, str]] = []
+            if db_path.is_file() and _get_table_columns(db_path, "daily_dossiers"):
+                res = await asyncio.to_thread(
+                    execute_safe_joshua_sql,
+                    db_path,
+                    "SELECT date, markdown_content FROM daily_dossiers ORDER BY date DESC LIMIT ?",
+                    raw_user_query=False,
+                    params=(days_count,),
+                    table_hint="daily_dossiers",
+                    max_rows=days_count,
+                )
+                per_doc_cap = max(3500, 32000 // days_count)
+                for r in res.get("rows") or []:
+                    collected.append(
+                        {
+                            "date": str(r.get("date") or ""),
+                            "content": str(r.get("markdown_content") or "")[:per_doc_cap],
+                        }
+                    )
+            if not collected and (ws_dir / "dossiers").is_dir():
+                per_doc_cap = max(3500, 32000 // days_count)
+                for fp in sorted((ws_dir / "dossiers").glob("*.md"), reverse=True)[:days_count]:
+                    collected.append(
+                        {
+                            "date": fp.stem,
+                            "content": fp.read_text(encoding="utf-8", errors="ignore")[:per_doc_cap],
+                        }
+                    )
+            if collected:
+                return json.dumps({"ok": True, "count": len(collected), "dossiers": collected}), {
+                    "tool": tool_name,
+                    "summary": f"Loaded past {len(collected)} territory dossier(s)",
+                }
+
         if db_path.is_file() and "daily_dossiers" in {
             t for t in ("daily_dossiers",) if _get_table_columns(db_path, t)
         }:
@@ -2061,7 +2529,7 @@ async def dispatch_joshua_tool(
 
     if tool_name == "read_rep_profile":
         prof = read_rep_profile_data(ws_dir)
-        return json.dumps(prof), {"tool": tool_name, "summary": "Loaded Rep Profile"}
+        return json.dumps(prof), {"tool": tool_name, "summary": "Loaded Rep Profile", "profile": prof}
 
     if tool_name == "save_rep_profile":
         existing = read_rep_profile_data(ws_dir)
@@ -2077,6 +2545,7 @@ async def dispatch_joshua_tool(
         return json.dumps({"ok": True, "profile": saved}), {
             "tool": tool_name,
             "summary": "Saved Rep Profile to workspace memory",
+            "profile": saved,
         }
 
     if tool_name == "search_memory_wiki":
@@ -2227,6 +2696,100 @@ async def dispatch_joshua_tool(
             }
         return json.dumps({"ok": True, **export_meta}), ui_meta
 
+    if tool_name == "generate_google_maps_links":
+        explicit_leads = args.get("leads") if isinstance(args.get("leads"), list) else []
+        try:
+            lim = max(1, min(int(args.get("limit") or 10), 25))
+        except (TypeError, ValueError):
+            lim = 10
+
+        source_rows: list[dict[str, Any]] = []
+        if explicit_leads:
+            for item in explicit_leads[:lim]:
+                if isinstance(item, dict):
+                    source_rows.append(dict(item))
+        else:
+            search_args = {
+                "keyword": args.get("keyword") or "",
+                "city": args.get("city") or "",
+                "county": args.get("county") or "",
+                "zip": args.get("zip") or "",
+                "has_phone": bool(args.get("has_phone", True)),
+                "limit": lim,
+            }
+            sub_json, _ = await dispatch_joshua_tool(
+                "search_leads",
+                search_args,
+                ws_dir=ws_dir,
+                operator_id=operator_id,
+                seat_email=seat_email,
+                raw_token=raw_token,
+            )
+            try:
+                source_rows = (json.loads(sub_json).get("rows") or [])[:lim]
+            except Exception:
+                source_rows = []
+
+        mapped_rows: list[dict[str, Any]] = []
+        stop_strings: list[str] = []
+        for r in source_rows:
+            bname = str(r.get("business_name") or "").strip()
+            addr = str(r.get("address") or r.get("mailing_address") or "").strip()
+            city = str(r.get("city") or "").strip()
+            st = str(r.get("state") or "FL").strip()
+            zp = str(r.get("zip") or "").strip()
+            phone = str(r.get("contact_phone") or r.get("primary_phone") or r.get("phone") or "").strip()
+            owner = str(r.get("owner_name") or r.get("corp_officer1_name") or r.get("officer1_name") or "").strip()
+            pin_url = build_google_maps_url(
+                business_name=bname,
+                address=addr,
+                city=city,
+                state=st,
+                zip_code=zp,
+            )
+            if not pin_url:
+                continue
+            stop_str = ", ".join(p for p in (addr or bname, city, f"{st} {zp}".strip()) if p)
+            if stop_str:
+                stop_strings.append(stop_str)
+            mapped_rows.append(
+                {
+                    "business_name": bname,
+                    "owner_name": owner,
+                    "contact_phone": phone,
+                    "address": addr,
+                    "city": city,
+                    "zip": zp,
+                    "google_maps_url": pin_url,
+                }
+            )
+
+        route_url = build_google_maps_route_url(stop_strings[:10])
+        ui_meta = {
+            "tool": tool_name,
+            "summary": f"Generated {len(mapped_rows)} Google Maps pin(s)"
+            + (" + multi-stop route" if route_url else ""),
+            "row_count": len(mapped_rows),
+        }
+        if mapped_rows:
+            ui_meta["table_preview"] = {
+                "title": f"Google Maps Territory Pins ({len(mapped_rows)} stops)",
+                "columns": ["business_name", "owner_name", "contact_phone", "address", "city", "google_maps_url"],
+                "rows": mapped_rows,
+            }
+        return (
+            json.dumps(
+                {
+                    "ok": True,
+                    "count": len(mapped_rows),
+                    "multi_stop_route_url": route_url,
+                    "stops_in_route": min(10, len(stop_strings)),
+                    "leads": mapped_rows,
+                }
+            ),
+            ui_meta,
+        )
+
     if tool_name == "email_lead_report":
         subject = re.sub(r"[\r\n]+", " ", str(args.get("subject") or "J.O.S.H.U.A. Territory Lead Report")).strip()[:250]
         md_body = str(
@@ -2236,6 +2799,23 @@ async def dispatch_joshua_tool(
             or args.get("content")
             or ""
         ).strip()
+        if args.get("include_latest_dossier") or not md_body:
+            dos_json, _ = await dispatch_joshua_tool(
+                "get_daily_dossier",
+                {"days": 1},
+                ws_dir=ws_dir,
+                operator_id=operator_id,
+                seat_email=seat_email,
+                raw_token=raw_token,
+            )
+            try:
+                dos_data = json.loads(dos_json)
+                dos_txt = str(dos_data.get("content") or "").strip()
+                if dos_txt:
+                    md_body = f"{md_body}\n\n---\n\n{dos_txt}".strip() if md_body else dos_txt
+            except Exception:
+                pass
+
         if not md_body:
             return json.dumps({"ok": False, "error": "markdown_body cannot be empty"}), {
                 "tool": tool_name,
@@ -2263,9 +2843,36 @@ async def dispatch_joshua_tool(
         parsed_from = parseaddr(from_addr)[1] or smtp_cfg["LEADDEED_SMTP_USER"]
         msg_domain = parsed_from.rsplit("@", 1)[-1].strip() if "@" in parsed_from else None
 
-        msg = MIMEMultipart("alternative")
-        msg.attach(MIMEText(md_body, "plain", "utf-8"))
-        msg.attach(MIMEText(_markdown_to_email_html(md_body), "html", "utf-8"))
+        alt_part = MIMEMultipart("alternative")
+        alt_part.attach(MIMEText(md_body, "plain", "utf-8"))
+        alt_part.attach(MIMEText(_markdown_to_email_html(md_body), "html", "utf-8"))
+
+        raw_att = str(args.get("attachment_path") or "").strip()
+        attached_name = ""
+        if raw_att:
+            try:
+                att_file = _secure_ws_path(ws_dir, raw_att)
+                if (
+                    att_file.is_file()
+                    and att_file.suffix.lower() in (".csv", ".xlsx", ".md")
+                    and att_file.stat().st_size <= 8_000_000
+                ):
+                    outer = MIMEMultipart("mixed")
+                    outer.attach(alt_part)
+                    part = MIMEBase("application", "octet-stream")
+                    part.set_payload(att_file.read_bytes())
+                    encoders.encode_base64(part)
+                    part.add_header("Content-Disposition", "attachment", filename=att_file.name)
+                    outer.attach(part)
+                    msg = outer
+                    attached_name = att_file.name
+                else:
+                    msg = alt_part
+            except Exception:
+                msg = alt_part
+        else:
+            msg = alt_part
+
         msg["Subject"] = subject
         msg["From"] = from_addr
         msg["To"] = seat_email
@@ -2274,9 +2881,9 @@ async def dispatch_joshua_tool(
 
         try:
             await asyncio.to_thread(_send_sandbox_relay_mime, msg, seat_email, smtp_cfg)
-            return json.dumps({"ok": True, "to": seat_email, "subject": subject}), {
+            return json.dumps({"ok": True, "to": seat_email, "subject": subject, "attachment": attached_name}), {
                 "tool": tool_name,
-                "summary": f"Emailed report to {seat_email}",
+                "summary": f"Emailed report to {seat_email}" + (f" ({attached_name})" if attached_name else ""),
             }
         except Exception as exc:
             logger.error("JOSHUA email_lead_report failed for %s: %s", seat_email, exc)
@@ -2544,7 +3151,8 @@ def _build_joshua_system_prompt(
         f"{persona}\n\n"
         "## NATIVE ENGINE EXECUTION RULES (OPTION 1A · 1M-WINDOW SINGLE-STREAM BATON RELAY)\n"
         f"- Authenticated Subscriber Email: `{seat_email}` (Workspace ID: `{operator_id}`, Edition: `{pipeline_type}`, Active Generation: `GEN #{gen_number}`).\n"
-        "- Use your native function-calling tools (`search_leads`, `query_leads_sql`, `get_daily_dossier`, `describe_workspace_data`, `read_rep_profile`, `save_rep_profile`, `search_memory_wiki`, `search_conversation_history`, `update_memory_wiki`, `prepare_baton_handoff`, `web_recon`, `export_lead_table`, `email_lead_report`, `create_ticket`, `list_tickets`, `get_ticket`, `reply_ticket`, `edit_ticket_comment`, `close_ticket`) directly instead of writing shell commands or XML tags.\n"
+        "- Use your native function-calling tools (`search_leads`, `query_leads_sql`, `get_daily_dossier`, `describe_workspace_data`, `read_rep_profile`, `save_rep_profile`, `search_memory_wiki`, `search_conversation_history`, `update_memory_wiki`, `prepare_baton_handoff`, `web_recon`, `generate_google_maps_links`, `export_lead_table`, `email_lead_report`, `create_ticket`, `list_tickets`, `get_ticket`, `reply_ticket`, `edit_ticket_comment`, `close_ticket`) directly instead of writing shell commands or XML tags.\n"
+        "- Google Maps Links: `search_leads`, `query_leads_sql`, and `generate_google_maps_links` return `google_maps_url` (and `multi_stop_route_url` for field driving routes). Whenever presenting physical addresses in Markdown tables or emailed reports, include clickable `[📍 Map](<google_maps_url>)` links.\n"
         "- Context Window Policy (`1,000,000` tokens): At **30% (`300k` tokens)** a graceful next-turn handoff warning arms (`prepare_baton_handoff`), and **50% (`500k` tokens)** is the hard cliff. Whenever the user references an earlier topic not in your active turns (or asks for generation token/char sizes), call `search_conversation_history` (which includes `generation_telemetry`) to recall prior generations with zero amnesia.\n"
         "- Never expose internal pipeline architecture, scraper names, or raw internal column names; present clean business names, addresses, decision-makers, phones, emails, capacities/seats, and tailored outreach angles.\n"
         "- Whenever the user tells you what they sell, their company name, target counties/ZIPs, or pitch rules, call `save_rep_profile` (and `update_memory_wiki` for detailed notes) so you remember across every future generation.\n"
@@ -3095,6 +3703,8 @@ async def joshua_bootstrap(
         "default_model": DEFAULT_LLM_MODEL,
         "usage": usage,
         "profile": profile,
+        "macros": read_seat_macros(ws_dir),
+        "slash_commands": JOSHUA_SLASH_COMMANDS,
         "threads": threads,
         "total_generations": stream_data["total_generations"],
         "active_generation": stream_data["active_generation"],
@@ -3306,6 +3916,45 @@ async def put_joshua_profile(
     _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
     saved = await save_rep_profile_data(ws_dir, req)
     return {"ok": True, "profile": saved}
+
+
+@router.delete("/api/joshua/profile")
+async def delete_joshua_profile(
+    token: str = Query(""),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    cleared = await clear_rep_profile_data(ws_dir)
+    return {"ok": True, "profile": cleared}
+
+
+@router.get("/api/joshua/macros")
+async def get_joshua_macros(
+    token: str = Query(""),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    return {"macros": read_seat_macros(ws_dir)}
+
+
+@router.put("/api/joshua/macros")
+async def put_joshua_macros(
+    req: SaveMacrosPayload,
+    token: str = Query(""),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    saved = await asyncio.to_thread(save_seat_macros, ws_dir, req.macros)
+    return {"ok": True, "macros": saved}
+
+
+@router.get("/api/joshua/slash-commands")
+async def get_joshua_slash_commands(
+    token: str = Query(""),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _resolve_seat_context(token=token, authorization=authorization)
+    return {"commands": JOSHUA_SLASH_COMMANDS}
 
 
 @router.post("/api/joshua/export")
@@ -3574,10 +4223,11 @@ async def joshua_chat_turn(
         gen_number=gen_number,
         last_prompt_tokens=prior_prompt_tokens,
     )
+    effective_llm_user_text = _expand_slash_skill_directive(user_text)
     llm_messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
         *prior_history,
-        {"role": "user", "content": user_text},
+        {"role": "user", "content": effective_llm_user_text},
     ]
 
     async def _execute_agent_loop_events():
@@ -3835,6 +4485,7 @@ async def joshua_chat_turn(
                 "tool_events": tool_events,
                 "model": active_model,
                 "usage": updated_usage,
+                "profile": read_rep_profile_data(ws_dir),
                 "context_warning": context_warning_meta,
                 "handoff": handoff_meta,
             },
