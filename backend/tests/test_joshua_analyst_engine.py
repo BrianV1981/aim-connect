@@ -59,8 +59,15 @@ def _seed_seat_workspace(root: Path, wid: str, email: str, pipeline: str = "comm
             contact_email TEXT,
             seats TEXT,
             priority_class TEXT,
+            source_provenance TEXT,
             dbpr_application_type TEXT,
             abt_action_description TEXT,
+            permits_permit_number TEXT,
+            permits_description TEXT,
+            permits_est_cost TEXT,
+            permits_contractor TEXT,
+            matched_pattern TEXT,
+            audit_reason TEXT,
             pf_target_acquired INTEGER,
             lead_score INTEGER,
             muted INTEGER,
@@ -84,8 +91,15 @@ def _seed_seat_workspace(root: Path, wid: str, email: str, pipeline: str = "comm
             'elena@sunsetbistro.example',
             '85',
             'MULTI_HIT: LEASE_SIGNED',
-            'SECRET_INTERNAL_DBPR_1030',
-            'SECRET_INTERNAL_ABT_4COP',
+            'loopnet:1|permit:1|dbpr:1|abt:1',
+            '1034 Plan Review (COMBO SEAT)',
+            '4COP Quota Transfer',
+            'BC-RMR-26-00410',
+            'Commercial kitchen hood & grease interceptor buildout',
+            '185000',
+            'Gulf Coast Kitchen Builders LLC',
+            'SECRET_INTERNAL_PATTERN_99',
+            'SECRET_INTERNAL_AUDIT_NOTE',
             1,
             10500,
             0,
@@ -104,8 +118,15 @@ def _seed_seat_workspace(root: Path, wid: str, email: str, pipeline: str = "comm
             'hidden@example.com',
             '0',
             'MUTED_RESIDENTIAL',
+            'internal',
             'INTERNAL',
             'INTERNAL',
+            '',
+            '',
+            '',
+            '',
+            'INTERNAL_PAT',
+            'INTERNAL_AUDIT',
             0,
             100,
             1,
@@ -198,7 +219,8 @@ def test_safe_master_columns_sqlite_authorizer_blocks_writes_and_internal_column
         res = rja.execute_safe_joshua_sql(db_path, bad_sql, raw_user_query=True)
         assert res["ok"] is False, f"Expected authorizer/validator to block: {bad_sql}"
 
-    # 2. Masks internal columns on SELECT * via sqlite3.set_authorizer + _scrub_row
+    # 2. Exposes #586 public-record module & permit columns while masking internal flags
+    assert not hasattr(rja, "_white_label_signal_tier")
     res_star = rja.execute_safe_joshua_sql(
         db_path,
         "SELECT * FROM master_leads WHERE city = 'St. Petersburg'",
@@ -209,25 +231,32 @@ def test_safe_master_columns_sqlite_authorizer_blocks_writes_and_internal_column
     row = res_star["rows"][0]
     assert row["business_name"] == "SUNSET ARTISAN BISTRO LLC"
     assert row["contact_phone"] == "(727) 555-0142"
+    assert row["priority_class"] == "MULTI_HIT: LEASE_SIGNED"
+    assert row["source_provenance"] == "loopnet:1|permit:1|dbpr:1|abt:1"
+    assert row["dbpr_application_type"] == "1034 Plan Review (COMBO SEAT)"
+    assert row["abt_action_description"] == "4COP Quota Transfer"
+    assert row["permits_permit_number"] == "BC-RMR-26-00410"
+    assert row["permits_description"] == "Commercial kitchen hood & grease interceptor buildout"
+    assert row["permits_est_cost"] == "185000"
+    assert row["permits_contractor"] == "Gulf Coast Kitchen Builders LLC"
     for forbidden_col in (
-        "dbpr_application_type",
-        "abt_action_description",
-        "priority_class",
+        "matched_pattern",
+        "audit_reason",
         "pf_target_acquired",
         "muted",
     ):
         assert forbidden_col not in row, f"Internal column leaked: {forbidden_col}"
 
-    # 3. Direct read of a disallowed column returns NULL (SQLITE_IGNORE), never the secret string
+    # 3. Direct read of a disallowed internal column returns NULL (SQLITE_IGNORE), never the secret string
     res_direct = rja.execute_safe_joshua_sql(
         db_path,
-        "SELECT business_name, dbpr_application_type, abt_action_description FROM master_leads LIMIT 1",
+        "SELECT business_name, matched_pattern, audit_reason FROM master_leads LIMIT 1",
         raw_user_query=True,
     )
     assert res_direct["ok"] is True
     raw_dump = json.dumps(res_direct["rows"])
-    assert "SECRET_INTERNAL_DBPR_1030" not in raw_dump
-    assert "SECRET_INTERNAL_ABT_4COP" not in raw_dump
+    assert "SECRET_INTERNAL_PATTERN_99" not in raw_dump
+    assert "SECRET_INTERNAL_AUDIT_NOTE" not in raw_dump
 
 
 def test_threads_isolation_profile_and_xlsx_csv_export(isolated_analyst_env):
@@ -282,7 +311,8 @@ def test_threads_isolation_profile_and_xlsx_csv_export(isolated_analyst_env):
     with zipfile.ZipFile(xlsx_path, "r") as zf:
         sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
     assert "SUNSET ARTISAN BISTRO LLC" in sheet_xml
-    assert "SECRET_INTERNAL_DBPR_1030" not in sheet_xml
+    assert "BC-RMR-26-00410" in sheet_xml
+    assert "SECRET_INTERNAL_PATTERN_99" not in sheet_xml
 
 
 def test_chat_tool_loop_streaming_and_250_monthly_quota_enforcement(isolated_analyst_env, monkeypatch):

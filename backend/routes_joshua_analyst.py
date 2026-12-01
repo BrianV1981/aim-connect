@@ -82,15 +82,35 @@ ALLOWED_TOKEN_PURPOSES = frozenset(
     {"ai-analyst", "mcp-access", "web-session", "ai-database"}
 )
 
-# Subscriber-safe positive column allowlist (identical to aim-mcp SAFE_MASTER_COLUMNS).
+# Subscriber column allowlist (identical to aim-mcp SAFE_MASTER_COLUMNS; #586 exposes
+# full public-record module provenance, permit fields, and raw column names while
+# keeping internal system flags like muted, operator_email, pf_*, and audit_* hidden).
 SAFE_MASTER_COLUMNS: tuple[str, ...] = (
+    # Identity & Geography
     "business_name",
+    "entity_name",
     "address",
+    "canonical_address",
     "mailing_address",
     "city",
     "state",
     "zip",
     "county",
+    "entity_key",
+    # Module & Provenance
+    "contract_name",
+    "source",
+    "source_feed",
+    "source_provenance",
+    "priority_class",
+    "total_signals",
+    "signal_type",
+    "status",
+    "entity_source",
+    "co_tenant_count",
+    "is_shared_address",
+    "last_signal_increase_date",
+    # Principals, Contacts & Socials
     "owner_name",
     "owner_title",
     "contact_role",
@@ -100,6 +120,9 @@ SAFE_MASTER_COLUMNS: tuple[str, ...] = (
     "officer1_title",
     "officer2_name",
     "secondary_contacts",
+    "candidate_contacts",
+    "owner_profile",
+    "bio_url",
     "contact_phone",
     "primary_phone",
     "secondary_phone",
@@ -108,17 +131,112 @@ SAFE_MASTER_COLUMNS: tuple[str, ...] = (
     "email",
     "website_url",
     "website",
+    "website_status",
     "linkedin_url",
     "facebook_url",
     "instagram_url",
     "yelp_url",
-    "anticipated_opening",
-    "feed_summary",
+    "tiktok_url",
+    "signal_date_owner_contact",
+    # Permits
+    "recent_permit",
+    "permits_permit_number",
+    "permits_type",
+    "permits_description",
+    "permits_est_cost",
+    "permits_contractor",
+    "signal_date_permits",
+    "issue_date",
+    "permit_number",
+    "permit_type",
+    "description",
+    "estimated_cost",
+    "contractor",
+    "permit_status",
+    "permit_segment",
+    "permit_dedupe_key",
+    # DBPR / ABT / FIC / CORP / UCC / LoopNet / News
+    "dbpr_match",
+    "dbpr_license_number",
+    "dbpr_license_type",
+    "dbpr_application_type",
+    "dbpr_rank",
+    "dbpr_primary_status",
+    "dbpr_secondary_status",
+    "dbpr_seats",
+    "signal_date_dbpr",
+    "license_number",
+    "licensee_name",
+    "application_number",
+    "application_type",
+    "approval_date",
+    "abt_match",
+    "abt_license_number",
+    "abt_license_type",
+    "abt_series",
+    "abt_series_class",
+    "abt_action_code",
+    "abt_action_description",
+    "signal_date_abt",
+    "series",
+    "series_class",
+    "action_code",
+    "action_description",
+    "activity_date",
+    "sunbiz_fic_match",
+    "fic_document_number",
+    "fic_event_type",
+    "fic_status",
+    "fic_dor_use_code",
+    "fic_dor_description",
+    "fic_structure_type",
+    "signal_date_fic",
+    "corp_match",
+    "corp_doc_number",
+    "corp_filing_type",
+    "corp_status",
+    "corp_ra_name",
+    "signal_date_corp",
+    "document_number",
+    "filing_type",
+    "file_date",
+    "ra_name",
+    "registered_agent_name",
+    "ucc_match",
+    "ucc_filing_number",
+    "ucc_secured_party",
+    "ucc_debtor_name",
+    "ucc_collateral",
+    "ucc_filing_status",
+    "signal_date_ucc",
+    "active_on_loopnet",
+    "recently_removed",
+    "loopnet_property_type",
+    "loopnet_submarket",
+    "loopnet_asking_rate",
+    "loopnet_square_footage",
+    "broker_name",
+    "agent_name",
+    "first_seen",
+    "last_seen",
+    "removed_date",
+    "url",
+    "signal_date_loopnet",
+    "news_match",
+    "news_source",
     "news_headline",
     "news_url",
+    "news_address_quality",
+    "signal_date_news",
+    # Property, Water & Scoring Metadata
+    "anticipated_opening",
+    "feed_summary",
     "seats",
     "price",
     "property_type",
+    "dor_use_code",
+    "dor_description",
+    "lnd_sqfoot",
     "sales_angle",
     "consultant_pitch",
     "capacity_mgd",
@@ -915,23 +1033,6 @@ def reserve_or_increment_turn(
 # ── Read-Only SAFE_MASTER_COLUMNS SQLite Engine ────────────────────────────
 
 
-def _white_label_signal_tier(raw_priority: Any) -> str:
-    val = str(raw_priority or "").strip().upper()
-    if not val:
-        return "Verified Territory Signal"
-    if val in ("AVAILABLE_PROPERTY", "WATCH_LOOPNET_ONLY"):
-        return "Available Commercial Property"
-    if val.startswith(("SUPER_HOT", "MULTI_HIT", "HOT_")):
-        return "Priority Multi-Signal Convergence"
-    if val.startswith("EXPANSION"):
-        return "Verified Expansion Signal"
-    if val.startswith("SINGLE_HIT") or val == "NEWS_RADAR":
-        return "Verified Early-Stage Signal"
-    if val.startswith(("WARM_", "WATCH")):
-        return "Monitored Commercial Filing"
-    return "Verified Territory Signal"
-
-
 def _make_sqlite_authorizer(raw_user_query: bool):
     def _authorizer(
         action: int,
@@ -1055,19 +1156,17 @@ def _scrub_row(
                 out["google_maps_url"] = gmap
         return out
 
-    row_copy = dict(raw_row)
-    raw_dbpr_seats = row_copy.pop("dbpr_seats", None)
-    raw_seats = row_copy.pop("seats", None)
-    raw_priority = row_copy.pop("priority_class", None)
-
+    # Semantic wrapper output (#586): preserve full raw SAFE_MASTER_COLUMNS fields directly.
     cleaned: dict[str, Any] = {}
-    for k, v in row_copy.items():
+    for k, v in raw_row.items():
         if k.lower() not in SAFE_MASTER_COLUMNS_SET:
             continue
         if v is None or v == "":
             continue
         cleaned[k] = v
 
+    raw_seats = raw_row.get("seats")
+    raw_dbpr_seats = raw_row.get("dbpr_seats")
     seating = (
         str(raw_seats).strip()
         if raw_seats not in (None, "")
@@ -1075,8 +1174,9 @@ def _scrub_row(
     )
     if seating:
         cleaned["seating_capacity"] = seating
+    raw_priority = raw_row.get("priority_class")
     if raw_priority not in (None, ""):
-        cleaned["signal_tier"] = _white_label_signal_tier(raw_priority)
+        cleaned["signal_tier"] = str(raw_priority).strip()
     gmap = build_google_maps_url(
         business_name=cleaned.get("business_name", ""),
         address=cleaned.get("address", ""),
@@ -1283,7 +1383,7 @@ def _export_rows_to_workspace(
         | SAFE_WATER_ORG_COLUMNS_SET
         | SAFE_WATER_CONTACT_COLUMNS_SET
         | SAFE_DOSSIER_COLUMNS_SET
-        | {"seating_capacity", "signal_tier"}
+        | {"seating_capacity", "signal_tier", "google_maps_url", "transfer_signal"}
     )
     cleaned_rows: list[dict[str, Any]] = []
     ordered_cols: list[str] = []
@@ -2374,7 +2474,27 @@ async def dispatch_joshua_tool(
         if kw:
             kw_cols = [
                 c
-                for c in ("business_name", "feed_summary", "consultant_pitch", "sales_angle", "property_type", "impacted_utility")
+                for c in (
+                    "business_name",
+                    "owner_name",
+                    "address",
+                    "feed_summary",
+                    "consultant_pitch",
+                    "sales_angle",
+                    "property_type",
+                    "impacted_utility",
+                    "priority_class",
+                    "source_provenance",
+                    "permits_description",
+                    "permits_type",
+                    "permits_contractor",
+                    "permits_permit_number",
+                    "description",
+                    "dbpr_application_type",
+                    "abt_action_description",
+                    "ucc_collateral",
+                    "ucc_secured_party",
+                )
                 if c in existing_cols
             ]
             if kw_cols:
@@ -3186,7 +3306,7 @@ def _build_joshua_system_prompt(
         "- Use your native function-calling tools (`search_leads`, `query_leads_sql`, `get_daily_dossier`, `describe_workspace_data`, `read_rep_profile`, `save_rep_profile`, `search_memory_wiki`, `search_conversation_history`, `update_memory_wiki`, `prepare_baton_handoff`, `web_recon`, `generate_google_maps_links`, `export_lead_table`, `email_lead_report`, `create_ticket`, `list_tickets`, `get_ticket`, `reply_ticket`, `edit_ticket_comment`, `close_ticket`) directly instead of writing shell commands or XML tags.\n"
         "- Google Maps Links: `search_leads`, `query_leads_sql`, and `generate_google_maps_links` return `google_maps_url` (and `multi_stop_route_url` for field driving routes). Whenever presenting physical addresses in Markdown tables or emailed reports, include clickable `[📍 Map](<google_maps_url>)` links.\n"
         "- Context Window Policy (`1,000,000` tokens): At **30% (`300k` tokens)** a graceful next-turn handoff warning arms (`prepare_baton_handoff`), and **50% (`500k` tokens)** is the hard cliff. Whenever the user references an earlier topic not in your active turns (or asks for generation token/char sizes), call `search_conversation_history` (which includes `generation_telemetry`) to recall prior generations with zero amnesia.\n"
-        "- Never expose internal pipeline architecture, scraper names, or raw internal column names; present clean business names, addresses, decision-makers, phones, emails, capacities/seats, and tailored outreach angles.\n"
+        "- Full Public-Record & Schema Transparency (#586): You have direct read-only access to all public-record module provenance, match flags (`dbpr_match`, `abt_match`, `recent_permit`, `sunbiz_fic_match`, `corp_match`, `ucc_match`, `active_on_loopnet`, `recently_removed`, `news_match`), permit fields (`permits_permit_number`, `permits_type`, `permits_description`, `permits_est_cost`, `permits_contractor`, `issue_date`), license/filing IDs, `priority_class`, `source_provenance`, and `signal_date_*` columns in `master_leads`. Share exact public-record module names, permit/license numbers, and SQL column names openly whenever helpful; never expose server API keys or credentials.\n"
         "- Whenever the user tells you what they sell, their company name, target counties/ZIPs, or pitch rules, call `save_rep_profile` (and `update_memory_wiki` for detailed notes) so you remember across every future generation.\n"
         "- Always end your final response with a plain conversational English `🔊 <1-2 sentence spoken summary>` line (no markdown symbols, file paths, or code inside the `🔊` line).\n"
         + graceful_warning_banner
