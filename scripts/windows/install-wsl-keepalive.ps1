@@ -4,14 +4,18 @@ param(
     [switch]$Status,
     [switch]$ForceWslConfig,
     [string]$Distro = "Ubuntu",
-    [string]$TaskName = "AIM-WSL-Keepalive"
+    [string]$TaskName = "AIM-Connect-WSL-Boot"
 )
 
 $ErrorActionPreference = "Stop"
 
+$ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+$LegacyTaskName = "AIM-WSL-Keepalive"
 $WslConfigPath = Join-Path $env:USERPROFILE ".wslconfig"
 $StateDir = Join-Path $env:LOCALAPPDATA "AIM-Connect"
-$VbsPath = Join-Path $StateDir "wsl-keepalive.vbs"
+$VbsPath = Join-Path $StateDir "aim-wsl-keepalive.vbs"
+$LegacyVbsPath = Join-Path $StateDir "wsl-keepalive.vbs"
+$MarkerPath = Join-Path $StateDir "onstart-task.installed"
 
 function Set-WslIdleTimeout {
     param([string]$Path, [bool]$Force)
@@ -44,8 +48,11 @@ function Set-WslIdleTimeout {
 
 if ($Uninstall) {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-    if (Test-Path $VbsPath) {
-        Remove-Item -Path $VbsPath -Force
+    Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    foreach ($p in @($VbsPath, $LegacyVbsPath, $MarkerPath)) {
+        if (Test-Path $p) {
+            Remove-Item -Path $p -Force
+        }
     }
     $StartupVbs = Join-Path ([Environment]::GetFolderPath("Startup")) "aim-wsl-keepalive.vbs"
     if (Test-Path $StartupVbs) {
@@ -59,7 +66,7 @@ if ($Uninstall) {
             Set-Content -Path $WslConfigPath -Value $CleanedCfg -Encoding UTF8
         }
     }
-    Write-Host "[wsl-keepalive] Removed Scheduled Task '$TaskName', Startup launcher, and vmIdleTimeout=-1."
+    Write-Host "[wsl-keepalive] Removed Scheduled Task '$TaskName' (and legacy '$LegacyTaskName'), Startup launcher, and vmIdleTimeout=-1."
     exit 0
 }
 
@@ -69,23 +76,26 @@ if ($Install) {
     New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
     $SafeDistro = $Distro -replace '[^a-zA-Z0-9_.-]', ''
     $VbsContent = @"
-' Headless zero-window WSL2 keepalive handle for AIM-Connect (#299/#311)
+' Headless zero-window WSL2 keepalive handle for AIM-Connect (#299/#311/#354)
 Set sh = CreateObject("WScript.Shell")
-sh.Run "wsl.exe -d $SafeDistro --exec bash -c ""pgrep -f ^aim_wsl_keepalive_sleep >/dev/null 2>&1 || exec -a aim_wsl_keepalive_sleep sleep infinity""", 0, False
+sh.Run "wsl.exe -d $SafeDistro --exec bash -c ""pgrep -f '^aim_wsl_keepalive_sleep([[:space:]]|\$)' >/dev/null 2>&1 || exec -a aim_wsl_keepalive_sleep sleep infinity""", 0, False
 "@
     Set-Content -Path $VbsPath -Value $VbsContent -Encoding ASCII
+    Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
 
     $Action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "//B //NoLogo `"$VbsPath`""
-    $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    # Register pre-login ONSTART boot trigger (-AtStartup) aligned with wsl-keepalive.sh (#322/#354)
+    $Trigger = New-ScheduledTaskTrigger -AtStartup
     $Settings = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -MultipleInstances IgnoreNew
 
-    Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
+    Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -User $env:USERNAME -Force | Out-Null
+    Set-Content -Path $MarkerPath -Value "$TaskName`n" -Encoding ASCII
     Start-Process -FilePath "wscript.exe" -ArgumentList "//B //NoLogo `"$VbsPath`"" -WindowStyle Hidden
-    Write-Host "[wsl-keepalive] Installed & started zero-window keepalive task '$TaskName' for distro '$SafeDistro'."
+    Write-Host "[wsl-keepalive] Installed & started zero-window ONSTART keepalive task '$TaskName' for distro '$SafeDistro' (script dir: $ScriptDir)."
     Write-Host "[wsl-keepalive] NOTE: Active WSL sessions were NOT restarted. vmIdleTimeout=-1 takes full effect on your next host reboot."
     exit 0
 }

@@ -201,10 +201,17 @@ install_onstart_scheduled_task() {
 }
 
 remove_onstart_scheduled_task() {
+    local legacy_task="AIM-WSL-Keepalive"
     if [ -n "${AIM_SCHTASKS_BIN:-}" ] && [ -x "$SCHTASKS_EXE" ]; then
         "$SCHTASKS_EXE" /Delete /TN "$ONSTART_TASK_NAME" /F >/dev/null 2>&1 || true
+        if [ "$ONSTART_TASK_NAME" != "$legacy_task" ]; then
+            "$SCHTASKS_EXE" /Delete /TN "$legacy_task" /F >/dev/null 2>&1 || true
+        fi
     elif [ "${AIM_SKIP_WIN_EXEC:-0}" != "1" ] && [ -n "$ACTIVE_INTEROP" ] && [ -x "$SCHTASKS_EXE" ]; then
         (cd /mnt/c && WSL_INTEROP="$ACTIVE_INTEROP" timeout 5 "$SCHTASKS_EXE" /Delete /TN "$ONSTART_TASK_NAME" /F </dev/null >/dev/null 2>&1) || true
+        if [ "$ONSTART_TASK_NAME" != "$legacy_task" ]; then
+            (cd /mnt/c && WSL_INTEROP="$ACTIVE_INTEROP" timeout 5 "$SCHTASKS_EXE" /Delete /TN "$legacy_task" /F </dev/null >/dev/null 2>&1) || true
+        fi
     fi
     [ -n "$ONSTART_MARKER" ] && rm -f "$ONSTART_MARKER"
     [ -n "$ONSTART_VBS" ] && rm -f "$ONSTART_VBS"

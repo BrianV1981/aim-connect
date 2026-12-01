@@ -74,10 +74,10 @@ To bring WSL2 + `systemd` online automatically after an overnight Windows Update
 ./scripts/wsl-keepalive.sh on --onstart
 ```
 
-If invoked without Windows Administrator privileges, `wsl-keepalive.sh` falls back gracefully to `shell:startup` so standard Always-On keeps working. You can also register the pre-login task once from an elevated Windows PowerShell window:
+If invoked without Windows Administrator privileges, `wsl-keepalive.sh` falls back gracefully to `shell:startup` so standard Always-On keeps working. You can also register `AIM-Connect-WSL-Boot` (`ONSTART`, automatically cleaning up any legacy `AIM-WSL-Keepalive` task) once from an elevated Windows PowerShell window using the repo path:
 
 ```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\scripts\windows\install-wsl-keepalive.ps1 -Install
+powershell.exe -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu\home\<user>\aim-connect\scripts\windows\install-wsl-keepalive.ps1" -Install
 ```
 
 ### Full Revert

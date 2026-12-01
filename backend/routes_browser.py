@@ -2452,7 +2452,23 @@ async def _resolve_target_ws(target_id: str = "") -> tuple[str, str, dict]:
 
 @router.websocket("/ws/browser")
 async def browser_viewport_ws(websocket: WebSocket):
-    """Operator-3FA-only live CDP Page.startScreencast & Co-Pilot input bridge (#240)."""
+    """Operator-3FA-only live CDP Page.startScreencast & Co-Pilot input bridge (#240, #354)."""
+    import main as _main
+
+    if not _main.is_secure_transport(websocket):
+        await websocket.close(code=1008, reason="HTTPS/WSS required")
+        return
+    if not _main.is_allowed_ws_origin(websocket, allow_hosted_rp=False):
+        await websocket.close(code=1008, reason="Origin not allowed")
+        return
+    client_ip = _main.resolve_client_ip(websocket)
+    if not _main.is_ip_allowed(client_ip):
+        await websocket.close(code=1008, reason="IP not allowed")
+        return
+    if _main.check_auth_lockout(client_ip):
+        await websocket.close(code=1008, reason="Too many attempts. Try again later.")
+        return
+
     await websocket.accept()
     bridge: _CdpPageBridge | None = None
     hud_task: asyncio.Task | None = None
@@ -2461,13 +2477,17 @@ async def browser_viewport_ws(websocket: WebSocket):
         raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
         auth_msg = json.loads(raw_auth)
         token = (auth_msg.get("token") or "").strip()
+        is_stale_hex_token = bool(re.fullmatch(r"[0-9a-f]{64}", token or ""))
         if auth_msg.get("type") != "auth" or not is_token_valid(token):
+            if not is_stale_hex_token:
+                _main.record_auth_failure(client_ip)
             await websocket.close(code=1008)
             return
         role, _ = _get_user_from_token(token)
         if role != "admin":
             await websocket.close(code=1008)
             return
+        _main.reset_auth_failures(client_ip)
 
         requested_target = (auth_msg.get("target_id") or "").strip()
         vp_width = _clamp_viewport_dim(auth_msg.get("width"), 1280)

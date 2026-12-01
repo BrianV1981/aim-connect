@@ -17,11 +17,14 @@ import errno
 import select
 import uuid
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+import main
 from main import (
     AIM_CONNECT_ROOT, BACKEND_DIR, ENABLE_E2EE, E2EE_SECRET, ALLOWED_IPS, 
     auth_attempts, LOCKOUT_TIME, MAX_AUTH_ATTEMPTS, VALID_API_TOKENS,
     AGENT_WORKSPACES_DIR, HOME_DIR, is_token_valid, touch_api_token
 )
+
+_INIT_WS_ALLOWED_IPS = ALLOWED_IPS
 from e2ee import encrypt_bytes, encrypt_message, decrypt_message, derive_session_transport_key
 from harness_transcript import (
     extract_live_agent_text,
@@ -554,24 +557,29 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
     Spawns a PTY (pseudo-terminal) via os.fork() to bridge the WebSocket 
     into a native tmux session, allowing persistent background execution.
     """
-    client_ip = websocket.client.host
-    if ALLOWED_IPS:
-        allowed = [ip.strip() for ip in ALLOWED_IPS.split(",")]
-        if client_ip not in allowed:
-            logger.warning(f"Rejected connection from unauthorized IP: {client_ip}")
-            await websocket.close(code=1008, reason="IP not allowed")
-            return
+    if not main.is_secure_transport(websocket):
+        logger.warning("Rejected plaintext WS connection from %s", websocket.client.host if websocket.client else "")
+        await websocket.close(code=1008, reason="HTTPS/WSS required")
+        return
+
+    if not main.is_allowed_ws_origin(websocket, allow_hosted_rp=True):
+        logger.warning("Rejected WS connection with untrusted Origin: %s", websocket.headers.get("origin"))
+        await websocket.close(code=1008, reason="Origin not allowed")
+        return
+
+    client_ip = main.resolve_client_ip(websocket)
+    eff_allowed = ALLOWED_IPS if ALLOWED_IPS != _INIT_WS_ALLOWED_IPS else main.ALLOWED_IPS
+    if not main.is_ip_allowed(client_ip, eff_allowed):
+        logger.warning(f"Rejected connection from unauthorized IP: {client_ip}")
+        await websocket.close(code=1008, reason="IP not allowed")
+        return
 
     # Rate limiting check
     now = time.time()
-    if client_ip in auth_attempts:
-        attempts, lock_time = auth_attempts[client_ip]
-        if lock_time and now < lock_time:
-            logger.warning(f"Rate limited IP: {client_ip}")
-            await websocket.close(code=1008, reason="Too many attempts. Try again later.")
-            return
-        elif lock_time and now >= lock_time:
-            auth_attempts[client_ip] = (0, None)
+    if main.check_auth_lockout(client_ip, now):
+        logger.warning(f"Rate limited IP: {client_ip}")
+        await websocket.close(code=1008, reason="Too many attempts. Try again later.")
+        return
 
     await websocket.accept()
 

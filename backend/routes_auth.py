@@ -5,16 +5,19 @@ import pyotp
 import logging
 from pydantic import BaseModel
 from fastapi import APIRouter, Request, HTTPException, Header, Depends
+import main
 from main import (
     ALLOWED_IPS, auth_attempts, MAX_AUTH_ATTEMPTS, LOCKOUT_TIME, 
     users_db, VALID_API_TOKENS, MAX_TOKENS, TOKEN_TTL, save_tokens,
     totp_instance, admin_password_hash, admin_passphrase_hash, verify_token,
-    get_frontend_build_id,
+    get_frontend_build_id, resolve_client_ip, is_ip_allowed,
+    check_auth_lockout, record_auth_failure, reset_auth_failures,
 )
 
 router = APIRouter()
 logger = logging.getLogger("aim-connect")
 _last_used_totp = None
+_INIT_ALLOWED_IPS = ALLOWED_IPS
 
 class AuthRequest(BaseModel):
     token: str
@@ -24,32 +27,17 @@ class AuthRequest(BaseModel):
 @router.post("/api/auth")
 def auth_api(req: AuthRequest, request: Request) -> dict:
     global _last_used_totp
-    client_ip = request.client.host
-    if ALLOWED_IPS:
-        allowed = [ip.strip() for ip in ALLOWED_IPS.split(",")]
-        if client_ip not in allowed:
-            raise HTTPException(status_code=403, detail="IP not allowed")
+    client_ip = resolve_client_ip(request)
+    eff_allowed = ALLOWED_IPS if ALLOWED_IPS != _INIT_ALLOWED_IPS else main.ALLOWED_IPS
+    if not is_ip_allowed(client_ip, eff_allowed):
+        raise HTTPException(status_code=403, detail="IP not allowed")
 
     now = time.time()
-
-    # Evict stale auth_attempts entries (older than lockout window)
-    stale_ips = [ip for ip, (_, lock) in auth_attempts.items()
-                 if lock and now >= lock + LOCKOUT_TIME]
-    for ip in stale_ips:
-        del auth_attempts[ip]
-
-    if client_ip in auth_attempts:
-        attempts, lock_time = auth_attempts[client_ip]
-        if lock_time and now < lock_time:
-            raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
-        elif lock_time and now >= lock_time:
-            auth_attempts[client_ip] = (0, None)
+    if check_auth_lockout(client_ip, now):
+        raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
 
     def _fail_auth(client_ip, now):
-        attempts, _ = auth_attempts.get(client_ip, (0, None))
-        attempts += 1
-        lock = now + LOCKOUT_TIME if attempts >= MAX_AUTH_ATTEMPTS else None
-        auth_attempts[client_ip] = (attempts, lock)
+        attempts = record_auth_failure(client_ip, now)
         logger.warning("Auth failed for IP %s (attempt %d)", client_ip, attempts)
         raise HTTPException(status_code=401, detail="Invalid credentials")
 

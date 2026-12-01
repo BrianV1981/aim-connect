@@ -79,9 +79,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# --- HTTPS Enforcement Middleware ---
+# --- HTTPS & Trusted Proxy Transport Helpers (#338, #354) ---
 _TAILSCALE_IPV4_NET = ipaddress.ip_network("100.64.0.0/10")
 _TAILSCALE_IPV6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 
 
 def is_tailscale_client_ip(host: str) -> bool:
@@ -101,35 +102,244 @@ def is_tailscale_mode_enabled() -> bool:
     return (os.environ.get("AIM_TAILSCALE_MODE") or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _ip_matches_spec(ip_str: str, spec_csv: str) -> bool:
+    if not ip_str or not spec_csv:
+        return False
+    candidate = ip_str.strip()
+    try:
+        addr = ipaddress.ip_address(candidate)
+    except ValueError:
+        addr = None
+    for raw_entry in spec_csv.split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        if candidate == entry:
+            return True
+        if addr is not None:
+            try:
+                if "/" in entry:
+                    if addr in ipaddress.ip_network(entry, strict=False):
+                        return True
+                elif addr == ipaddress.ip_address(entry):
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def is_trusted_proxy_peer(peer_host: str) -> bool:
+    """Return True iff peer_host is loopback or listed in AIM_TRUSTED_PROXIES (#354)."""
+    peer = (peer_host or "").strip()
+    if peer in _LOOPBACK_PEERS:
+        return True
+    trusted_raw = (os.environ.get("AIM_TRUSTED_PROXIES") or "").strip()
+    return _ip_matches_spec(peer, trusted_raw)
+
+
+def resolve_client_ip(req_or_ws) -> str:
+    """Resolve effective client IP, honoring CF-Connecting-IP / X-Forwarded-For ONLY from trusted proxies (#354)."""
+    peer_host = ""
+    if getattr(req_or_ws, "client", None) is not None:
+        peer_host = (req_or_ws.client.host or "").strip()
+    if not is_trusted_proxy_peer(peer_host):
+        return peer_host
+    headers = getattr(req_or_ws, "headers", None) or {}
+    cf_ip = (headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip:
+        try:
+            return str(ipaddress.ip_address(cf_ip))
+        except ValueError:
+            pass
+    xff = (headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        first_hop = xff.split(",")[0].strip()
+        if first_hop:
+            try:
+                return str(ipaddress.ip_address(first_hop))
+            except ValueError:
+                pass
+    return peer_host
+
+
+def is_secure_transport(req_or_ws, allow_http: bool | None = None) -> bool:
+    """Verify TLS/WSS or trusted-proxy HTTPS forwarding; reject spoofed X-Forwarded-Proto from untrusted peers (#354)."""
+    effective_allow_http = ALLOW_HTTP if allow_http is None else allow_http
+    if effective_allow_http:
+        return True
+    scope = getattr(req_or_ws, "scope", None) or {}
+    scheme = (scope.get("scheme") or "").lower()
+    if scheme in ("https", "wss"):
+        return True
+    peer_host = ""
+    if getattr(req_or_ws, "client", None) is not None:
+        peer_host = (req_or_ws.client.host or "").strip()
+    headers = getattr(req_or_ws, "headers", None) or {}
+    xfp = (headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if peer_host in _LOOPBACK_PEERS:
+        return xfp != "http"
+    if is_tailscale_mode_enabled() and is_tailscale_client_ip(peer_host):
+        return True
+    if is_trusted_proxy_peer(peer_host):
+        return xfp == "https"
+    return False
+
+
+def is_ip_allowed(client_ip: str, allowed_ips_csv: str | None = None) -> bool:
+    """Enforce ALLOWED_IPS allowlist (exact IP or CIDR) against resolved client IP (#354)."""
+    spec = ALLOWED_IPS if allowed_ips_csv is None else allowed_ips_csv
+    if not spec or not spec.strip():
+        return True
+    return _ip_matches_spec(client_ip, spec)
+
+
+def check_auth_lockout(client_ip: str, now: float | None = None) -> bool:
+    """Evict expired lockouts and return True if client_ip is currently rate-limited (#354)."""
+    ts = time.time() if now is None else now
+    stale_ips = [
+        ip for ip, (_, lock) in list(auth_attempts.items())
+        if lock and ts >= lock + LOCKOUT_TIME
+    ]
+    for ip in stale_ips:
+        auth_attempts.pop(ip, None)
+    if client_ip in auth_attempts:
+        _, lock_time = auth_attempts[client_ip]
+        if lock_time and ts < lock_time:
+            return True
+        if lock_time and ts >= lock_time:
+            auth_attempts[client_ip] = (0, None)
+    return False
+
+
+def record_auth_failure(client_ip: str, now: float | None = None) -> int:
+    """Increment failed auth counter for client_ip and engage lockout at MAX_AUTH_ATTEMPTS (#354)."""
+    ts = time.time() if now is None else now
+    attempts, _ = auth_attempts.get(client_ip, (0, None))
+    attempts += 1
+    lock = ts + LOCKOUT_TIME if attempts >= MAX_AUTH_ATTEMPTS else None
+    auth_attempts[client_ip] = (attempts, lock)
+    return attempts
+
+
+def reset_auth_failures(client_ip: str) -> None:
+    auth_attempts[client_ip] = (0, None)
+
+
+def get_trusted_origins(req_or_ws=None, allow_hosted_rp: bool = False) -> tuple[set[str], set[str]]:
+    """Return (explicit_origins, trusted_hostnames) for Origin / WebAuthn validation (#354, #349)."""
+    import urllib.parse
+
+    origins: set[str] = set()
+    hosts: set[str] = set()
+
+    def _add_url(raw_url: str) -> None:
+        u = (raw_url or "").strip().rstrip("/")
+        if not u or u == "*":
+            return
+        parsed = urllib.parse.urlsplit(u)
+        if parsed.scheme in ("http", "https") and parsed.netloc and parsed.hostname:
+            origins.add(f"{parsed.scheme.lower()}://{parsed.netloc.lower()}")
+            hosts.add(parsed.hostname.lower())
+
+    for env_key in ("AIM_ALLOWED_ORIGINS", "AIM_WEBAUTHN_ORIGINS", "AIM_PUBLIC_URL", "AIM_PUBLIC_ORIGIN", "CORS_ORIGINS"):
+        raw = (os.environ.get(env_key) or "").strip()
+        for item in raw.split(","):
+            _add_url(item)
+
+    try:
+        identity = load_node_identity(AUTH_STATE_DIR)
+        for peer in identity.get("peer_servers") or []:
+            if isinstance(peer, dict) and isinstance(peer.get("url"), str):
+                _add_url(peer["url"])
+    except Exception:
+        pass
+
+    rp_cfg = (os.environ.get("WEBAUTHN_RP_ID") or WEBAUTHN_RP_ID or "").strip().lower()
+    if rp_cfg:
+        hosts.add(rp_cfg)
+
+    if req_or_ws is not None:
+        headers = getattr(req_or_ws, "headers", None) or {}
+        peer_host = ""
+        if getattr(req_or_ws, "client", None) is not None:
+            peer_host = (req_or_ws.client.host or "").strip()
+        eff_host = ""
+        if is_trusted_proxy_peer(peer_host):
+            eff_host = (headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        if not eff_host:
+            eff_host = (headers.get("host") or "").strip()
+        if eff_host:
+            eff_host_lc = eff_host.lower()
+            eff_hostname = eff_host_lc.split(":")[0].strip("[]")
+            hosts.add(eff_hostname)
+            origins.add(f"https://{eff_host_lc}")
+            if ALLOW_HTTP or eff_hostname in ("localhost", "127.0.0.1", "::1") or (
+                is_tailscale_mode_enabled() and is_tailscale_client_ip(eff_hostname)
+            ):
+                origins.add(f"http://{eff_host_lc}")
+
+        if peer_host in _LOOPBACK_PEERS and not (headers.get("cf-connecting-ip") or "").strip():
+            hosts.update({"localhost", "127.0.0.1", "::1"})
+
+    if allow_hosted_rp and rp_cfg and is_hosted_modules_enabled():
+        origins.add(f"https://{rp_cfg}")
+        origins.add(f"https://www.{rp_cfg}")
+
+    return origins, hosts
+
+
+def is_allowed_ws_origin(websocket: WebSocket, allow_hosted_rp: bool = False) -> bool:
+    """Validate browser Origin header on WebSocket upgrades to block CSWSH (#354)."""
+    import urllib.parse
+
+    raw_origin = (websocket.headers.get("origin") or "").strip()
+    if not raw_origin:
+        return True
+    if raw_origin.lower() == "null":
+        return False
+    parsed = urllib.parse.urlsplit(raw_origin.rstrip("/"))
+    if parsed.scheme not in ("https", "http") or not parsed.netloc or not parsed.hostname:
+        return False
+    norm_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    origin_host = parsed.hostname.lower()
+
+    if not ALLOW_HTTP and parsed.scheme.lower() == "http":
+        if origin_host not in ("localhost", "127.0.0.1", "::1") and not (
+            is_tailscale_mode_enabled() and is_tailscale_client_ip(origin_host)
+        ):
+            return False
+
+    trusted_origins, trusted_hosts = get_trusted_origins(websocket, allow_hosted_rp=allow_hosted_rp)
+    if norm_origin in trusted_origins:
+        return True
+    peer_host = websocket.client.host if websocket.client else ""
+    if peer_host in _LOOPBACK_PEERS and not (websocket.headers.get("cf-connecting-ip") or "").strip():
+        if origin_host in ("localhost", "127.0.0.1", "::1"):
+            return True
+    rp_cfg = (os.environ.get("WEBAUTHN_RP_ID") or WEBAUTHN_RP_ID or "").strip().lower()
+    if allow_hosted_rp and rp_cfg and is_hosted_modules_enabled() and parsed.scheme.lower() == "https":
+        if origin_host == rp_cfg or origin_host.endswith("." + rp_cfg):
+            return True
+    return False
+
+
 @app.middleware("http")
 async def enforce_https(request: Request, call_next):
-    """Reject plaintext HTTP unless running on localhost, Tailscale mode (100.64/10), or ALLOW_HTTP is set."""
-    if ALLOW_HTTP:
-        return await call_next(request)
-
-    # Always allow localhost and test clients (dev mode)
-    client_host = request.client.host if request.client else ""
-    if client_host in ("127.0.0.1", "::1", "localhost", "testclient"):
-        return await call_next(request)
-
-    # Opt-in zero-domain Tailscale mode trusts WireGuard-encrypted tailnet peers while still blocking plain LAN/WAN HTTP (#338)
-    if is_tailscale_mode_enabled() and is_tailscale_client_ip(client_host):
-        return await call_next(request)
-
+    """Reject plaintext HTTP unless running on localhost, Tailscale mode (100.64/10), trusted HTTPS proxy, or ALLOW_HTTP."""
     # Always allow /api/health (Docker HEALTHCHECK runs over HTTP internally)
     if request.url.path == "/api/health":
         return await call_next(request)
 
-    # Check X-Forwarded-Proto header (set by ngrok, cloudflare, nginx)
-    proto = request.headers.get("x-forwarded-proto", "http")
-    if proto != "https":
-        logger.warning("HTTPS enforcement: rejected %s request from %s to %s", proto, client_host, request.url.path)
-        return JSONResponse(
-            status_code=403,
-            content={"detail": "HTTPS required. Do not expose this service over plain HTTP."}
-        )
+    if is_secure_transport(request):
+        return await call_next(request)
 
-    return await call_next(request)
+    client_host = request.client.host if request.client else ""
+    proto = request.headers.get("x-forwarded-proto", "http")
+    logger.warning("HTTPS enforcement: rejected %s request from %s to %s", proto, client_host, request.url.path)
+    return JSONResponse(
+        status_code=403,
+        content={"detail": "HTTPS required. Do not expose this service over plain HTTP."}
+    )
 
 # --- Security Headers Middleware ---
 @app.middleware("http")
