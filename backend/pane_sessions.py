@@ -28,48 +28,19 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+from harness_registry import (
+    HARNESS_RESUME,
+    ID_FLAGS as _ID_FLAGS,
+    INTERPRETER_BINARIES as _INTERPRETERS,
+    OPEN_FILE_PATTERNS as _OPEN_FILE_PATTERNS,
+    PACKAGE_MARKERS as _PACKAGE_MARKERS,
+    RESUMABLE_HARNESSES,
+    claude_project_slug,
+    detect_harness_from_argv,
+    normalize_cmd_token as _norm_name,
+)
+
 MANIFEST_VERSION = 1
-
-# Verified against installed CLIs' --help (2026-11-26).
-#   exact : argv suffix template for resuming a specific session ("{id}" placeholder), or None
-#   latest: argv suffix for "most recent" fallback, or None (fresh launch)
-HARNESS_RESUME: dict[str, dict[str, list[str] | None]] = {
-    "agy": {"exact": ["--conversation", "{id}"], "latest": ["-c"]},
-    "grok": {"exact": ["-r", "{id}"], "latest": ["-c"]},
-    "opencode": {"exact": ["-s", "{id}"], "latest": ["-c"]},
-    "codex": {"exact": ["resume", "{id}"], "latest": ["resume", "--last"]},
-    "claude": {"exact": ["-r", "{id}"], "latest": ["-c"]},
-    "gemini": {"exact": None, "latest": ["--resume", "latest"]},
-    "aider": {"exact": None, "latest": None},
-}
-
-RESUMABLE_HARNESSES = ("agy", "grok", "opencode", "codex", "claude", "gemini")
-
-_INTERPRETERS = {"node", "nodejs", "bun", "deno", "python", "python3"}
-
-# Package-path fragments that identify a harness when launched through an interpreter.
-_PACKAGE_MARKERS = {
-    "claude": ("claude-code",),
-    "gemini": ("gemini-cli",),
-    "codex": ("@openai/codex",),
-    "opencode": ("opencode-ai",),
-}
-
-_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-_OPEN_FILE_PATTERNS = {
-    "agy": re.compile(rf"/conversations/({_UUID})\.db$"),
-    "codex": re.compile(rf"/\.codex/sessions/.*rollout-.*?({_UUID})\.jsonl$"),
-    "claude": re.compile(rf"/\.claude/projects/[^/]+/({_UUID})\.jsonl$"),
-    "grok": re.compile(r"/\.grok/sessions/[^/]+/([^/]+)/[^/]+$"),
-}
-
-# Flags that carry an explicit session ID, per harness.
-_ID_FLAGS = {
-    "agy": ("--conversation",),
-    "grok": ("-r", "--resume"),
-    "opencode": ("-s", "--session"),
-    "claude": ("-r", "--resume", "--session-id"),
-}
 
 
 # ---------------------------------------------------------------------------
@@ -103,33 +74,9 @@ def argv_to_command(argv: list[str]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _norm_name(token: str) -> str:
-    name = os.path.basename(token or "").lower()
-    for suffix in (".real", ".js", ".mjs", ".cjs", ".exe"):
-        if name.endswith(suffix):
-            name = name[: -len(suffix)]
-    return "agy" if name == "antigravity" else name
-
-
 def detect_harness(argv: list[str]) -> str | None:
     """Identify the agent harness from a process argv, or None for non-agent processes."""
-    if not argv:
-        return None
-    first = _norm_name(argv[0])
-    if first in HARNESS_RESUME:
-        return first
-    if first in _INTERPRETERS and len(argv) > 1:
-        script = argv[1]
-        name = _norm_name(script)
-        if name in HARNESS_RESUME:
-            return name
-        for harness, markers in _PACKAGE_MARKERS.items():
-            if any(m in script for m in markers):
-                return harness
-    for harness, markers in _PACKAGE_MARKERS.items():
-        if any(m in argv[0] for m in markers):
-            return harness
-    return None
+    return detect_harness_from_argv(argv)
 
 
 def explicit_session_id(harness: str, argv: list[str]) -> str | None:
@@ -302,10 +249,15 @@ def _codex_candidates(cwd: str, home: Path, scan_limit: int = 400) -> list[str]:
 
 
 def _claude_candidates(cwd: str, home: Path) -> list[str]:
-    base = home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    claude_root = Path(os.environ.get("AIM_CLAUDE_HOME", "").strip() or str(home / ".claude"))
+    base = claude_root / "projects" / claude_project_slug(cwd)
     if not base.is_dir():
         return []
-    files = sorted(base.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    files = sorted(
+        (p for p in base.glob("*.jsonl") if not p.name.startswith("agent-")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
     return [p.stem for p in files]
 
 

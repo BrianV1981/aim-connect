@@ -25,9 +25,12 @@ function formatTokens(n) {
 
 const VESSEL_LABELS = {
   agy: 'AGY',
+  claude: 'CLAUDE',
   grok: 'GROK',
   opencode: 'OC',
   codex: 'CDX',
+  gemini: 'GEMINI',
+  aider: 'AIDER',
   service: 'TMUX',
   shell: 'TMUX',
 };

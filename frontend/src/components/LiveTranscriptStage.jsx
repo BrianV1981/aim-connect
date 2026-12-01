@@ -15,6 +15,23 @@ import {
 } from '../slashCommandUtils';
 import { resolveGateBannerModel } from '../gatePromptUtils';
 
+const VESSEL_ENGINE_LABELS = {
+  AGY: 'AGY',
+  CLAUDE: 'CLAUDE',
+  GROK: 'GROK',
+  OC: 'OC',
+  OPENCODE: 'OC',
+  CDX: 'CDX',
+  CODEX: 'CDX',
+  GEMINI: 'GEMINI',
+  AIDER: 'AIDER',
+};
+
+function normalizeVesselBadge(raw) {
+  const up = String(raw || 'AGY').trim().toUpperCase();
+  return VESSEL_ENGINE_LABELS[up] || up || 'AGY';
+}
+
 const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
 export default function LiveTranscriptStage({
@@ -324,7 +341,7 @@ export default function LiveTranscriptStage({
 
   const visibleTurns = isFreshReset ? [] : turnsData.turns;
 
-  const vesselLabel = (turnsData.vessel || fleetItem?.vessel || 'AGY').toUpperCase();
+  const vesselLabel = normalizeVesselBadge(turnsData.vessel || fleetItem?.vessel || 'AGY');
   const serverPrompts = new Set(
     visibleTurns.map((t) => (t.user || '').trim()).filter(Boolean)
   );

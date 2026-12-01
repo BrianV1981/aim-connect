@@ -27,9 +27,11 @@ from opencode_skills import (
     sync_opencode_command_wrappers,
 )
 from routes_files import _find_repo_roots, _resolve_session_cwd, secure_path
+from harness_registry import HARNESS_ID_BY_ALIAS, VESSEL_BADGE_BY_ID
 from routes_sessions import (
     ANSI_ESCAPE_RE,
     SESSION_WORKSPACE_ALIASES,
+    _detect_harness_from_pane_process,
     _normalize_workspace_root,
     _read_transcript_telemetry,
     extract_spoken_summary,
@@ -81,6 +83,14 @@ def _candidate_transcript_files() -> list[str]:
 
     grok_home = os.environ.get("AIM_GROK_HOME", os.path.join(HOME_DIR, ".grok"))
     files.extend(glob.glob(os.path.join(grok_home, "sessions", "*", "*", "chat_history.jsonl")))
+
+    claude_home = os.environ.get("AIM_CLAUDE_HOME", os.path.join(HOME_DIR, ".claude")).strip()
+    if claude_home and os.path.isdir(claude_home):
+        files.extend(
+            p
+            for p in glob.glob(os.path.join(claude_home, "projects", "*", "*.jsonl"))
+            if not os.path.basename(p).startswith("agent-")
+        )
 
     vault_glob = os.path.join(AIM_CONNECT_ROOT, "joshua_os", "vault", "*.md")
     files.extend(glob.glob(vault_glob))
@@ -192,21 +202,80 @@ def _unwrap_message_content(raw_content: object) -> str:
 
 
 def _is_synthetic_system_user_turn(obj: dict, unwrapped_text: str) -> bool:
-    """Return True if a JSONL 'user' message is a synthetic CLI system/skill/workspace injection (#301)."""
-    if obj.get("synthetic_reason"):
+    """Return True if a JSONL 'user' message is a synthetic CLI system/skill/workspace injection (#301, #348)."""
+    if obj.get("synthetic_reason") or obj.get("isMeta") is True or obj.get("isSidechain") is True:
         return True
     stripped = unwrapped_text.strip()
     if not stripped:
         return True
     if "<user_query>" in stripped.lower() or "<user_request>" in stripped.lower():
         return False
-    if stripped.startswith(("<user_info>", "<system-reminder>", "<workspace_info>")):
+    if stripped.startswith((
+        "<user_info>",
+        "<system-reminder>",
+        "<workspace_info>",
+        "<local-command-caveat>",
+        "<local-command-stdout>",
+    )):
         return True
     return False
 
 
+def _extract_claude_message_parts(
+    msg_content: object,
+) -> tuple[str, str, list[dict], list[dict]]:
+    """Unpack Anthropic/Claude Code message.content into (text, thinking, tool_uses, tool_results) (#348)."""
+    if isinstance(msg_content, str):
+        return msg_content, "", [], []
+    if not isinstance(msg_content, list):
+        return _unwrap_message_content(msg_content), "", [], []
+
+    texts: list[str] = []
+    thinkings: list[str] = []
+    tool_uses: list[dict] = []
+    tool_results: list[dict] = []
+
+    for blk in msg_content:
+        if isinstance(blk, str):
+            if blk.strip():
+                texts.append(blk)
+            continue
+        if not isinstance(blk, dict):
+            continue
+        btype = str(blk.get("type") or "")
+        if btype == "text":
+            txt = str(blk.get("text") or "")
+            if txt:
+                texts.append(txt)
+        elif btype == "thinking":
+            th = str(blk.get("thinking") or blk.get("text") or "")
+            if th:
+                thinkings.append(th)
+        elif btype == "tool_use":
+            t_name = str(blk.get("name") or "tool")
+            t_in = blk.get("input") if "input" in blk else (blk.get("args") or {})
+            args_str = (
+                json.dumps(t_in, ensure_ascii=False)[:1200]
+                if isinstance(t_in, dict)
+                else str(t_in or "")[:1200]
+            )
+            tool_uses.append(
+                {
+                    "id": str(blk.get("id") or f"{t_name}-{len(tool_uses)}"),
+                    "name": t_name,
+                    "args": args_str,
+                    "output": "",
+                    "status": "DONE",
+                }
+            )
+        elif btype == "tool_result":
+            tool_results.append(blk)
+
+    return "\n\n".join(texts), "\n\n".join(thinkings), tool_uses, tool_results
+
+
 def parse_jsonl_transcript(file_path: str, max_turns: int = 80) -> list[dict]:
-    """Parse an AGY/Grok JSONL transcript into structured turns with /rewind rollback (#212, #261, #271, #301)."""
+    """Parse an AGY/Grok/Claude Code JSONL transcript into structured turns (#212, #261, #271, #301, #348)."""
     turns: list[dict] = []
     if not os.path.isfile(file_path):
         return turns
@@ -223,6 +292,7 @@ def parse_jsonl_transcript(file_path: str, max_turns: int = 80) -> list[dict]:
     full_by_line: list[dict | None] = []
     full_by_step: dict[int, dict] = {}
     pending_reasoning = ""
+    tool_by_id: dict[str, dict] = {}
 
     for rel_idx, raw_line in enumerate(lines[start_offset:]):
         abs_line_idx = start_offset + rel_idx
@@ -232,6 +302,8 @@ def parse_jsonl_transcript(file_path: str, max_turns: int = 80) -> list[dict]:
         try:
             obj = json.loads(raw_line)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
             continue
 
         raw_step_idx = obj.get("step_index")
@@ -266,6 +338,53 @@ def parse_jsonl_transcript(file_path: str, max_turns: int = 80) -> list[dict]:
                     full_obj = cand
             if full_obj is not None:
                 obj = {**obj, **full_obj}
+
+        # Claude Code nested `message` envelope (`~/.claude/projects/<slug>/*.jsonl`) (#348)
+        nested_msg = obj.get("message")
+        if isinstance(nested_msg, dict) and "content" not in obj and "text" not in obj:
+            if obj.get("isMeta") is True or obj.get("isSidechain") is True:
+                continue
+            msg_role = str(nested_msg.get("role") or obj.get("type") or "").lower()
+            stamp_val = str(obj.get("timestamp") or obj.get("created_at") or obj.get("ts") or "")
+            text_body, thinking_body, tool_uses, tool_results = _extract_claude_message_parts(
+                nested_msg.get("content")
+            )
+            for tr in tool_results:
+                tid = str(tr.get("tool_use_id") or "")
+                if tid and tid in tool_by_id:
+                    tool_by_id[tid]["output"] = _unwrap_message_content(tr.get("content"))[:3000]
+                    if tr.get("is_error"):
+                        tool_by_id[tid]["status"] = "ERROR"
+
+            if msg_role == "user":
+                if not text_body.strip() or _is_synthetic_system_user_turn(obj, text_body):
+                    continue
+                pending_reasoning = ""
+                turns.append({
+                    "step_index": len(turns),
+                    "_has_step_index": False,
+                    "role": "user",
+                    "created_at": stamp_val,
+                    "content": text_body[:MAX_TRANSCRIPT_TURN_CHARS],
+                    "thinking": "",
+                    "tool_calls": [],
+                })
+            elif msg_role in ("assistant", "model"):
+                eff_thinking = thinking_body or pending_reasoning
+                pending_reasoning = ""
+                for tc in tool_uses:
+                    tool_by_id[tc["id"]] = tc
+                if text_body or eff_thinking or tool_uses:
+                    turns.append({
+                        "step_index": len(turns),
+                        "_has_step_index": False,
+                        "role": "assistant",
+                        "created_at": stamp_val,
+                        "content": text_body[:MAX_TRANSCRIPT_TURN_CHARS],
+                        "thinking": eff_thinking[:MAX_TRANSCRIPT_THINKING_CHARS],
+                        "tool_calls": tool_uses,
+                    })
+            continue
 
         step_type = obj.get("type") or obj.get("role") or ""
         if step_type == "reasoning":
@@ -968,6 +1087,8 @@ def _format_tok_short(tokens: int, limit: int = 1_000_000) -> str:
 
 def _infer_vessel_from_filename(fpath: str) -> str:
     low = os.path.basename(fpath).lower()
+    if "claude" in low:
+        return "CLAUDE"
     if "grok" in low:
         return "GROK"
     if "opencode" in low or low.startswith("oc_"):
@@ -979,7 +1100,7 @@ def _infer_vessel_from_filename(fpath: str) -> str:
 
 def _infer_session_from_vault_file(fpath: str) -> str:
     stem = os.path.splitext(os.path.basename(fpath))[0]
-    for prefix in ("grok_", "opencode_", "codex_", "agy_", "flight_"):
+    for prefix in ("claude_", "grok_", "opencode_", "codex_", "agy_", "flight_"):
         if stem.lower().startswith(prefix):
             stem = stem[len(prefix):]
             break
@@ -992,7 +1113,7 @@ def _infer_session_from_vault_file(fpath: str) -> str:
 
 
 def _count_jsonl_user_turns(fpath: str) -> tuple[int, str]:
-    """Return (user_turn_count, first_user_title_fallback) for a JSONL transcript with /rewind rollback (#261)."""
+    """Return (user_turn_count, first_user_title_fallback) for a JSONL transcript with /rewind rollback (#261, #348)."""
     if not os.path.isfile(fpath):
         return 0, ""
     user_entries: list[tuple[int | None, str]] = []
@@ -1008,6 +1129,8 @@ def _count_jsonl_user_turns(fpath: str) -> tuple[int, str]:
                     obj = json.loads(raw_ln_s)
                 except Exception:
                     continue
+                if not isinstance(obj, dict):
+                    continue
                 raw_step_idx = obj.get("step_index")
                 has_int_step = isinstance(raw_step_idx, int) and not isinstance(raw_step_idx, bool)
                 if has_int_step:
@@ -1016,6 +1139,17 @@ def _count_jsonl_user_turns(fpath: str) -> tuple[int, str]:
                         for s_idx, prompt in user_entries
                         if s_idx is None or s_idx < raw_step_idx
                     ]
+                nested_msg = obj.get("message")
+                if isinstance(nested_msg, dict) and "content" not in obj and "text" not in obj:
+                    if str(nested_msg.get("role") or obj.get("type") or "").lower() != "user":
+                        continue
+                    c, _, _, _ = _extract_claude_message_parts(nested_msg.get("content"))
+                    if _is_synthetic_system_user_turn(obj, c):
+                        continue
+                    cleaned = re.sub(r"<[^>]+>", "", str(c)).strip()
+                    first_line = next((ln.strip("#> ") for ln in cleaned.splitlines() if ln.strip()), "")
+                    user_entries.append((None, first_line[:96]))
+                    continue
                 kind = obj.get("type") or obj.get("role") or ""
                 if kind in ("USER_INPUT", "user"):
                     c = _unwrap_message_content(obj.get("content") or obj.get("text") or "")
@@ -1037,6 +1171,129 @@ def _count_jsonl_user_turns(fpath: str) -> tuple[int, str]:
 
     first_prompt = next((prompt for _, prompt in user_entries if prompt), "")
     return len(user_entries), first_prompt
+
+
+def _scan_claude_session_records(seen_paths: set[str]) -> list[dict]:
+    """Scan live & historical Claude Code transcripts (~/.claude/projects/*/*.jsonl and tenant sandboxes) (#348)."""
+    records: list[dict] = []
+    claude_roots: list[tuple[str, str | None]] = []
+
+    host_claude = os.environ.get("AIM_CLAUDE_HOME", os.path.join(HOME_DIR, ".claude")).strip()
+    if host_claude and os.path.isdir(host_claude):
+        claude_roots.append((host_claude, None))
+
+    if os.path.isdir(AGENT_WORKSPACES_DIR):
+        for entry in sorted(os.listdir(AGENT_WORKSPACES_DIR)):
+            if not entry.startswith("agent-"):
+                continue
+            tenant_claude = os.path.join(AGENT_WORKSPACES_DIR, entry, ".claude")
+            if os.path.isdir(tenant_claude):
+                claude_roots.append((tenant_claude, entry))
+
+    for claude_root, tenant_session in claude_roots:
+        projects_dir = os.path.join(claude_root, "projects")
+        if not os.path.isdir(projects_dir):
+            continue
+
+        cand_files = [
+            os.path.abspath(p)
+            for p in glob.glob(os.path.join(projects_dir, "*", "*.jsonl"))
+            if os.path.isfile(p) and not os.path.basename(p).startswith("agent-")
+        ]
+        cand_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+
+        for abs_tx in cand_files[:250]:
+            if abs_tx in seen_paths:
+                continue
+            seen_paths.add(abs_tx)
+
+            sess_uuid = os.path.splitext(os.path.basename(abs_tx))[0]
+            raw_cwd = ""
+            approx_ctx = 0
+            turn_cnt = 0
+            first_prompt = ""
+
+            try:
+                mtime = os.path.getmtime(abs_tx)
+                with open(abs_tx, "r", encoding="utf-8", errors="replace") as fh:
+                    for raw_ln in fh:
+                        raw_s = raw_ln.strip()
+                        if not raw_s:
+                            continue
+                        try:
+                            obj = json.loads(raw_s)
+                        except Exception:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        if obj.get("isSidechain") is True:
+                            continue
+                        if not raw_cwd and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+                            raw_cwd = obj["cwd"].strip()
+                        if isinstance(obj.get("sessionId"), str) and obj["sessionId"].strip():
+                            sess_uuid = obj["sessionId"].strip()
+                        msg = obj.get("message")
+                        if not isinstance(msg, dict):
+                            continue
+                        m_role = str(msg.get("role") or obj.get("type") or "").lower()
+                        if m_role == "user" and obj.get("isMeta") is not True:
+                            text_u, _, _, _ = _extract_claude_message_parts(msg.get("content"))
+                            if text_u.strip() and not _is_synthetic_system_user_turn(obj, text_u):
+                                turn_cnt += 1
+                                if not first_prompt:
+                                    cleaned = re.sub(r"<[^>]+>", "", text_u).strip()
+                                    first_prompt = next(
+                                        (ln.strip("#> ") for ln in cleaned.splitlines() if ln.strip()),
+                                        "",
+                                    )[:96]
+                        elif m_role == "assistant":
+                            usage = msg.get("usage")
+                            if isinstance(usage, dict):
+                                cand_tok = (
+                                    int(usage.get("input_tokens") or 0)
+                                    + int(usage.get("cache_creation_input_tokens") or 0)
+                                    + int(usage.get("cache_read_input_tokens") or 0)
+                                )
+                                if cand_tok > 0:
+                                    approx_ctx = cand_tok
+            except OSError:
+                continue
+
+            if turn_cnt <= 0:
+                continue
+
+            norm_root = _normalize_workspace_root(raw_cwd) if raw_cwd else ""
+            if tenant_session:
+                sess_name = tenant_session
+            elif norm_root:
+                repo_base = os.path.basename(norm_root)
+                sess_name = REVERSE_WORKSPACE_ALIASES.get(repo_base, repo_base) or "aim-connect"
+            else:
+                slug = os.path.basename(os.path.dirname(abs_tx)).strip("-")
+                sess_name = slug or "aim-connect"
+
+            tok_display = _format_tok_short(approx_ctx, 200_000) if approx_ctx > 0 else "Claude JSONL"
+            when_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime else "Recorded"
+
+            records.append(
+                {
+                    "id": str(sess_uuid),
+                    "session": sess_name,
+                    "vessel": "CLAUDE",
+                    "title": first_prompt or f"{sess_name} (Claude Code session)",
+                    "turns": turn_cnt,
+                    "tokens": tok_display,
+                    "compaction_count": 0,
+                    "seal": "BLACKBOX SEALED",
+                    "when": when_str,
+                    "mtime_epoch": mtime,
+                    "sort_key": f"{mtime:020.6f}",
+                    "log_path": abs_tx,
+                    "workspace_root": norm_root,
+                    "is_live_process": False,
+                }
+            )
+    return records
 
 
 def _scan_grok_session_records(seen_paths: set[str]) -> list[dict]:
@@ -1348,8 +1605,9 @@ def _collect_project_history_records() -> list[dict]:
         except Exception as exc:
             logger.debug(f"History DB scan skipped: {exc}")
 
-    # Scan live & persisted Grok CLI and OpenCode SQLite sessions (#301, #303)
+    # Scan live & persisted Grok CLI, Claude Code, and OpenCode SQLite sessions (#301, #303, #348)
     raw_records.extend(_scan_grok_session_records(seen_paths))
+    raw_records.extend(_scan_claude_session_records(seen_paths))
     raw_records.extend(_scan_opencode_session_records())
 
     # Scan additional vault / forensics JSONL transcripts (Grok, OpenCode, Codex, sealed vaults)
@@ -1599,10 +1857,10 @@ def _format_concise_tool_pill(tc: dict) -> str:
 
 
 def _detect_active_session_pane_hint(session_name: str) -> tuple[str | None, str]:
-    """Return (preferred_vessel_or_None, normalized_pane_cwd) from the live tmux pane (#301)."""
+    """Return (preferred_vessel_or_None, normalized_pane_cwd) from the live tmux pane (#301, #348)."""
     try:
         res = subprocess.run(
-            ["tmux", "list-panes", "-t", session_name, "-F", "#{pane_active}\t#{pane_current_command}\t#{pane_current_path}"],
+            ["tmux", "list-panes", "-t", session_name, "-F", "#{pane_active}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}"],
             capture_output=True,
             text=True,
         )
@@ -1613,25 +1871,23 @@ def _detect_active_session_pane_hint(session_name: str) -> tuple[str | None, str
 
     chosen_cmd = ""
     chosen_cwd = ""
+    chosen_pid: int | None = None
     for ln in res.stdout.splitlines():
         parts = ln.split("\t")
-        if len(parts) != 3:
+        if len(parts) < 3:
             continue
-        is_act, cmd, cwd = parts
+        is_act, cmd, cwd = parts[:3]
+        pid_raw = parts[3].strip() if len(parts) >= 4 else ""
         if is_act == "1" or not chosen_cmd:
             chosen_cmd = cmd.strip().lower()
             chosen_cwd = _normalize_workspace_root(cwd.strip()) if cwd.strip() else ""
+            chosen_pid = int(pid_raw) if pid_raw.isdigit() else None
             if is_act == "1":
                 break
 
-    if "grok" in chosen_cmd:
-        return "GROK", chosen_cwd
-    if "opencode" in chosen_cmd:
-        return "OC", chosen_cwd
-    if "codex" in chosen_cmd:
-        return "CDX", chosen_cwd
-    if "agy" in chosen_cmd or "antigravity" in chosen_cmd:
-        return "AGY", chosen_cwd
+    detected = _detect_harness_from_pane_process(chosen_cmd, pane_pid=chosen_pid)
+    if detected and detected in VESSEL_BADGE_BY_ID:
+        return VESSEL_BADGE_BY_ID[detected], chosen_cwd
     return None, chosen_cwd
 
 
@@ -1718,7 +1974,7 @@ def get_session_live_turns(session_name: str, limit: int = Query(24)):
                             if len(prev["tools"]) > 16:
                                 prev["tools"] = prev["tools"][-16:]
                     if body:
-                        if vessel in ("GROK", "OC") and prev["body"] and body not in prev["body"]:
+                        if vessel in ("GROK", "OC", "CLAUDE") and prev["body"] and body not in prev["body"]:
                             prev["body"] = f"{prev['body']}\n\n{body}"[:MAX_TRANSCRIPT_TURN_CHARS]
                         else:
                             prev["body"] = body
@@ -1829,17 +2085,27 @@ _BUILTIN_SLASH_COMMANDS: dict[str, list[dict[str, str]]] = {
         {"cmd": "/status", "description": "Inspect session status"},
         {"cmd": "/clear", "description": "Clear conversation"},
     ],
+    "claude": [
+        {"cmd": "/clear", "description": "Clear conversation history"},
+        {"cmd": "/compact", "description": "Compact conversation context"},
+        {"cmd": "/cost", "description": "Show token usage & session cost"},
+        {"cmd": "/doctor", "description": "Check Claude Code installation health"},
+        {"cmd": "/init", "description": "Initialize CLAUDE.md project guide"},
+        {"cmd": "/memory", "description": "Edit Claude memory files"},
+        {"cmd": "/model", "description": "Switch active Claude model"},
+        {"cmd": "/resume", "description": "Resume a saved Claude Code conversation"},
+        {"cmd": "/review", "description": "Review workspace changes"},
+        {"cmd": "/status", "description": "Inspect Claude Code account & status"},
+        {"cmd": "/help", "description": "Show Claude Code slash commands"},
+    ],
 }
 
 
 def _detect_session_vessel(session_name: str, explicit_vessel: str = "") -> str:
     clean_v = (explicit_vessel or "").strip().lower()
-    if clean_v == "oc":
-        return "opencode"
-    if clean_v == "cdx":
-        return "codex"
-    if clean_v in _BUILTIN_SLASH_COMMANDS:
-        return clean_v
+    mapped = HARNESS_ID_BY_ALIAS.get(clean_v, clean_v)
+    if mapped in _BUILTIN_SLASH_COMMANDS:
+        return mapped
     try:
         panes = subprocess.run(
             ["tmux", "list-panes", "-t", session_name, "-F", "#{pane_active}\t#{pane_current_command}"],
@@ -1885,6 +2151,7 @@ def _skill_dirs_for_vessel(vessel: str, cwd_path: str = "") -> list[str]:
         "opencode": (".opencode/skills", ".agents/skills"),
         "grok": (".grok/skills", ".agents/skills"),
         "codex": (".codex/skills", ".agents/skills"),
+        "claude": (".claude/skills", ".agents/skills"),
         "agy": (".gemini/skills", ".agents/skills"),
     }
     if cwd_path and os.path.isdir(cwd_path):
@@ -1902,6 +2169,10 @@ def _skill_dirs_for_vessel(vessel: str, cwd_path: str = "") -> list[str]:
         dirs.append(os.path.join(HOME_DIR, ".agents", "skills"))
     elif v == "codex":
         dirs.append(os.path.join(HOME_DIR, ".codex", "skills"))
+        dirs.append(os.path.join(HOME_DIR, ".agents", "skills"))
+    elif v == "claude":
+        claude_home = os.environ.get("AIM_CLAUDE_HOME", os.path.join(HOME_DIR, ".claude")).strip()
+        dirs.append(os.path.join(claude_home, "skills"))
         dirs.append(os.path.join(HOME_DIR, ".agents", "skills"))
     else:
         dirs.append(os.path.join(HOME_DIR, ".gemini", "antigravity-cli", "skills"))

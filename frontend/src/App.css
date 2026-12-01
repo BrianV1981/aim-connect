@@ -2032,6 +2032,16 @@ svg.lucide {
   border-color: rgba(16, 185, 129, 0.35);
 }
 
+.fleet-vessel-badge.vessel-claude {
+  color: #fb923c;
+  border-color: rgba(251, 146, 60, 0.38);
+}
+
+.fleet-vessel-badge.vessel-codex {
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
 .fleet-vessel-badge.vessel-service {
   color: #34d399;
   border-color: rgba(16, 185, 129, 0.45);

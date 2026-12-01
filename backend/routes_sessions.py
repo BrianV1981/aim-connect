@@ -19,7 +19,16 @@ from main import (
     ENABLE_E2EE, E2EE_SECRET, HOME_DIR, get_frontend_build_id,
 )
 from ws_handler import is_single_slash_command, pane_still_holds_slash_command
+import pane_sessions
 import tmux_workspace_manager as twm
+from harness_registry import (
+    HARNESS_SPECS,
+    INTERPRETER_BINARIES,
+    PRIMARY_CHAT_VESSELS,
+    claude_project_slug,
+    detect_harness_from_argv,
+    detect_harness_from_command,
+)
 import asyncio
 
 router = APIRouter()
@@ -436,32 +445,66 @@ def _pick_preview_line(lines: list[str]) -> str:
     return ""
 
 
-def parse_pane_telemetry(pane_text: str, command: str = "", session_name: str = "") -> dict:
+def _detect_harness_from_pane_process(
+    command: str,
+    pane_pid: int | None = None,
+    argv: list[str] | tuple[str, ...] | None = None,
+) -> str | None:
+    """Resolve an AI CLI harness from command name, explicit argv, or /proc/<pane_pid> subtree (#348)."""
+    direct = detect_harness_from_command(command)
+    if direct:
+        return direct
+    if argv:
+        from_argv = detect_harness_from_argv(argv)
+        if from_argv:
+            return from_argv
+    if pane_pid and pane_pid > 0:
+        self_argv = pane_sessions._read_argv(pane_pid)
+        if self_argv:
+            from_self = detect_harness_from_argv(self_argv)
+            if from_self:
+                return from_self
+        child_harness, _ = pane_sessions._agent_process(pane_pid)
+        if child_harness:
+            return child_harness
+    return None
+
+
+def parse_pane_telemetry(
+    pane_text: str,
+    command: str = "",
+    session_name: str = "",
+    pane_pid: int | None = None,
+    argv: list[str] | tuple[str, ...] | None = None,
+) -> dict:
     """Parse captured tmux pane text and command into vessel, status, and 30%-Rule telemetry."""
     clean_text = ANSI_ESCAPE_RE.sub("", pane_text or "")
     lines = [ln.strip() for ln in clean_text.splitlines() if ln.strip()]
     tail_text = "\n".join(lines[-12:]) if lines else ""
-    cmd_lower = (command or "").lower()
-    sess_lower = (session_name or "").lower()
+    cmd_lower = (command or "").strip().lower()
+    sess_lower = (session_name or "").strip().lower()
 
-    # 1. Detect vessel — check authoritative pane_current_command FIRST before screen text (#303)
-    if "agy" in cmd_lower or "antigravity" in cmd_lower:
-        vessel = "agy"
-    elif "grok" in cmd_lower:
-        vessel = "grok"
-    elif "opencode" in cmd_lower:
-        vessel = "opencode"
-    elif "codex" in cmd_lower:
-        vessel = "codex"
-    elif cmd_lower in ("uvicorn", "python3", "python", "cloudflared", "npm") or sess_lower == "aim-connect-workspace":
+    # 1. Detect vessel — check authoritative pane_current_command & /proc argv FIRST (#303, #348)
+    proc_harness = (
+        None
+        if sess_lower == "aim-connect-workspace"
+        else _detect_harness_from_pane_process(cmd_lower, pane_pid=pane_pid, argv=argv)
+    )
+    if sess_lower == "aim-connect-workspace":
         vessel = "service"
+    elif proc_harness:
+        vessel = proc_harness
+    elif cmd_lower in ("uvicorn", "cloudflared", "npm"):
+        vessel = "service"
+    elif any(m in clean_text for m in HARNESS_SPECS["claude"].screen_markers):
+        vessel = "claude"
     elif "OpenCode" in clean_text or "ctrl+p commands" in tail_text or OPENCODE_TOKENS_RE.search(tail_text) or "opencode" in sess_lower:
         vessel = "opencode"
     elif "Grok CLI" in clean_text or "Grok 4" in tail_text or "xAI" in clean_text:
         vessel = "grok"
     elif "Gemini " in clean_text or "Ctrl+P commands" in clean_text or AGY_TOKENS_RE.search(clean_text):
         vessel = "agy"
-    elif cmd_lower == "node":
+    elif cmd_lower in INTERPRETER_BINARIES or cmd_lower in ("python3", "python"):
         vessel = "service"
     else:
         vessel = "shell"
@@ -490,7 +533,8 @@ def parse_pane_telemetry(pane_text: str, command: str = "", session_name: str = 
 
     # 3. Parse token usage & context saturation
     tokens_used = 0
-    tokens_limit = 1_000_000 if vessel == "agy" else 200_000
+    spec_limit = HARNESS_SPECS[vessel].context_limit if vessel in HARNESS_SPECS else 200_000
+    tokens_limit = spec_limit
     explicit_pct: float | None = None
 
     agy_matches = list(AGY_TOKENS_RE.finditer(clean_text))
@@ -684,6 +728,63 @@ def _read_transcript_telemetry(transcript_path: str, tail_bytes: int = 131072) -
         return total_in, compaction_count
     except OSError:
         return 0, 0
+
+
+def _read_claude_latest_tokens(cwd_path: str) -> int:
+    """Return latest Anthropic input+cache context tokens from ~/.claude/projects/<slug>/*.jsonl (#348)."""
+    if not cwd_path:
+        return 0
+    claude_home = os.environ.get("AIM_CLAUDE_HOME", "").strip() or os.path.join(HOME_DIR, ".claude")
+    proj_dir = os.path.join(claude_home, "projects", claude_project_slug(cwd_path))
+    if not os.path.isdir(proj_dir):
+        return 0
+    try:
+        candidates = [
+            os.path.join(proj_dir, fn)
+            for fn in os.listdir(proj_dir)
+            if fn.endswith(".jsonl") and not fn.startswith("agent-")
+        ]
+    except OSError:
+        return 0
+    if not candidates:
+        return 0
+    candidates.sort(key=lambda p: os.path.getmtime(p) if os.path.isfile(p) else 0.0, reverse=True)
+    target_path = candidates[0]
+    try:
+        st = os.stat(target_path)
+        cached = _TRANSCRIPT_STAT_CACHE.get(target_path)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+        with open(target_path, "rb") as fh:
+            if st.st_size > 131072:
+                fh.seek(st.st_size - 131072)
+            raw_tail = fh.read().decode("utf-8", errors="replace")
+        total_in = 0
+        for line in reversed(raw_tail.splitlines()):
+            line = line.strip()
+            if not line or '"assistant"' not in line or '"usage"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            msg = obj.get("message") if isinstance(obj, dict) else None
+            usage = msg.get("usage") if isinstance(msg, dict) else None
+            if isinstance(usage, dict):
+                cand = (
+                    int(usage.get("input_tokens") or 0)
+                    + int(usage.get("cache_creation_input_tokens") or 0)
+                    + int(usage.get("cache_read_input_tokens") or 0)
+                )
+                if cand > 0:
+                    total_in = cand
+                    break
+        if len(_TRANSCRIPT_STAT_CACHE) > 256:
+            _TRANSCRIPT_STAT_CACHE.clear()
+        _TRANSCRIPT_STAT_CACHE[target_path] = (st.st_mtime_ns, st.st_size, total_in, 0)
+        return total_in
+    except OSError:
+        return 0
 
 
 def _read_transcript_tail_tokens(transcript_path: str, tail_bytes: int = 131072) -> int:
@@ -984,7 +1085,13 @@ def collect_fleet_telemetry(allowed_sessions: list[str]) -> tuple[list[dict], li
                 text=True,
             )
             pane_text = cap.stdout if cap.returncode == 0 else ""
-            telemetry = parse_pane_telemetry(pane_text, command=cmd, session_name=sess_name)
+            pane_pid_int = int(pid_str) if pid_str.isdigit() else None
+            telemetry = parse_pane_telemetry(
+                pane_text,
+                command=cmd,
+                session_name=sess_name,
+                pane_pid=pane_pid_int,
+            )
             if is_real_subprocess and win_activity:
                 if target in _PANE_TELEMETRY_CACHE:
                     _PANE_TELEMETRY_CACHE.pop(target, None)
@@ -1029,6 +1136,18 @@ def collect_fleet_telemetry(allowed_sessions: list[str]) -> tuple[list[dict], li
                 vessel="agy",
                 compaction_count=compaction_count,
             )
+        elif telemetry["vessel"] == "claude" and telemetry["tokens_used"] <= 0:
+            telemetry["compaction_count"] = 0
+            claude_in = _read_claude_latest_tokens(path) or _read_claude_latest_tokens(norm_root)
+            if claude_in > 0:
+                telemetry["tokens_used"] = claude_in
+                telemetry["tokens_limit"] = 200_000
+                telemetry["context_pct"] = round((claude_in / 200_000) * 100.0, 1)
+                telemetry["tier"] = compute_30pct_rule_tier(
+                    telemetry["context_pct"],
+                    vessel="claude",
+                    compaction_count=0,
+                )
         else:
             telemetry["compaction_count"] = 0
 
@@ -1087,7 +1206,7 @@ def collect_fleet_telemetry(allowed_sessions: list[str]) -> tuple[list[dict], li
         # Prefer an AI vessel pane or THINKING pane as the primary summary for the session
         primary = sess_panes[0]
         for p in sess_panes:
-            if p["vessel"] in ("agy", "grok", "opencode", "codex"):
+            if p["vessel"] in PRIMARY_CHAT_VESSELS:
                 primary = p
                 break
         any_thinking = any(p["status"] == "THINKING" for p in sess_panes)

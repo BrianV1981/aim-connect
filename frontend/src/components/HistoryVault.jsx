@@ -282,8 +282,8 @@ export default function HistoryVault({
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
         />
-        <div style={{ display: 'flex', gap: '4px' }}>
-          {['ALL', 'AGY', 'GROK', 'OC', 'CDX'].map((v) => (
+        <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+          {['ALL', 'AGY', 'CLAUDE', 'GROK', 'OC', 'CDX'].map((v) => (
             <button
               key={v}
               type="button"

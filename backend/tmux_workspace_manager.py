@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path
 
 import pane_sessions
+from harness_registry import LAUNCHABLE_AGENTS
 
 RESUME_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "aim_pane_resume.py"
 SUPERVISED_SYSTEMD_UNITS = (
@@ -36,19 +37,12 @@ RESURRECT_INSTALL_HINT = (
 )
 
 KNOWN_AI_AGENTS = (
-    "agy",
-    "aider",
-    "claude",
-    "grok",
+    *LAUNCHABLE_AGENTS,
     "gpt",
     "agent",
-    "opencode",
-    "gemini",
-    "codex",
     "antigravity",
+    "claude-code",
 )
-
-LAUNCHABLE_AGENTS = ("agy", "grok", "opencode", "codex", "claude", "gemini", "aider")
 
 IDLE_SHELLS = ("bash", "-bash", "zsh", "-zsh", "sh", "-sh", "fish", "-fish")
 
@@ -453,7 +447,7 @@ def resolve_agent_binary(cmd_or_hint: str | None = None, home_dir: str | None = 
         return pref_agent
 
     base_home = home_dir or os.path.expanduser("~")
-    for candidate in ("agy", "grok", "opencode", "codex"):
+    for candidate in ("agy", "claude", "grok", "opencode", "codex"):
         if shutil.which(candidate) or os.path.isfile(os.path.join(base_home, ".local", "bin", candidate)):
             return candidate
     return "agy"
