@@ -89,9 +89,10 @@ def test_dsml_fallback_parser_and_email_markdown_content_alias(tmp_path, monkeyp
     assert "Emailed report" in ui_meta["summary"]
 
 
-def test_live_schema_injection_and_120k_handoff_budget_with_telemetry(tmp_path):
-    assert rja.DEFAULT_HANDOFF_CHAR_BUDGET == 120_000
-    assert rja.DEFAULT_HANDOFF_MAX_MESSAGES == 48
+def test_live_schema_injection_and_1m_handoff_budget_with_telemetry(tmp_path):
+    assert rja.DEFAULT_MODEL_CONTEXT_WINDOW == 1_000_000
+    assert rja.DEFAULT_HANDOFF_WARN_TOKENS == 300_000
+    assert rja.DEFAULT_HANDOFF_CLIFF_TOKENS == 500_000
 
     ws = tmp_path / "agent-op_hosp"
     (ws / "shared_database").mkdir(parents=True)
@@ -133,4 +134,5 @@ def test_live_schema_injection_and_120k_handoff_budget_with_telemetry(tmp_path):
     assert tel["gen_number"] == 1
     assert tel["turn_count"] == 6
     assert tel["char_count"] == 48000
-    assert tel["tokens_est"] == 12000
+    assert tel["cumulative_tokens_billed"] == 12000
+    assert tel["context_window_tokens"] == 1_000_000

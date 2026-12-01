@@ -306,8 +306,11 @@ def _detect_workspace_pipeline(ws_dir: Path) -> str:
     return "commercial"
 
 
-DEFAULT_HANDOFF_CHAR_BUDGET = 120_000
-DEFAULT_HANDOFF_MAX_MESSAGES = 48
+DEFAULT_MODEL_CONTEXT_WINDOW = 1_000_000
+DEFAULT_HANDOFF_WARN_TOKENS = 300_000
+DEFAULT_HANDOFF_CLIFF_TOKENS = 500_000
+DEFAULT_HANDOFF_CHAR_BUDGET = 2_000_000
+DEFAULT_HANDOFF_MAX_MESSAGES = 10_000
 
 _DSML_BLOCK_RE = re.compile(
     r"<\s*[｜|]+\s*DSML\s*[｜|]+\s*(?:function_)?calls\s*>(.*?)(?:<\s*/\s*[｜|]+\s*DSML\s*[｜|]+\s*(?:function_)?calls\s*>|$)",
@@ -364,6 +367,27 @@ def _extract_dsml_tool_calls(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
         return txt, []
     cleaned = _DSML_BLOCK_RE.sub("", txt).strip()
     return cleaned, extracted
+
+
+def _get_context_window_tokens() -> int:
+    try:
+        return max(4_000, int(os.environ.get("AIM_JOSHUA_CONTEXT_WINDOW_TOKENS", str(DEFAULT_MODEL_CONTEXT_WINDOW))))
+    except ValueError:
+        return DEFAULT_MODEL_CONTEXT_WINDOW
+
+
+def _get_handoff_warn_tokens() -> int:
+    try:
+        return max(500, int(os.environ.get("AIM_JOSHUA_HANDOFF_WARN_TOKENS", str(DEFAULT_HANDOFF_WARN_TOKENS))))
+    except ValueError:
+        return DEFAULT_HANDOFF_WARN_TOKENS
+
+
+def _get_handoff_cliff_tokens() -> int:
+    try:
+        return max(1_000, int(os.environ.get("AIM_JOSHUA_HANDOFF_CLIFF_TOKENS", str(DEFAULT_HANDOFF_CLIFF_TOKENS))))
+    except ValueError:
+        return DEFAULT_HANDOFF_CLIFF_TOKENS
 
 
 def _get_handoff_char_budget() -> int:
@@ -505,6 +529,8 @@ def _open_conversations_db(ws_dir: Path) -> sqlite3.Connection:
         ("tokens_est", "INTEGER NOT NULL DEFAULT 0"),
         ("char_count", "INTEGER NOT NULL DEFAULT 0"),
         ("handoff_summary", "TEXT NOT NULL DEFAULT ''"),
+        ("last_prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("handoff_armed", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if col_def[0] not in t_cols:
             conn.execute(f"ALTER TABLE threads ADD COLUMN {col_def[0]} {col_def[1]}")
@@ -1597,6 +1623,35 @@ JOSHUA_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "prepare_baton_handoff",
+            "description": "Author a rich, structured generation handoff packet for the incoming generation (`GEN #(N+1)`) when context crosses the 30% warning mark (or on `/handoff`). Call this during the graceful handoff turn alongside your normal answer to the subscriber.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "active_objectives": {
+                        "type": "string",
+                        "description": "Current subscriber goals, active search criteria, and strategic focus.",
+                    },
+                    "shortlisted_accounts": {
+                        "type": "string",
+                        "description": "Concrete businesses, addresses, phones, seat counts, and principal names identified so far.",
+                    },
+                    "insights_and_traps": {
+                        "type": "string",
+                        "description": "Key territory findings, sales doctrines, data quirks, or commissary/virtual-office traps to avoid.",
+                    },
+                    "next_steps": {
+                        "type": "string",
+                        "description": "Exact pending options or actions offered to the subscriber so GEN #(N+1) can execute immediately.",
+                    },
+                },
+                "required": ["active_objectives", "next_steps"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "web_recon",
             "description": "Search the public web or fetch a public business/municipal URL to verify phones, emails, and decision-maker titles.",
             "parameters": {
@@ -2059,6 +2114,21 @@ async def dispatch_joshua_tool(
             "summary": f"Searched memory-wiki ({len(matches)} note(s) matched)",
         }
 
+    if tool_name == "prepare_baton_handoff":
+        payload = {
+            "active_objectives": str(args.get("active_objectives") or "").strip()[:4000],
+            "shortlisted_accounts": str(args.get("shortlisted_accounts") or "").strip()[:6000],
+            "insights_and_traps": str(args.get("insights_and_traps") or "").strip()[:4000],
+            "next_steps": str(args.get("next_steps") or "").strip()[:3000],
+            "prepared_at": time.time(),
+        }
+        staged_path = ws_dir / ".pending_baton_handoff.json"
+        staged_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return json.dumps({"ok": True, "staged": True}), {
+            "tool": tool_name,
+            "summary": "Prepared structured baton handoff for next generation",
+        }
+
     if tool_name == "update_memory_wiki":
         raw_slug = str(args.get("page_slug") or "territory-notes").strip().lower()
         safe_slug = re.sub(r"[^a-z0-9_-]+", "-", raw_slug).strip("-")[:60] or "territory-notes"
@@ -2341,13 +2411,16 @@ def _get_generation_telemetry_list(
     operator_id: str,
     seat_email: str,
 ) -> list[dict[str, Any]]:
-    """Expose exact recorded generation char/token/turn telemetry to J.O.S.H.U.A. (#341)."""
-    budget = max(1, _get_handoff_char_budget())
+    """Expose exact recorded generation char/token/turn telemetry against the 1M window to J.O.S.H.U.A. (#341, #342)."""
+    ctx_window = max(1, _get_context_window_tokens())
+    warn_tokens = _get_handoff_warn_tokens()
+    cliff_tokens = _get_handoff_cliff_tokens()
     conn = _open_conversations_db(ws_dir)
     try:
         rows = conn.execute(
             """
-            SELECT thread_id, gen_number, title, status, message_count, char_count, tokens_est, created_at, updated_at, sealed_at
+            SELECT thread_id, gen_number, title, status, message_count, char_count, tokens_est,
+                   last_prompt_tokens, handoff_armed
             FROM threads
             WHERE operator_id = ? AND seat_email = ?
             ORDER BY gen_number ASC, created_at ASC
@@ -2358,7 +2431,9 @@ def _get_generation_telemetry_list(
         for r in rows:
             mc = int(r["message_count"] or 0)
             cc = int(r["char_count"] or 0)
+            lpt = int(r["last_prompt_tokens"] or 0)
             te = int(r["tokens_est"] or (cc // 4))
+            live_ctx = lpt if lpt > 0 else (cc // 4)
             out.append(
                 {
                     "gen_number": int(r["gen_number"] or 1),
@@ -2367,9 +2442,13 @@ def _get_generation_telemetry_list(
                     "turn_count": (mc + 1) // 2 if mc > 0 else 0,
                     "message_count": mc,
                     "char_count": cc,
-                    "tokens_est": te,
-                    "handoff_budget_chars": budget,
-                    "context_pct_of_handoff_budget": round(min(100.0, (cc / budget) * 100.0), 1),
+                    "last_prompt_tokens": lpt,
+                    "cumulative_tokens_billed": te,
+                    "context_window_tokens": ctx_window,
+                    "warn_threshold_tokens": warn_tokens,
+                    "cliff_threshold_tokens": cliff_tokens,
+                    "context_pct_of_1m_window": round(min(100.0, (live_ctx / ctx_window) * 100.0), 2),
+                    "handoff_armed_for_next_turn": bool(int(r["handoff_armed"] or 0)),
                 }
             )
         return out
@@ -2417,7 +2496,15 @@ def _get_live_safe_schema_summary(ws_dir: Path) -> str:
     return "\n".join(lines)
 
 
-def _build_joshua_system_prompt(ws_dir: Path, seat_email: str, operator_id: str) -> str:
+def _build_joshua_system_prompt(
+    ws_dir: Path,
+    seat_email: str,
+    operator_id: str,
+    *,
+    handoff_armed: bool = False,
+    gen_number: int = 1,
+    last_prompt_tokens: int = 0,
+) -> str:
     pipeline_type = _detect_workspace_pipeline(ws_dir)
     agents_md_path = ws_dir / "AGENTS.md"
     if agents_md_path.is_file():
@@ -2433,7 +2520,7 @@ def _build_joshua_system_prompt(ws_dir: Path, seat_email: str, operator_id: str)
 
     handoff_file = ws_dir / "HANDOFF.md"
     handoff_excerpt = (
-        handoff_file.read_text(encoding="utf-8", errors="ignore").strip()[:4500]
+        handoff_file.read_text(encoding="utf-8", errors="ignore").strip()[:8000]
         if handoff_file.is_file()
         else ""
     )
@@ -2442,15 +2529,27 @@ def _build_joshua_system_prompt(ws_dir: Path, seat_email: str, operator_id: str)
     wiki_excerpt = wiki_idx.read_text(encoding="utf-8", errors="ignore")[:1800] if wiki_idx.is_file() else ""
     live_schema = _get_live_safe_schema_summary(ws_dir)
 
+    graceful_warning_banner = ""
+    if handoff_armed:
+        graceful_warning_banner = (
+            "\n## ⚠️ GRACEFUL BATON HANDOFF ARMED (≥30% OF 1M CONTEXT — ROTATING AFTER THIS TURN)\n"
+            f"- Current Generation `GEN #{gen_number}` reached `{last_prompt_tokens:,}` prompt tokens (≥30% warning mark) and will automatically hand off to `GEN #{gen_number + 1}` immediately after this turn concludes.\n"
+            "- **MANDATORY GRACEFUL EXECUTION (DO NOT LEAVE THE OPERATOR HANGING):**\n"
+            "  1. Answer the Operator's current message completely, thoroughly, and naturally.\n"
+            f"  2. During this turn, call `prepare_baton_handoff` to write a comprehensive handoff packet for `GEN #{gen_number + 1}` (active objectives, shortlisted target accounts with phones/addresses, discovered insights/trap lists, and exact pending next steps).\n"
+            f"  3. Note that `GEN #{gen_number + 1}` will also automatically receive the full verbatim text of your final reply and the Operator's message from this turn for immediate continuity.\n"
+        )
+
     return (
         f"{persona}\n\n"
-        "## NATIVE ENGINE EXECUTION RULES (OPTION 1A · SINGLE-STREAM BATON RELAY)\n"
-        f"- Authenticated Subscriber Email: `{seat_email}` (Workspace ID: `{operator_id}`, Edition: `{pipeline_type}`).\n"
-        "- Use your native function-calling tools (`search_leads`, `query_leads_sql`, `get_daily_dossier`, `describe_workspace_data`, `read_rep_profile`, `save_rep_profile`, `search_memory_wiki`, `search_conversation_history`, `update_memory_wiki`, `web_recon`, `export_lead_table`, `email_lead_report`, `create_ticket`, `list_tickets`, `get_ticket`, `reply_ticket`, `edit_ticket_comment`, `close_ticket`) directly instead of writing shell commands or XML tags.\n"
-        "- You operate as ONE continuous lifelong agent across numbered Baton-Pass Generations (`GEN 1 -> GEN 2 -> ...`). Whenever the user references an earlier topic not in your active turns (or asks for generation token/char sizes), call `search_conversation_history` (which includes `generation_telemetry`) to recall prior generations with zero amnesia.\n"
+        "## NATIVE ENGINE EXECUTION RULES (OPTION 1A · 1M-WINDOW SINGLE-STREAM BATON RELAY)\n"
+        f"- Authenticated Subscriber Email: `{seat_email}` (Workspace ID: `{operator_id}`, Edition: `{pipeline_type}`, Active Generation: `GEN #{gen_number}`).\n"
+        "- Use your native function-calling tools (`search_leads`, `query_leads_sql`, `get_daily_dossier`, `describe_workspace_data`, `read_rep_profile`, `save_rep_profile`, `search_memory_wiki`, `search_conversation_history`, `update_memory_wiki`, `prepare_baton_handoff`, `web_recon`, `export_lead_table`, `email_lead_report`, `create_ticket`, `list_tickets`, `get_ticket`, `reply_ticket`, `edit_ticket_comment`, `close_ticket`) directly instead of writing shell commands or XML tags.\n"
+        "- Context Window Policy (`1,000,000` tokens): At **30% (`300k` tokens)** a graceful next-turn handoff warning arms (`prepare_baton_handoff`), and **50% (`500k` tokens)** is the hard cliff. Whenever the user references an earlier topic not in your active turns (or asks for generation token/char sizes), call `search_conversation_history` (which includes `generation_telemetry`) to recall prior generations with zero amnesia.\n"
         "- Never expose internal pipeline architecture, scraper names, or raw internal column names; present clean business names, addresses, decision-makers, phones, emails, capacities/seats, and tailored outreach angles.\n"
         "- Whenever the user tells you what they sell, their company name, target counties/ZIPs, or pitch rules, call `save_rep_profile` (and `update_memory_wiki` for detailed notes) so you remember across every future generation.\n"
         "- Always end your final response with a plain conversational English `🔊 <1-2 sentence spoken summary>` line (no markdown symbols, file paths, or code inside the `🔊` line).\n"
+        + graceful_warning_banner
         + (f"\n## LIVE SQLITE SCHEMA IN ./shared_database/joshua.db\n{live_schema}\n" if live_schema else "")
         + (f"\n## SAVED REP PROFILE\n{prof_md}\n" if prof_md else "")
         + (f"\n## ACTIVE BATON HANDOFF (PRIOR GENERATION STATE)\n{handoff_excerpt}\n" if handoff_excerpt else "")
@@ -2504,7 +2603,7 @@ async def _call_openai_chat(
             "Content-Type": "application/json",
         },
         json=body,
-        timeout=75.0,
+        timeout=180.0,
     )
     if resp.status_code >= 400:
         logger.warning("JOSHUA LLM upstream returned HTTP %s", resp.status_code)
@@ -2591,10 +2690,12 @@ def _format_gen_meta(row_dict: dict[str, Any], max_gen_num: int) -> dict[str, An
     status = str(row_dict.get("status") or "ACTIVE").upper()
     msg_cnt = int(row_dict.get("message_count") or 0)
     char_cnt = int(row_dict.get("char_count") or 0)
+    last_pt = int(row_dict.get("last_prompt_tokens") or 0)
+    ctx_window = _get_context_window_tokens()
     char_budget = _get_handoff_char_budget()
     msg_budget = _get_handoff_max_messages()
-    pct_chars = int(min(100, round((char_cnt / max(1, char_budget)) * 100)))
-    pct_msgs = int(min(100, round((msg_cnt / max(1, msg_budget)) * 100)))
+    live_tokens = last_pt if last_pt > 0 else max(0, char_cnt // 4)
+    pct_ctx = int(min(100, round((live_tokens / max(1, ctx_window)) * 100)))
     is_current = status == "ACTIVE" and gen_num == max_gen_num
     return {
         "thread_id": row_dict["thread_id"],
@@ -2610,11 +2711,13 @@ def _format_gen_meta(row_dict: dict[str, Any], max_gen_num: int) -> dict[str, An
         "sealed_at": float(row_dict.get("sealed_at") or 0),
         "message_count": msg_cnt,
         "turn_count": max(0, msg_cnt // 2),
-        "tokens_est": int(row_dict.get("tokens_est") or max(0, char_cnt // 4)),
+        "tokens_est": int(row_dict.get("tokens_est") or live_tokens),
+        "last_prompt_tokens": last_pt,
+        "handoff_armed": bool(int(row_dict.get("handoff_armed") or 0)),
         "char_count": char_cnt,
         "handoff_budget_chars": char_budget,
         "handoff_max_messages": msg_budget,
-        "context_pct": max(pct_chars, pct_msgs),
+        "context_pct": pct_ctx,
         "last_preview": row_dict.get("last_preview") or "",
         "handoff_summary": row_dict.get("handoff_summary") or "",
     }
@@ -2821,46 +2924,101 @@ async def _execute_auto_baton_handoff(
         stamp = dt.datetime.fromtimestamp(done_ts, tz=dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         next_gen = gen_number + 1
 
+        last_user_full = next(
+            (str(m.get("content") or "").strip() for m in reversed(msgs) if m.get("role") == "user"),
+            "",
+        )
+        last_asst_full = next(
+            (str(m.get("content") or "").strip() for m in reversed(msgs) if m.get("role") == "assistant"),
+            "",
+        )
+
+        # Prefer rich LLM-authored `prepare_baton_handoff` packet if staged during the graceful handoff turn (#342)
+        staged_handoff: dict[str, Any] = {}
+        staged_path = ws_dir / ".pending_baton_handoff.json"
+        if staged_path.is_file():
+            try:
+                staged_handoff = json.loads(staged_path.read_text(encoding="utf-8"))
+                staged_path.unlink(missing_ok=True)
+            except Exception:
+                staged_handoff = {}
+
         compact_summary = (
             f"GEN {gen_number} -> GEN {next_gen} ({len(user_prompts)} turn(s)): "
-            + (" | ".join(user_prompts[-3:]) if user_prompts else "Session checkpointed.")
+            + (
+                re.sub(r"\s+", " ", str(staged_handoff.get("active_objectives") or "")).strip()[:240]
+                if staged_handoff.get("active_objectives")
+                else (" | ".join(user_prompts[-3:]) if user_prompts else "Session checkpointed.")
+            )
         )[:320]
 
-        handoff_lines = [
-            f"# J.O.S.H.U.A. Baton Handoff — GEN #{gen_number} -> GEN #{next_gen}",
-            "",
-            f"> **Updated:** {stamp}",
-            f"> **Subscriber Seat:** `{seat_email}` (`{operator_id}`)",
-            f"> **Sealed Generation:** `GEN #{gen_number}` (`{sealed_tid}`)",
-            "",
-            "## 1. Active Objectives & Recent Operator Requests",
-            *(
-                [f"- {up}" for up in user_prompts[-8:]]
-                if user_prompts
-                else ["- Standing territory readiness."]
-            ),
-            "",
-            "## 2. Key Intelligence & Tool Actions Executed",
-            *(
-                [f"- {tn}" for tn in tool_notes[-10:]]
-                if tool_notes
-                else ["- Direct conversational guidance (use `search_conversation_history` for verbatim details)."]
-            ),
-            "",
-            "## 3. Latest J.O.S.H.U.A. Takeaways",
-            *(
-                [f"- {asum}" for asum in agent_summaries[-6:]]
-                if agent_summaries
-                else ["- Ready for next territory query."]
-            ),
-        ]
+        if staged_handoff.get("active_objectives"):
+            handoff_lines = [
+                f"# J.O.S.H.U.A. Baton Handoff — GEN #{gen_number} -> GEN #{next_gen}",
+                "",
+                f"> **Updated:** {stamp}",
+                f"> **Subscriber Seat:** `{seat_email}` (`{operator_id}`)",
+                f"> **Sealed Generation:** `GEN #{gen_number}` (`{sealed_tid}`)",
+                "",
+                "## 1. Active Objectives & Search Criteria",
+                str(staged_handoff.get("active_objectives") or "").strip(),
+                "",
+                "## 2. Shortlisted Accounts & Contacts",
+                str(staged_handoff.get("shortlisted_accounts") or "- See `memory-wiki/` and final reply below.").strip(),
+                "",
+                "## 3. Territory Insights, Doctrines & Traps",
+                str(staged_handoff.get("insights_and_traps") or "- See `memory-wiki/pages/`.").strip(),
+                "",
+                "## 4. Pending Next Steps Offered to Operator",
+                str(staged_handoff.get("next_steps") or "").strip(),
+            ]
+        else:
+            handoff_lines = [
+                f"# J.O.S.H.U.A. Baton Handoff — GEN #{gen_number} -> GEN #{next_gen}",
+                "",
+                f"> **Updated:** {stamp}",
+                f"> **Subscriber Seat:** `{seat_email}` (`{operator_id}`)",
+                f"> **Sealed Generation:** `GEN #{gen_number}` (`{sealed_tid}`)",
+                "",
+                "## 1. Active Objectives & Recent Operator Requests",
+                *(
+                    [f"- {up}" for up in user_prompts[-8:]]
+                    if user_prompts
+                    else ["- Standing territory readiness."]
+                ),
+                "",
+                "## 2. Key Intelligence & Tool Actions Executed",
+                *(
+                    [f"- {tn}" for tn in tool_notes[-12:]]
+                    if tool_notes
+                    else ["- Direct conversational guidance (use `search_conversation_history` for verbatim details)."]
+                ),
+                "",
+                "## 3. Latest J.O.S.H.U.A. Takeaways",
+                *(
+                    [f"- {asum}" for asum in agent_summaries[-6:]]
+                    if agent_summaries
+                    else ["- Ready for next territory query."]
+                ),
+            ]
+
+        if last_user_full or last_asst_full:
+            handoff_lines.extend(
+                [
+                    "",
+                    f"## 5. Final Verbatim Exchange of GEN #{gen_number} (Immediate Awareness)",
+                    f"**Operator's Last Message:**\n{last_user_full[:2000]}",
+                    "",
+                    f"**J.O.S.H.U.A.'s Full Last Reply:**\n{last_asst_full[:6000]}",
+                ]
+            )
         if prof_summary:
-            handoff_lines.extend(["", "## 4. Rep Profile Snapshot", prof_summary])
+            handoff_lines.extend(["", "## 6. Rep Profile Snapshot", prof_summary])
         handoff_lines.extend(
             [
                 "",
-                "## 5. Continuity Mandate for Next Generation",
-                f"- Continue seamlessly as `GEN #{next_gen}` with zero repetition.",
+                "## 7. Continuity Mandate for Next Generation",
+                f"- Continue seamlessly as `GEN #{next_gen}` with immediate awareness of the final exchange above and zero repetition.",
                 "- If the user references older turns from `GEN #1`..`GEN #"
                 + f"{gen_number}`, call `search_conversation_history`.",
                 "",
@@ -3316,6 +3474,8 @@ async def joshua_chat_turn(
 
         tid = str(active_row["thread_id"])
         gen_number = int(active_row.get("gen_number") or 1)
+        handoff_armed_at_start = bool(int(active_row.get("handoff_armed") or 0))
+        prior_prompt_tokens = int(active_row.get("last_prompt_tokens") or 0)
         thread_title = str(active_row.get("title") or f"Generation #{gen_number} · Territory Stream")
         if int(active_row.get("message_count") or 0) == 0:
             is_new_thread = True
@@ -3323,19 +3483,57 @@ async def joshua_chat_turn(
                 thread_title = f"GEN {gen_number} · {auto_title}"
                 conn.execute("UPDATE threads SET title = ? WHERE thread_id = ?", (thread_title, tid))
 
+        # Immediate Post-Handoff Awareness Bridge (#342): seed GEN #N with the full verbatim final
+        # user+assistant exchange from sealed GEN #(N-1) so GEN #N has zero cold-start blindness.
+        bridge_history: list[dict[str, str]] = []
+        if gen_number > 1:
+            prev_t = conn.execute(
+                """
+                SELECT thread_id FROM threads
+                WHERE operator_id = ? AND seat_email = ? AND gen_number = ?
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (operator_id, seat_email, gen_number - 1),
+            ).fetchone()
+            if prev_t:
+                prev_msgs = conn.execute(
+                    """
+                    SELECT role, content FROM messages
+                    WHERE thread_id = ?
+                    ORDER BY created_at ASC
+                    """,
+                    (prev_t["thread_id"],),
+                ).fetchall()
+                last_u = next(
+                    (str(r["content"] or "") for r in reversed(prev_msgs) if r["role"] == "user"),
+                    "",
+                )
+                last_a = next(
+                    (str(r["content"] or "") for r in reversed(prev_msgs) if r["role"] == "assistant"),
+                    "",
+                )
+                if last_u and last_a:
+                    bridge_history = [
+                        {"role": "user", "content": last_u},
+                        {"role": "assistant", "content": last_a},
+                    ]
+
+        # Full chronological history of active generation (no legacy 24-message truncation on 1M window)
         prior_rows = conn.execute(
             """
             SELECT role, content FROM messages
             WHERE thread_id = ?
-            ORDER BY created_at DESC
-            LIMIT 24
+            ORDER BY created_at ASC
             """,
             (tid,),
         ).fetchall()
         prior_history = [
-            {"role": "assistant" if r["role"] == "assistant" else "user", "content": r["content"]}
-            for r in reversed(prior_rows)
-            if r["role"] in ("user", "assistant")
+            *bridge_history,
+            *[
+                {"role": "assistant" if r["role"] == "assistant" else "user", "content": r["content"]}
+                for r in prior_rows
+                if r["role"] in ("user", "assistant")
+            ],
         ]
 
         user_msg_id = "msg_" + uuid.uuid4().hex[:16]
@@ -3368,7 +3566,14 @@ async def joshua_chat_turn(
     finally:
         conn.close()
 
-    system_prompt = _build_joshua_system_prompt(ws_dir, seat_email, operator_id)
+    system_prompt = _build_joshua_system_prompt(
+        ws_dir,
+        seat_email,
+        operator_id,
+        handoff_armed=handoff_armed_at_start or force_handoff,
+        gen_number=gen_number,
+        last_prompt_tokens=prior_prompt_tokens,
+    )
     llm_messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
         *prior_history,
@@ -3379,6 +3584,7 @@ async def joshua_chat_turn(
         tool_events: list[dict[str, Any]] = []
         tokens_in = 0
         tokens_out = 0
+        last_round_prompt_tokens = 0
         final_text = ""
 
         yield ("thread", {"thread_id": tid, "title": thread_title, "is_new": is_new_thread})
@@ -3395,8 +3601,12 @@ async def joshua_chat_turn(
                     tools=JOSHUA_TOOLS_SCHEMA,
                 )
                 usage_block = completion.get("usage") or {}
-                tokens_in += int(usage_block.get("prompt_tokens") or 0)
-                tokens_out += int(usage_block.get("completion_tokens") or 0)
+                round_pt = int(usage_block.get("prompt_tokens") or 0)
+                round_ct = int(usage_block.get("completion_tokens") or 0)
+                if round_pt > 0:
+                    last_round_prompt_tokens = round_pt
+                tokens_in += round_pt
+                tokens_out += round_ct
 
                 choices = completion.get("choices") or []
                 if not choices:
@@ -3537,6 +3747,11 @@ async def joshua_chat_turn(
                 content=final_text,
             )
             est_turn_tokens = max(tokens_in + tokens_out, (len(user_text) + len(final_text)) // 4)
+            live_ctx_tokens = (
+                last_round_prompt_tokens + max(0, len(final_text) // 4)
+                if last_round_prompt_tokens > 0
+                else 0
+            )
             conn2.execute(
                 """
                 UPDATE threads
@@ -3544,28 +3759,59 @@ async def joshua_chat_turn(
                     message_count = message_count + 1,
                     char_count = char_count + ?,
                     tokens_est = tokens_est + ?,
+                    last_prompt_tokens = CASE WHEN ? > 0 THEN ? ELSE last_prompt_tokens END,
                     last_preview = ?
                 WHERE thread_id = ?
                 """,
-                (done_ts, len(final_text), est_turn_tokens, spoken[:160], tid),
+                (
+                    done_ts,
+                    len(final_text),
+                    est_turn_tokens,
+                    live_ctx_tokens,
+                    live_ctx_tokens,
+                    spoken[:160],
+                    tid,
+                ),
             )
             conn2.commit()
             t_state = conn2.execute(
-                "SELECT message_count, char_count FROM threads WHERE thread_id = ?",
+                "SELECT message_count, char_count, last_prompt_tokens FROM threads WHERE thread_id = ?",
                 (tid,),
             ).fetchone()
+            effective_prompt_tokens = live_ctx_tokens
             if t_state:
                 updated_msg_cnt = int(t_state["message_count"] or 0)
                 updated_char_cnt = int(t_state["char_count"] or 0)
+                effective_prompt_tokens = int(t_state["last_prompt_tokens"] or (updated_char_cnt // 4))
+
+            warn_tokens = _get_handoff_warn_tokens()
+            cliff_tokens = _get_handoff_cliff_tokens()
+            should_seal_now = (
+                force_handoff
+                or handoff_armed_at_start
+                or effective_prompt_tokens >= cliff_tokens
+                or updated_char_cnt >= _get_handoff_char_budget()
+                or updated_msg_cnt >= _get_handoff_max_messages()
+            )
+            context_warning_meta: dict[str, Any] | None = None
+            if not should_seal_now and effective_prompt_tokens >= warn_tokens:
+                conn2.execute(
+                    "UPDATE threads SET handoff_armed = 1 WHERE thread_id = ?",
+                    (tid,),
+                )
+                conn2.commit()
+                context_warning_meta = {
+                    "armed_for_next_turn": True,
+                    "prompt_tokens": effective_prompt_tokens,
+                    "warn_tokens": warn_tokens,
+                    "cliff_tokens": cliff_tokens,
+                    "context_window_tokens": _get_context_window_tokens(),
+                }
         finally:
             conn2.close()
 
         handoff_meta: dict[str, Any] | None = None
-        if (
-            force_handoff
-            or updated_char_cnt >= _get_handoff_char_budget()
-            or updated_msg_cnt >= _get_handoff_max_messages()
-        ):
+        if should_seal_now:
             handoff_meta = await _execute_auto_baton_handoff(
                 ws_dir=ws_dir,
                 operator_id=operator_id,
@@ -3589,6 +3835,7 @@ async def joshua_chat_turn(
                 "tool_events": tool_events,
                 "model": active_model,
                 "usage": updated_usage,
+                "context_warning": context_warning_meta,
                 "handoff": handoff_meta,
             },
         )
