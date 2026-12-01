@@ -1,23 +1,92 @@
+import base64
 import json
+import logging
 import os
+import time
+from typing import Dict, List, Optional, Tuple
 from webauthn import generate_registration_options, verify_registration_response
 from webauthn import generate_authentication_options, verify_authentication_response
 from webauthn.helpers.structs import RegistrationCredential, AuthenticationCredential, PublicKeyCredentialDescriptor
 from webauthn.helpers.options_to_json import options_to_json
-from typing import Dict, List, Optional
-import base64
 
+logger = logging.getLogger("aim-connect")
 _BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 _AUTH_STATE_DIR = os.path.abspath(os.environ.get("AIM_AUTH_DIR", "").strip() or _BACKEND_DIR)
 if _AUTH_STATE_DIR != _BACKEND_DIR:
     os.makedirs(_AUTH_STATE_DIR, mode=0o700, exist_ok=True)
 WEBAUTHN_DB = os.environ.get("WEBAUTHN_DB", "").strip() or os.path.join(_AUTH_STATE_DIR, "webauthn.json")
 RP_NAME = "AIM Connect"
+CHALLENGE_TTL_S = 60.0
+MAX_PENDING_CHALLENGES = 128
+
+
+def _normalize_b64url(val: str) -> str:
+    return (val or "").strip().replace("+", "-").replace("/", "_").rstrip("=")
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _extract_client_challenge_b64(response_json: dict) -> str:
+    """Extract normalized base64url challenge from WebAuthn response.clientDataJSON (#349)."""
+    if not isinstance(response_json, dict):
+        return ""
+    inner = response_json.get("response")
+    raw_cdj = ""
+    if isinstance(inner, dict):
+        raw_cdj = str(inner.get("clientDataJSON") or "").strip()
+    if not raw_cdj:
+        raw_cdj = str(response_json.get("clientDataJSON") or "").strip()
+    if not raw_cdj:
+        return ""
+    try:
+        norm = _normalize_b64url(raw_cdj)
+        padded = norm + "=" * (-len(norm) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if isinstance(decoded, dict) and isinstance(decoded.get("challenge"), str):
+            return _normalize_b64url(decoded["challenge"])
+    except Exception:
+        return ""
+    return ""
+
 
 class WebAuthnManager:
     def __init__(self):
-        self.challenges = {}
+        # Keyed by (user_name, challenge_b64url) -> (challenge_bytes, issued_at_epoch) (#349)
+        self.challenges: Dict[Tuple[str, str], Tuple[bytes, float]] = {}
         self.load_db()
+
+    def _evict_challenges(self, now: float) -> None:
+        expired = [
+            key for key, (_, issued_at) in list(self.challenges.items())
+            if now - issued_at > CHALLENGE_TTL_S
+        ]
+        for key in expired:
+            self.challenges.pop(key, None)
+        while len(self.challenges) >= MAX_PENDING_CHALLENGES:
+            oldest_key = min(self.challenges.keys(), key=lambda k: self.challenges[k][1])
+            self.challenges.pop(oldest_key, None)
+
+    def _store_challenge(self, user_name: str, challenge_bytes: bytes) -> None:
+        now = time.time()
+        self._evict_challenges(now)
+        chal_b64 = _b64url_encode(challenge_bytes)
+        self.challenges[(user_name, chal_b64)] = (challenge_bytes, now)
+
+    def _consume_challenge(self, user_name: str, response_json: dict) -> Optional[bytes]:
+        now = time.time()
+        self._evict_challenges(now)
+        chal_b64 = _extract_client_challenge_b64(response_json)
+        if not chal_b64:
+            return None
+        entry = self.challenges.pop((user_name, chal_b64), None)
+        if entry is None:
+            return None
+        challenge_bytes, issued_at = entry
+        if now - issued_at > CHALLENGE_TTL_S:
+            return None
+        return challenge_bytes
         
     def load_db(self):
         if os.path.exists(WEBAUTHN_DB):
@@ -52,11 +121,11 @@ class WebAuthnManager:
             user_name=user_name,
             exclude_credentials=exclude_credentials,
         )
-        self.challenges[user_name] = options.challenge
+        self._store_challenge(user_name, options.challenge)
         return json.loads(options_to_json(options))
         
     def verify_registration(self, user_name: str, response_json: dict, rp_id: str, origin: str) -> bool:
-        challenge = self.challenges.get(user_name)
+        challenge = self._consume_challenge(user_name, response_json)
         if not challenge:
             return False
             
@@ -84,7 +153,7 @@ class WebAuthnManager:
             return True
             
         except Exception as e:
-            print(f"WebAuthn registration error: {e}")
+            logger.warning("WebAuthn registration error: %s", e)
             return False
             
     def generate_authentication(self, user_name: str, rp_id: str):
@@ -102,22 +171,20 @@ class WebAuthnManager:
             rp_id=rp_id,
             allow_credentials=allow_credentials,
         )
-        self.challenges[user_name] = options.challenge
+        self._store_challenge(user_name, options.challenge)
         return json.loads(options_to_json(options))
         
     def verify_authentication(self, user_name: str, response_json: dict, rp_id: str, origin: str) -> bool:
-        challenge = self.challenges.get(user_name)
+        challenge = self._consume_challenge(user_name, response_json)
         if not challenge:
             return False
             
         existing_creds = self.get_user_credentials(user_name)
-        
-        credential_id = response_json.get("id", "")
-        
-        def normalize_b64(b64_str):
-            return b64_str.replace("+", "-").replace("/", "_").rstrip("=")
-            
-        stored_cred = next((c for c in existing_creds if normalize_b64(c["id"]) == normalize_b64(credential_id)), None)
+        credential_id = response_json.get("id", "") if isinstance(response_json, dict) else ""
+        stored_cred = next(
+            (c for c in existing_creds if _normalize_b64url(c["id"]) == _normalize_b64url(credential_id)),
+            None,
+        )
         if not stored_cred:
             return False
             
@@ -136,7 +203,7 @@ class WebAuthnManager:
             return True
             
         except Exception as e:
-            print(f"WebAuthn auth error: {e}")
+            logger.warning("WebAuthn auth error: %s", e)
             return False
 
 webauthn_mgr = WebAuthnManager()
