@@ -197,6 +197,12 @@ export default function FileExplorer({
   const workspaceLoadSeqRef = useRef(0);
   const suppressSnapshotEmitRef = useRef(false);
 
+  useEffect(() => {
+    return () => {
+      if (editorRef) editorRef.current = null;
+    };
+  }, [editorRef]);
+
   requestedFileRef.current = requestedFile;
   tabsCountRef.current = tabs.length;
   docsSingleTabModeRef.current = docsSingleTabMode;
@@ -2225,6 +2231,11 @@ export default function FileExplorer({
                   }}
                   onMount={(editor) => {
                     if (editorRef) editorRef.current = editor;
+                    editor.onDidDispose?.(() => {
+                      if (editorRef && editorRef.current === editor) {
+                        editorRef.current = null;
+                      }
+                    });
                   }}
                   options={{
                     minimap: { enabled: !splitMode },

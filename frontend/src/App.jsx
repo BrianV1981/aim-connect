@@ -14,6 +14,14 @@ import DeleteSessionModal from './components/DeleteSessionModal';
 import FleetSidebar from './components/FleetSidebar';
 import { reconcileUnreadSessions } from './fleetFilterUtils';
 import {
+  applyMacroImport,
+  createApiFetchInterceptor,
+  createWsConnectionCoordinator,
+  loadMacroLibraryFromStorage,
+  safeJsonParse,
+  shouldRouteVirtualKeyToEditor,
+} from './clientSecurityUtils';
+import {
   AUTOSCROLL_STORAGE_KEY,
   RAW_TERM_EXIT_SUPPRESS_MS,
   loadAgentStageMode,
@@ -132,10 +140,14 @@ function App() {
   const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState('');
   const [e2eeSecret, setE2eeSecretState] = useState(() => localStorage.getItem('aim-e2ee-secret') || '');
+  const e2eeSecretRef = useRef(e2eeSecret);
+  e2eeSecretRef.current = e2eeSecret;
 
   const setE2eeSecret = (val) => {
-    setE2eeSecretState(val);
-    localStorage.setItem('aim-e2ee-secret', val);
+    const nextVal = val || '';
+    e2eeSecretRef.current = nextVal;
+    setE2eeSecretState(nextVal);
+    localStorage.setItem('aim-e2ee-secret', nextVal);
   };
 
   // Emerald Matrix V4 Theme & Operator Reply Preferences (#256)
@@ -215,7 +227,7 @@ function App() {
   const [waitingSessions, setWaitingSessions] = useState([]);
   const [alertChime, setAlertChime] = useState(() => {
     const val = localStorage.getItem('aim-alert-chime');
-    return val !== null ? JSON.parse(val) : true;
+    return val !== null ? Boolean(safeJsonParse(val, true)) : true;
   });
   const alertChimeRef = useRef(alertChime);
   useEffect(() => {
@@ -255,7 +267,10 @@ function App() {
 
   const [showFleetSidebar, setShowFleetSidebar] = useState(() => {
     const saved = localStorage.getItem('aim-show-fleet');
-    if (saved !== null) return JSON.parse(saved);
+    if (saved !== null) {
+      const fallback = typeof window !== 'undefined' ? window.innerWidth >= 900 : true;
+      return Boolean(safeJsonParse(saved, fallback));
+    }
     return typeof window !== 'undefined' ? window.innerWidth >= 900 : true;
   });
   const prevStatusRef = useRef({});
@@ -500,7 +515,7 @@ function App() {
   const [voiceInterimText, setVoiceInterimText] = useState('');
   const recognitionRef = useRef(null);
   const [voiceAutoRead, setVoiceAutoRead] = useState(() =>
-    JSON.parse(localStorage.getItem('aim-voice-autoread') ?? 'false')
+    Boolean(safeJsonParse(localStorage.getItem('aim-voice-autoread'), false))
   );
   const voiceAutoReadRef = useRef(voiceAutoRead);
   useEffect(() => {
@@ -520,22 +535,22 @@ function App() {
   const ttsAbortRef = useRef(null);
   const lastSpokenSummaryRef = useRef({});
   const [voiceContinuous, setVoiceContinuous] = useState(() =>
-    JSON.parse(localStorage.getItem('aim-voice-continuous') ?? 'true')
+    Boolean(safeJsonParse(localStorage.getItem('aim-voice-continuous'), true))
   );
   const [voiceAutoEnter, setVoiceAutoEnter] = useState(() =>
-    JSON.parse(localStorage.getItem('aim-voice-enter') ?? 'true')
+    Boolean(safeJsonParse(localStorage.getItem('aim-voice-enter'), true))
   );
   const [voiceAutoExecute, setVoiceAutoExecute] = useState(() =>
-    JSON.parse(localStorage.getItem('aim-voice-execute') ?? 'true')
+    Boolean(safeJsonParse(localStorage.getItem('aim-voice-execute'), true))
   );
   const [voiceAutoCapitalize, setVoiceAutoCapitalize] = useState(() =>
-    JSON.parse(localStorage.getItem('aim-voice-autocap') ?? 'true')
+    Boolean(safeJsonParse(localStorage.getItem('aim-voice-autocap'), true))
   );
   const [voiceSlashes, setVoiceSlashes] = useState(() =>
-    JSON.parse(localStorage.getItem('aim-voice-slashes') ?? 'false')
+    Boolean(safeJsonParse(localStorage.getItem('aim-voice-slashes'), false))
   );
   const [voiceAutoSend, setVoiceAutoSend] = useState(() =>
-    JSON.parse(localStorage.getItem('aim-voice-send') ?? 'true')
+    Boolean(safeJsonParse(localStorage.getItem('aim-voice-send'), true))
   );
   const voiceContinuousRef = useRef(voiceContinuous);
   const voiceAutoEnterRef = useRef(voiceAutoEnter);
@@ -819,33 +834,9 @@ function App() {
     { id: 'pre-mode', label: 'Copy Mode', cmd: '\x02[', isPinned: true },
   ];
 
-  const [macroLibrary, setMacroLibrary] = useState(() => {
-    const saved = localStorage.getItem('aim-macro-library');
-    if (saved) {
-      let parsed = JSON.parse(saved);
-      const missingDefaults = defaultLibrary.filter(
-        (def) => def.id.startsWith('pre-') && !parsed.some((m) => m.id === def.id)
-      );
-      if (missingDefaults.length > 0) {
-        parsed = [...missingDefaults, ...parsed];
-        localStorage.setItem('aim-macro-library', JSON.stringify(parsed));
-      }
-      return parsed;
-    }
-    const oldSaved = localStorage.getItem('aim-macros');
-    if (oldSaved) {
-      try {
-        const oldParsed = JSON.parse(oldSaved).map((m, i) => ({
-          id: `old-${i}`,
-          label: m.label,
-          cmd: m.cmd,
-          isPinned: true,
-        }));
-        return [...defaultLibrary, ...oldParsed];
-      } catch {}
-    }
-    return defaultLibrary;
-  });
+  const [macroLibrary, setMacroLibrary] = useState(() =>
+    loadMacroLibraryFromStorage(typeof window !== 'undefined' ? window.localStorage : null, defaultLibrary)
+  );
 
   const macroLibraryRef = useRef(macroLibrary);
   useEffect(() => {
@@ -911,7 +902,7 @@ function App() {
   const [keyboardMode, setKeyboardMode] = useState(() => localStorage.getItem('aim-kb-mode') || 'standard');
   const [autoCaps, setAutoCaps] = useState(() => {
     const val = localStorage.getItem('aim-kb-autocaps');
-    return val !== null ? JSON.parse(val) : true;
+    return val !== null ? Boolean(safeJsonParse(val, true)) : true;
   });
 
   const [termFontSize, setTermFontSize] = useState(() =>
@@ -922,7 +913,7 @@ function App() {
     localStorage.getItem('aim-files-tree-side') === 'right' ? 'right' : 'left'
   );
   const [filesHideDotfiles, setFilesHideDotfiles] = useState(() =>
-    JSON.parse(localStorage.getItem('aim-files-hide-dotfiles') ?? 'true')
+    Boolean(safeJsonParse(localStorage.getItem('aim-files-hide-dotfiles'), true))
   );
   const [docsSingleTabMode, setDocsSingleTabMode] = useState(
     () => localStorage.getItem('aim-docs-single-tab') === 'true'
@@ -939,7 +930,7 @@ function App() {
     parseInt(localStorage.getItem('aim-editor-fontsize') || '13', 10)
   );
   const [editorWordWrap, setEditorWordWrap] = useState(() =>
-    JSON.parse(localStorage.getItem('aim-editor-wordwrap') ?? 'true')
+    Boolean(safeJsonParse(localStorage.getItem('aim-editor-wordwrap'), true))
   );
   const [keyboardFeedback, setKeyboardFeedback] = useState(
     () => localStorage.getItem('aim-kb-feedback') || 'audio'
@@ -952,6 +943,10 @@ function App() {
   const terminalRef = useRef(null);
   const term = useRef(null);
   const ws = useRef(null);
+  const wsCoordinatorRef = useRef(null);
+  if (!wsCoordinatorRef.current) {
+    wsCoordinatorRef.current = createWsConnectionCoordinator();
+  }
   const fitAddon = useRef(null);
   const authRef = useRef(false);
   const pinRef = useRef('');
@@ -1091,10 +1086,12 @@ function App() {
   const expireSession = useCallback((reason = 'Session expired — please sign in again') => {
     authRef.current = false;
     apiTokenRef.current = null;
+    e2eeSecretRef.current = '';
     localStorage.removeItem('aim-token');
     localStorage.removeItem('aim-e2ee-secret');
     sessionStorage.removeItem('aim-e2ee-secret');
     setE2eeSecretState('');
+    wsCoordinatorRef.current?.disposeAll();
     if (ws.current) {
       try {
         if (typeof ws.current._dispose === 'function') {
@@ -1113,32 +1110,15 @@ function App() {
     }
   }, []);
 
-  // Override fetch to include token for API routes & cleanly expire session on HTTP 401 (#247)
+  // Override fetch to include token strictly for same-origin /api/ routes & expire session on HTTP 401 (#247, #351)
   useEffect(() => {
-    const originalFetch = window.fetch;
-    window.fetch = async (resource, config = {}) => {
-      const urlStr = typeof resource === 'string' ? resource : resource?.url || '';
-      const isApiRoute = urlStr.startsWith('/api/') || urlStr.includes('/api/');
-      const isAuthBootstrap =
-        urlStr.startsWith('/api/auth') ||
-        urlStr.startsWith('/api/logout') ||
-        urlStr.startsWith('/api/webauthn/authenticate');
-      const sentToken = !isAuthBootstrap && isApiRoute && apiTokenRef.current ? apiTokenRef.current : null;
-      if (sentToken) {
-        config = {
-          ...config,
-          headers: {
-            ...(config.headers || {}),
-            'x-api-token': sentToken,
-          },
-        };
-      }
-      const res = await originalFetch(resource, config);
-      if (res.status === 401 && sentToken && apiTokenRef.current === sentToken) {
-        expireSession('Session expired — please sign in again');
-      }
-      return res;
-    };
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = createApiFetchInterceptor({
+      originalFetch,
+      getOrigin: () => window.location.origin,
+      getToken: () => apiTokenRef.current,
+      onSessionExpired: expireSession,
+    });
     return () => {
       window.fetch = originalFetch;
     };
@@ -1846,10 +1826,10 @@ function App() {
     if (reconcileServerBuildId(serverBuildId, 'auth')) {
       return;
     }
-    authenticate(null, null, 'admin');
+    authenticate(null, null, 'admin', passedE2eeSecret);
   };
 
-  const authenticate = async (token, pass, harness = 'admin') => {
+  const authenticate = async (token, pass, harness = 'admin', explicitE2eeSecret = undefined) => {
     if (token !== null && (!pass || !passphrase)) {
       setAuthError(!passphrase ? 'Please enter Name first' : 'Please enter Admin Password first');
       setPin('');
@@ -1857,6 +1837,7 @@ function App() {
     }
 
     harnessRef.current = harness;
+    wsCoordinatorRef.current?.clearScheduledReconnect();
 
     if (token && pass) {
       try {
@@ -1886,21 +1867,15 @@ function App() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws`;
 
-    if (ws.current) {
-      try {
-        if (typeof ws.current._dispose === 'function') {
-          ws.current._dispose();
-        } else {
-          ws.current.close();
-        }
-      } catch {}
-      ws.current = null;
-    }
+    wsCoordinatorRef.current?.disposeAll();
+    ws.current = null;
 
     const rawSocket = new WebSocket(wsUrl);
     rawSocket.binaryType = 'arraybuffer';
 
-    const socket = new E2EESocketWrapper(rawSocket, e2eeSecret);
+    const effectiveE2eeSecret =
+      explicitE2eeSecret !== undefined ? explicitE2eeSecret : e2eeSecretRef.current;
+    const socket = new E2EESocketWrapper(rawSocket, effectiveE2eeSecret);
     socket.init();
 
     let pingInterval;
@@ -1921,8 +1896,11 @@ function App() {
       disposed = true;
       if (pingInterval) clearInterval(pingInterval);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      wsCoordinatorRef.current?.releaseSocket(socket);
       socket.close();
     };
+
+    wsCoordinatorRef.current?.beginHandshake(socket);
 
     socket.onopen = () => {
       authRequestedSession = activeSessionRef.current || '';
@@ -1947,6 +1925,7 @@ function App() {
             return;
           }
           if (msg.type === 'auth_success') {
+            wsCoordinatorRef.current?.promoteActive(socket);
             ws.current = socket;
             authRef.current = true;
             reconnectAttempts.current = 0;
@@ -2022,6 +2001,10 @@ function App() {
     socket.onclose = (event) => {
       if (pingInterval) clearInterval(pingInterval);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      wsCoordinatorRef.current?.releaseSocket(socket);
+      if (ws.current === socket) {
+        ws.current = null;
+      }
       if (disposed) return;
       if (event.code === 1008) {
         if (term.current)
@@ -2041,7 +2024,7 @@ function App() {
               '\x1b[31m\n[Connection lost. Max retries exceeded. Returning to login.]\x1b[0m'
             );
           setConnState('disconnected');
-          setTimeout(() => handleLogout(), 2000);
+          wsCoordinatorRef.current?.scheduleReconnect(() => handleLogout(), 2000);
           return;
         }
 
@@ -2053,7 +2036,7 @@ function App() {
               delay / 1000
             }s)]\x1b[0m`
           );
-        setTimeout(() => authenticate(null, null), delay);
+        wsCoordinatorRef.current?.scheduleReconnect(() => authenticate(null, null), delay);
       } else {
         setConnState('disconnected');
         setAuthError('Connection failed');
@@ -2110,24 +2093,11 @@ function App() {
   };
 
   const importMacros = (importedMacros, mode) => {
-    let updated;
-    if (mode === 'replace') {
-      updated = importedMacros.map((m) => ({
-        ...m,
-        id: m.id || Date.now().toString() + Math.random(),
-      }));
-    } else {
-      const existing = [...macroLibrary];
-      importedMacros.forEach((m) => {
-        if (!existing.some((e) => e.label === m.label)) {
-          existing.push({ ...m, id: m.id || Date.now().toString() + Math.random() });
-        }
-      });
-      updated = existing;
-    }
-    setMacroLibrary(updated);
-    localStorage.setItem('aim-macro-library', JSON.stringify(updated));
-    syncMacrosToServer(updated);
+    const res = applyMacroImport(macroLibrary, importedMacros, mode);
+    if (!res.mutated) return;
+    setMacroLibrary(res.macros);
+    localStorage.setItem('aim-macro-library', JSON.stringify(res.macros));
+    syncMacrosToServer(res.macros);
   };
 
   const syncTerminalFitAndResize = useCallback(() => {
@@ -4422,7 +4392,7 @@ function App() {
             autoCaps={autoCaps}
             feedbackMode={keyboardFeedback}
             onKeyPress={(key) => {
-              if (showFiles && editorRef.current) {
+              if (shouldRouteVirtualKeyToEditor(showFiles, editorRef.current)) {
                 const editor = editorRef.current;
                 if (key === '\x7f') {
                   editor.trigger('keyboard', 'deleteLeft');

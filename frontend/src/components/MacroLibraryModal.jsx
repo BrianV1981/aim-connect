@@ -1,5 +1,6 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Icon from './Icons';
+import { parseMacroImportText } from '../clientSecurityUtils';
 
 function formatCmdDisplay(cmd) {
   return String(cmd || '')
@@ -30,7 +31,24 @@ export default function MacroLibraryModal({
   const [cmd, setCmd] = useState('');
   const [voiceTrigger, setVoiceTrigger] = useState('');
   const [isServer, setIsServer] = useState(true);
+  const [pendingImport, setPendingImport] = useState(null);
+  const [importError, setImportError] = useState('');
   const fileInputRef = useRef(null);
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        if (pendingImport) {
+          e.stopPropagation();
+          setPendingImport(null);
+        } else {
+          onClose?.();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingImport, onClose]);
 
   const counts = useMemo(
     () => ({
@@ -89,27 +107,30 @@ export default function MacroLibraryModal({
   const handleImport = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setImportError('');
     const reader = new FileReader();
     reader.onload = (evt) => {
-      try {
-        const data = JSON.parse(evt.target.result);
-        const macros = data.macros || data;
-        if (!Array.isArray(macros)) {
-          alert('Invalid macro file: expected an array of macros.');
-          return;
-        }
-        const mode = window.confirm(
-          `Import ${macros.length} macros.\n\nOK = Merge with existing\nCancel = Replace all`
-        )
-          ? 'merge'
-          : 'replace';
-        onImportMacros(macros, mode);
-      } catch (err) {
-        alert('Failed to parse macro file: ' + err.message);
+      const parsed = parseMacroImportText(evt.target.result);
+      if (!parsed.ok) {
+        setImportError(parsed.error);
+        setPendingImport(null);
+        return;
       }
+      setPendingImport({
+        filename: file.name || 'macros.json',
+        macros: parsed.macros,
+      });
     };
     reader.readAsText(file);
     e.target.value = '';
+  };
+
+  const confirmMacroImport = (mode) => {
+    if (!pendingImport) return;
+    if (mode === 'merge' || mode === 'replace') {
+      onImportMacros(pendingImport.macros, mode);
+    }
+    setPendingImport(null);
   };
 
   return (
@@ -167,6 +188,74 @@ export default function MacroLibraryModal({
         </div>
 
         <div className="modal-body" style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '12px', flex: 1 }}>
+          {importError && (
+            <div
+              style={{
+                padding: '10px 12px',
+                borderRadius: '8px',
+                border: '1px solid rgba(239, 68, 68, 0.5)',
+                background: 'rgba(239, 68, 68, 0.12)',
+                color: '#fca5a5',
+                fontSize: '12px',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: '8px',
+              }}
+            >
+              <span>{importError}</span>
+              <button type="button" className="ghost-btn" onClick={() => setImportError('')}>
+                DISMISS
+              </button>
+            </div>
+          )}
+
+          {pendingImport && (
+            <div
+              className="settings-group-card"
+              role="region"
+              aria-label="Confirm macro import mode"
+              style={{
+                borderColor: 'rgba(var(--accent-rgb), 0.45)',
+                background: 'rgba(var(--accent-rgb), 0.08)',
+                gap: '10px',
+              }}
+            >
+              <div style={{ fontWeight: 700, fontSize: '12.5px', color: 'var(--text-primary)' }}>
+                Import {pendingImport.macros.length} macro(s) from &ldquo;{pendingImport.filename}&rdquo;
+              </div>
+              <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>
+                Choose whether to merge new labels into your existing library, replace all existing macros, or cancel with no changes.
+              </div>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="neon-cta-btn"
+                  style={{ height: '30px' }}
+                  onClick={() => confirmMacroImport('merge')}
+                >
+                  MERGE WITH EXISTING
+                </button>
+                <button
+                  type="button"
+                  className="subbar-util-btn"
+                  style={{ height: '30px', borderColor: 'rgba(239, 68, 68, 0.45)', color: '#fca5a5' }}
+                  onClick={() => confirmMacroImport('replace')}
+                >
+                  REPLACE ALL
+                </button>
+                <button
+                  type="button"
+                  className="subbar-util-btn"
+                  style={{ height: '30px' }}
+                  onClick={() => confirmMacroImport('cancel')}
+                >
+                  CANCEL
+                </button>
+              </div>
+            </div>
+          )}
+
           <form onSubmit={handleSubmit} className="settings-group-card" style={{ gap: '9px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
               <span className="settings-group-title">
