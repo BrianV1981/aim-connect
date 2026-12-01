@@ -1905,7 +1905,8 @@ class _SimpleHTMLTextParser(HTMLParser):
         )
 
 
-def _assert_public_url(url: str) -> str:
+def _resolve_pinned_public_ip(url: str) -> tuple[urllib.parse.ParseResult, str, int]:
+    """Validate URL scheme/host and return (parsed, first_validated_public_ip, port) (#355)."""
     parsed = urllib.parse.urlparse((url or "").strip())
     if parsed.scheme.lower() not in ("http", "https"):
         raise ValueError("Only http/https URLs are permitted.")
@@ -1916,6 +1917,7 @@ def _assert_public_url(url: str) -> str:
     infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
     if not infos:
         raise ValueError("Unable to resolve hostname.")
+    pinned_ip = ""
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if (
@@ -1927,26 +1929,89 @@ def _assert_public_url(url: str) -> str:
             or ip.is_unspecified
         ):
             raise ValueError("Blocked non-public IP address.")
+        if not pinned_ip:
+            pinned_ip = str(ip)
+    return parsed, pinned_ip, port
+
+
+def _assert_public_url(url: str) -> str:
+    _resolve_pinned_public_ip(url)
     return url
 
 
-class _SafeRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        target = urllib.parse.urljoin(req.full_url, newurl)
-        _assert_public_url(target)
-        return super().redirect_request(req, fp, code, msg, headers, target)
+def _http_get_pinned_ip(
+    parsed: urllib.parse.ParseResult,
+    pinned_ip: str,
+    port: int,
+    ua: str,
+    timeout: int = 12,
+    max_bytes: int = 512_000,
+) -> tuple[int, dict[str, str], bytes]:
+    """Connect TCP directly to pinned_ip while preserving Host header & TLS SNI hostname (#355)."""
+    import http.client
+
+    host = (parsed.hostname or "").strip().rstrip(".")
+    host_header = host if parsed.port is None else f"{host}:{port}"
+    selector = parsed.path or "/"
+    if parsed.query:
+        selector = f"{selector}?{parsed.query}"
+
+    raw_sock = socket.create_connection((pinned_ip, port), timeout=timeout)
+    try:
+        if parsed.scheme.lower() == "https":
+            ctx = ssl.create_default_context()
+            conn_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        else:
+            conn_sock = raw_sock
+
+        conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
+        conn.sock = conn_sock
+        try:
+            conn.request(
+                "GET",
+                selector,
+                headers={
+                    "Host": host_header,
+                    "User-Agent": ua,
+                    "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            status = int(resp.status)
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            body = resp.read(max_bytes)
+            return status, resp_headers, body
+        finally:
+            conn.close()
+    except Exception:
+        try:
+            raw_sock.close()
+        except OSError:
+            pass
+        raise
+
+
+def _fetch_public_url_pinned(target_url: str, ua: str, timeout: int = 12, max_redirects: int = 3) -> str:
+    current = target_url
+    for _ in range(max_redirects + 1):
+        parsed, pinned_ip, port = _resolve_pinned_public_ip(current)
+        status, headers, body = _http_get_pinned_ip(parsed, pinned_ip, port, ua, timeout=timeout)
+        if status in (301, 302, 303, 307, 308):
+            loc = (headers.get("location") or "").strip()
+            if not loc:
+                raise ValueError("Redirect missing Location header.")
+            current = urllib.parse.urljoin(current, loc)
+            continue
+        return body.decode("utf-8", errors="replace")
+    raise ValueError("Too many redirects.")
 
 
 def _run_public_web_recon_sync(query: str = "", url: str = "") -> dict[str, Any]:
     ua = "Mozilla/5.0 (X11; Linux x86_64) Chrome/126.0.0.0 Safari/537.36"
-    ctx = ssl.create_default_context()
-    opener = urllib.request.build_opener(_SafeRedirect(), urllib.request.HTTPSHandler(context=ctx))
 
     if url:
-        _assert_public_url(url)
-        req = urllib.request.Request(url, headers={"User-Agent": ua})
-        with opener.open(req, timeout=12) as resp:
-            raw_html = resp.read(512_000).decode("utf-8", errors="replace")
+        raw_html = _fetch_public_url_pinned(url, ua, timeout=12)
         parser = _SimpleHTMLTextParser()
         parser.feed(raw_html)
         txt = parser.text()
@@ -1965,10 +2030,7 @@ def _run_public_web_recon_sync(query: str = "", url: str = "") -> dict[str, Any]
         return {"url": url, "phones": phones, "emails": emails, "excerpt": txt[:4500]}
 
     ddg_url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})
-    _assert_public_url(ddg_url)
-    req = urllib.request.Request(ddg_url, headers={"User-Agent": ua})
-    with opener.open(req, timeout=12) as resp:
-        raw_html = resp.read(512_000).decode("utf-8", errors="replace")
+    raw_html = _fetch_public_url_pinned(ddg_url, ua, timeout=12)
     links = re.findall(
         r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
         raw_html,

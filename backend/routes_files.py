@@ -13,7 +13,45 @@ from routes_sessions import _get_git_branch
 
 router = APIRouter()
 
-PROTECTED_HOME_SUBDIRS = (".ssh", ".gnupg", ".aws", ".kube")
+PROTECTED_HOME_SUBDIRS = (".ssh", ".gnupg", ".aws", ".kube", ".cloudflared", ".docker", ".netrc")
+PROTECTED_SECRET_FILENAMES = frozenset({
+    "totp.secret",
+    "password.hash",
+    "passphrase.hash",
+    "tokens.json",
+    "users.json",
+    "webauthn.json",
+    "loopback.token",
+    "aim_connect_forensics_fts.db",
+    "aim_connect_forensics_fts.db-wal",
+    "aim_connect_forensics_fts.db-shm",
+})
+SAFE_ENV_FILENAMES = frozenset({".env.example", ".env.sample", ".env.template"})
+
+
+def _is_forbidden_secret_file(abs_path: str) -> bool:
+    import main as _main
+
+    base_name = os.path.basename(abs_path)
+    if base_name in PROTECTED_SECRET_FILENAMES:
+        return True
+    if (base_name == ".env" or base_name.startswith(".env.")) and base_name not in SAFE_ENV_FILENAMES:
+        return True
+    real_auth_dir = os.path.realpath(_main.AUTH_STATE_DIR)
+    real_backend_dir = os.path.realpath(_main.BACKEND_DIR)
+    if real_auth_dir != real_backend_dir:
+        if abs_path == real_auth_dir or abs_path.startswith(real_auth_dir + os.sep):
+            return True
+    return False
+
+
+def get_max_upload_bytes() -> int:
+    raw_mb = (os.environ.get("AIM_MAX_UPLOAD_MB") or "50").strip()
+    try:
+        mb = max(1, int(float(raw_mb)))
+    except ValueError:
+        mb = 50
+    return mb * 1024 * 1024
 
 LANGUAGE_BY_EXT = {
     ".py": "python",
@@ -134,12 +172,15 @@ def _infer_language(path: str) -> str:
     return LANGUAGE_BY_EXT.get(ext, "plaintext")
 
 
-def secure_path(p: str, base_dir: str = DEFAULT_WORKSPACE, allow_home: bool = False) -> str:
-    base = os.path.realpath(base_dir)
+def secure_path(p: str, base_dir: str = None, allow_home: bool = False) -> str:
+    eff_base = base_dir if base_dir is not None else DEFAULT_WORKSPACE
+    base = os.path.realpath(eff_base)
     if not os.path.isabs(p):
         abs_path = os.path.realpath(os.path.join(base, p))
         if abs_path != base and not abs_path.startswith(base + os.sep):
-            raise ValueError(f"Access denied: Path traversal detected outside of workspace ({base_dir}).")
+            raise ValueError(f"Access denied: Path traversal detected outside of workspace ({eff_base}).")
+        if _is_forbidden_secret_file(abs_path):
+            raise ValueError("Access denied: Path traversal into protected secret file.")
         return abs_path
 
     abs_path = os.path.realpath(p)
@@ -154,7 +195,10 @@ def secure_path(p: str, base_dir: str = DEFAULT_WORKSPACE, allow_home: bool = Fa
             allowed_roots.append(os.path.realpath(extra_root))
 
     if not any(abs_path == r or abs_path.startswith(r + os.sep) for r in allowed_roots):
-        raise ValueError(f"Access denied: Path traversal detected outside of workspace ({base_dir}).")
+        raise ValueError(f"Access denied: Path traversal detected outside of workspace ({eff_base}).")
+
+    if _is_forbidden_secret_file(abs_path):
+        raise ValueError("Access denied: Path traversal into protected secret file.")
 
     if allow_home:
         real_home = os.path.realpath(HOME_DIR)
@@ -638,10 +682,46 @@ def verify_upload_webhook_secret(aim_connect_webhook_secret: str = Header(None))
 
 @router.post("/api/upload", dependencies=[Depends(verify_upload_webhook_secret)])
 async def upload_file(file: UploadFile = File(...), path: str = ""):
+    import tempfile
+
+    tmp_path = ""
     try:
         target = secure_path(path or file.filename)
-        with open(target, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        max_bytes = get_max_upload_bytes()
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".upload_", dir=os.path.dirname(target))
+        total = 0
+        try:
+            while True:
+                chunk = await file.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    os.close(fd)
+                    fd = -1
+                    os.unlink(tmp_path)
+                    tmp_path = ""
+                    return JSONResponse(
+                        status_code=413,
+                        content={"error": f"Upload exceeds {max_bytes // (1024 * 1024)} MB limit."},
+                    )
+                os.write(fd, chunk)
+            os.close(fd)
+            fd = -1
+            os.replace(tmp_path, target)
+            tmp_path = ""
+        finally:
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         return {"status": "success", "path": target}
     except Exception as e:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         return handle_file_error(e)

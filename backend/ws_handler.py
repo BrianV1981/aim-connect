@@ -420,6 +420,28 @@ def pane_still_holds_slash_command(pane_text: str, slash_cmd: str) -> bool:
     return any(pat.match(ln.strip()) for ln in tail)
 
 
+def read_jsonl_lines_from_offset(file_path: str, start_offset: int) -> tuple[int, list[str]]:
+    """Read complete newline-terminated UTF-8 lines in binary mode, advancing exact byte offsets (#355)."""
+    try:
+        file_size = os.path.getsize(file_path)
+    except OSError:
+        return start_offset, []
+    offset = 0 if start_offset < 0 or start_offset > file_size else start_offset
+    lines: list[str] = []
+    try:
+        with open(file_path, "rb") as f:
+            f.seek(offset)
+            while True:
+                raw_line = f.readline()
+                if not raw_line or not raw_line.endswith(b"\n"):
+                    break
+                offset += len(raw_line)
+                lines.append(raw_line.decode("utf-8", errors="replace"))
+    except OSError:
+        return offset, lines
+    return offset, lines
+
+
 async def execute_bracketed_paste(
     session_name: str,
     paste_text: str,
@@ -427,20 +449,18 @@ async def execute_bracketed_paste(
     submit_enter: bool = False,
     settle_s: float = 0.25,
 ) -> bool:
-    """Load text into tmux buffer via stdin and paste with bracketed paste (-p -r).
-
-    When submit_enter=True (#288), uses an isolated named buffer (-b) with auto-delete (-d),
-    waits settle_s for the interactive TUI to finish parsing the paste, sends Enter, and
-    confirms single-token /slash skills if Enter 1 only closed the CLI slash menu.
-    """
+    """Load text into an isolated named tmux buffer (-b) via stdin and paste with -p -r -d (#288, #355)."""
     normalized = (paste_text or "").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
     if not normalized or not session_name:
         return False
 
     if not submit_enter:
+        buf_name = f"aim_ws_{uuid.uuid4().hex[:10]}"
         proc1 = await asyncio.create_subprocess_exec(
             "tmux",
             "load-buffer",
+            "-b",
+            buf_name,
             "-",
             stdin=asyncio.subprocess.PIPE,
         )
@@ -452,6 +472,9 @@ async def execute_bracketed_paste(
             "paste-buffer",
             "-p",
             "-r",
+            "-d",
+            "-b",
+            buf_name,
             "-t",
             session_name,
         )
@@ -1095,14 +1118,20 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                         prompt = data["payload"].strip()
                         if not prompt:
                             continue
-                        
-                        subprocess.run(["tmux", "set-buffer", prompt])
-                        paste = subprocess.run(
-                            ["tmux", "paste-buffer", "-p", "-t", target_session_override]
+
+                        buf_name = f"aim_pub_{uuid.uuid4().hex[:10]}"
+                        load_proc = await asyncio.create_subprocess_exec(
+                            "tmux", "load-buffer", "-b", buf_name, "-",
+                            stdin=asyncio.subprocess.PIPE,
                         )
-                        if paste.returncode != 0:
+                        await load_proc.communicate(input=prompt.encode("utf-8"))
+                        paste_proc = await asyncio.create_subprocess_exec(
+                            "tmux", "paste-buffer", "-p", "-d", "-b", buf_name, "-t", target_session_override,
+                        )
+                        await paste_proc.wait()
+                        if load_proc.returncode != 0 or paste_proc.returncode != 0:
                             logger.error(
-                                f"tmux paste-buffer failed for {target_session_override} rc={paste.returncode}"
+                                f"tmux paste-buffer failed for {target_session_override} rc={paste_proc.returncode}"
                             )
                             await websocket.send_text(json.dumps({
                                 "type": "ingest_error",
@@ -1111,7 +1140,10 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                             continue
                         sleep_time = max(0.5, len(prompt) / 20000.0)
                         await asyncio.sleep(sleep_time)
-                        subprocess.run(["tmux", "send-keys", "-t", target_session_override, "Enter"])
+                        enter_proc = await asyncio.create_subprocess_exec(
+                            "tmux", "send-keys", "-t", target_session_override, "Enter",
+                        )
+                        await enter_proc.wait()
                 except WebSocketDisconnect:
                     logger.info(f"WebSocket disconnected ({client_harness} ingest)")
                     break
@@ -1135,9 +1167,10 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                     )
                 for lf in current_log_files:
                     if os.path.exists(lf):
-                        with open(lf, "r") as f:
-                            f.seek(0, 2)
-                            last_pos_map[lf] = f.tell()
+                        try:
+                            last_pos_map[lf] = os.path.getsize(lf)
+                        except OSError:
+                            last_pos_map[lf] = 0
                 
                 last_keepalive = time.time()
                 watch_roots = [log_dir]
@@ -1164,7 +1197,9 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                     if client_harness != "opencode" or not os.path.exists(opencode_db_path):
                         return
                     try:
-                        new_bits = iter_new_opencode_assistant_texts(opencode_db_path, opencode_last_ts)
+                        new_bits = await asyncio.to_thread(
+                            iter_new_opencode_assistant_texts, opencode_db_path, opencode_last_ts
+                        )
                     except Exception as e:
                         logger.warning(f"OpenCode live scrape failed: {e}")
                         return
@@ -1210,28 +1245,24 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                             continue
                         if lf not in last_pos_map:
                             last_pos_map[lf] = 0
-                            
-                        with open(lf, "r") as f:
-                            f.seek(last_pos_map[lf])
-                            log_lines = f.readlines()
-                            
-                            for line in log_lines:
-                                if not line.endswith("\n"):
-                                    break
-                                last_pos_map[lf] += len(line)
-                                try:
-                                    log_data = json.loads(line)
-                                    clean_output = extract_live_agent_text(log_data)
-                                    if clean_output:
-                                        if ENABLE_E2EE and public_session_e2ee_secret:
-                                            encrypted = encrypt_bytes(clean_output.encode("utf-8"), public_session_e2ee_secret)
-                                            logger.info(f"Sending E2EE bytes back to frontend: {clean_output[:100]}...")
-                                            await websocket.send_bytes(encrypted)
-                                        else:
-                                            logger.info(f"Sending response back to frontend: {clean_output}")
-                                            await websocket.send_text(clean_output)
-                                except Exception:
-                                    pass
+
+                        new_pos, log_lines = read_jsonl_lines_from_offset(lf, last_pos_map[lf])
+                        last_pos_map[lf] = new_pos
+
+                        for line in log_lines:
+                            try:
+                                log_data = json.loads(line)
+                                clean_output = extract_live_agent_text(log_data)
+                                if clean_output:
+                                    if ENABLE_E2EE and public_session_e2ee_secret:
+                                        encrypted = encrypt_bytes(clean_output.encode("utf-8"), public_session_e2ee_secret)
+                                        logger.info(f"Sending E2EE bytes back to frontend: {clean_output[:100]}...")
+                                        await websocket.send_bytes(encrypted)
+                                    else:
+                                        logger.info(f"Sending response back to frontend: {clean_output}")
+                                        await websocket.send_text(clean_output)
+                            except Exception:
+                                pass
             except asyncio.CancelledError:
                 pass
             except Exception as e:

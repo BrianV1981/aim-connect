@@ -36,6 +36,21 @@ router = APIRouter()
 logger = logging.getLogger("aim-connect")
 
 grok_oauth_processes = {}
+MAX_GROK_OAUTH_PROCS = 64
+GROK_OAUTH_TTL_S = 600.0
+
+
+def _prune_grok_oauth_processes(now: float | None = None) -> None:
+    ts = time.time() if now is None else now
+    stale = [
+        wid for wid, entry in list(grok_oauth_processes.items())
+        if ts - float(entry.get("created_at") or 0.0) > GROK_OAUTH_TTL_S
+        and entry.get("status") in ("success", "failed")
+    ]
+    for wid in stale:
+        grok_oauth_processes.pop(wid, None)
+    while len(grok_oauth_processes) >= MAX_GROK_OAUTH_PROCS:
+        grok_oauth_processes.pop(next(iter(grok_oauth_processes)), None)
 _sandbox_relay_timestamps: dict[str, list[float]] = {}
 SANDBOX_RELAY_MAX_PER_HOUR = 15
 SANDBOX_RELAY_WINDOW_S = 3600
@@ -224,7 +239,8 @@ async def init_grok_oauth(agent_id: str = "", token: str = "", force: str = ""):
         logger.error(f"Failed to spawn grok login: {e}")
         return {"error": str(e)}
         
-    grok_oauth_processes[wid] = {"process": proc, "status": "pending"}
+    _prune_grok_oauth_processes()
+    grok_oauth_processes[wid] = {"process": proc, "status": "pending", "created_at": time.time()}
     
     url = None
     code = None

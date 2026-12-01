@@ -986,6 +986,10 @@ def collect_fleet_telemetry(allowed_sessions: list[str]) -> tuple[list[dict], li
             pane_text = cap.stdout if cap.returncode == 0 else ""
             telemetry = parse_pane_telemetry(pane_text, command=cmd, session_name=sess_name)
             if is_real_subprocess and win_activity:
+                if target in _PANE_TELEMETRY_CACHE:
+                    _PANE_TELEMETRY_CACHE.pop(target, None)
+                while len(_PANE_TELEMETRY_CACHE) >= 512:
+                    _PANE_TELEMETRY_CACHE.pop(next(iter(_PANE_TELEMETRY_CACHE)), None)
                 _PANE_TELEMETRY_CACHE[target] = {
                     "ts": now,
                     "win_activity": win_activity,
@@ -1373,8 +1377,20 @@ def exec_tmux_window_command(name: str, req: TmuxWindowExecRequest) -> dict:
         cmd_text = (req.command or "").strip()
         dispatched = False
         if cmd_text and not req.select_only:
-            subprocess.run(["tmux", "set-buffer", "--", cmd_text], capture_output=True, text=True, check=True)
-            subprocess.run(["tmux", "paste-buffer", "-t", full_target], capture_output=True, text=True, check=True)
+            buf_name = f"aim_win_{uuid.uuid4().hex[:10]}"
+            subprocess.run(
+                ["tmux", "load-buffer", "-b", buf_name, "-"],
+                input=cmd_text,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            subprocess.run(
+                ["tmux", "paste-buffer", "-d", "-b", buf_name, "-t", full_target],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
             time.sleep(0.08)
             subprocess.run(["tmux", "send-keys", "-t", full_target, "Enter"], capture_output=True, text=True, check=True)
             dispatched = True

@@ -47,7 +47,19 @@ FTS_SAFE_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
 
 
 def _get_forensics_db_path() -> str:
-    return os.environ.get("AIM_FORENSICS_DB", "/tmp/aim_connect_forensics_fts.db")
+    explicit = (os.environ.get("AIM_FORENSICS_DB") or "").strip()
+    if explicit:
+        return explicit
+    import main as _main
+
+    os.makedirs(_main.AUTH_STATE_DIR, mode=0o700, exist_ok=True)
+    db_path = os.path.join(_main.AUTH_STATE_DIR, "aim_connect_forensics_fts.db")
+    if os.path.exists(db_path):
+        try:
+            os.chmod(db_path, 0o600)
+        except OSError:
+            pass
+    return db_path
 
 
 def _candidate_transcript_files() -> list[str]:

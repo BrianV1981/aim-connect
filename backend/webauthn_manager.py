@@ -2,8 +2,12 @@ import base64
 import json
 import logging
 import os
+import tempfile
+import threading
 import time
 from typing import Dict, List, Optional, Tuple
+
+_WEBAUTHN_LOCK = threading.RLock()
 from webauthn import generate_registration_options, verify_registration_response
 from webauthn import generate_authentication_options, verify_authentication_response
 from webauthn.helpers.structs import RegistrationCredential, AuthenticationCredential, PublicKeyCredentialDescriptor
@@ -90,18 +94,48 @@ class WebAuthnManager:
         
     def load_db(self):
         if os.path.exists(WEBAUTHN_DB):
-            with open(WEBAUTHN_DB, "r") as f:
-                self.credentials = json.load(f)
+            try:
+                with open(WEBAUTHN_DB, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                self.credentials = loaded if isinstance(loaded, dict) else {}
+            except (json.JSONDecodeError, OSError, ValueError) as exc:
+                logger.warning("Ignoring corrupt or unreadable %s on startup: %s", WEBAUTHN_DB, exc)
+                self.credentials = {}
         else:
             self.credentials = {}
-            
+
     def save_db(self):
-        with open(WEBAUTHN_DB, "w") as f:
-            json.dump(self.credentials, f)
-        try:
-            os.chmod(WEBAUTHN_DB, 0o600)
-        except OSError:
-            pass
+        target_path = os.path.abspath(WEBAUTHN_DB)
+        parent_dir = os.path.dirname(target_path)
+        os.makedirs(parent_dir, exist_ok=True)
+        serialized = json.dumps(self.credentials).encode("utf-8")
+        with _WEBAUTHN_LOCK:
+            fd, tmp_path = tempfile.mkstemp(prefix=".tmp_webauthn_", suffix=".json", dir=parent_dir)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, serialized)
+                try:
+                    os.fsync(fd)
+                except OSError:
+                    pass
+                os.close(fd)
+                fd = -1
+                os.replace(tmp_path, target_path)
+                try:
+                    os.chmod(target_path, 0o600)
+                except OSError:
+                    pass
+            finally:
+                if fd != -1:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
             
     def get_user_credentials(self, user_name: str) -> List[Dict]:
         return self.credentials.get(user_name, [])

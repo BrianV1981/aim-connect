@@ -65,6 +65,7 @@ E2EE_SECRET = os.getenv("E2EE_SECRET", "")
 WEBAUTHN_RP_ID = os.environ.get("WEBAUTHN_RP_ID", "").strip()
 auth_attempts = {}
 MAX_AUTH_ATTEMPTS = 5
+MAX_AUTH_ATTEMPT_IPS = 4096
 LOCKOUT_TIME = 300 # 5 minutes
 SESSION_NAME_RE = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
 _last_used_totp = None  # TOTP replay protection
@@ -212,11 +213,15 @@ def check_auth_lockout(client_ip: str, now: float | None = None) -> bool:
 
 
 def record_auth_failure(client_ip: str, now: float | None = None) -> int:
-    """Increment failed auth counter for client_ip and engage lockout at MAX_AUTH_ATTEMPTS (#354)."""
+    """Increment failed auth counter for client_ip and engage lockout at MAX_AUTH_ATTEMPTS (#354, #355)."""
     ts = time.time() if now is None else now
     attempts, _ = auth_attempts.get(client_ip, (0, None))
     attempts += 1
     lock = ts + LOCKOUT_TIME if attempts >= MAX_AUTH_ATTEMPTS else None
+    if client_ip in auth_attempts:
+        auth_attempts.pop(client_ip, None)
+    while len(auth_attempts) >= MAX_AUTH_ATTEMPT_IPS:
+        auth_attempts.pop(next(iter(auth_attempts)), None)
     auth_attempts[client_ip] = (attempts, lock)
     return attempts
 
@@ -536,24 +541,65 @@ def load_users():
 
 users_db = load_users()
 
+import tempfile
+import threading
+
+_TOKENS_LOCK = threading.RLock()
+
+
+def atomic_write_json_0600(path: str, payload: object, lock: object = None) -> None:
+    """Write JSON atomically via a 0600 sibling tempfile + os.replace (#355)."""
+    guard = lock or _TOKENS_LOCK
+    target_path = os.path.abspath(path)
+    parent_dir = os.path.dirname(target_path)
+    os.makedirs(parent_dir, exist_ok=True)
+    serialized = json.dumps(payload).encode("utf-8")
+    with guard:
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_state_", suffix=".json", dir=parent_dir)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, serialized)
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+            os.close(fd)
+            fd = -1
+            os.replace(tmp_path, target_path)
+            try:
+                os.chmod(target_path, 0o600)
+            except OSError:
+                pass
+        finally:
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+
 TOKEN_FILE = os.path.join(AUTH_STATE_DIR, "tokens.json")
 VALID_API_TOKENS = {}  # token -> {"expires": float, "user": str, "role": str, "prefix": str}
 if os.path.exists(TOKEN_FILE):
     try:
-        with open(TOKEN_FILE, 'r') as f:
+        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
             raw_tokens = json.load(f)
-        # Prune expired tokens on startup
-        now = time.time()
-        for k, v in raw_tokens.items():
-            exp = v if isinstance(v, (int, float)) else v.get("expires", 0)
-            if exp > now:
-                VALID_API_TOKENS[k] = v
-        if len(VALID_API_TOKENS) < len(raw_tokens):
-            logger.info("Pruned %d expired tokens on startup", len(raw_tokens) - len(VALID_API_TOKENS))
-            with open(TOKEN_FILE, 'w') as f:
-                json.dump(VALID_API_TOKENS, f)
-    except Exception:
-        pass
+        if isinstance(raw_tokens, dict):
+            now = time.time()
+            for k, v in raw_tokens.items():
+                exp = v if isinstance(v, (int, float)) else (v.get("expires", 0) if isinstance(v, dict) else 0)
+                if exp > now:
+                    VALID_API_TOKENS[k] = v
+            if len(VALID_API_TOKENS) < len(raw_tokens):
+                logger.info("Pruned %d expired tokens on startup", len(raw_tokens) - len(VALID_API_TOKENS))
+                atomic_write_json_0600(TOKEN_FILE, VALID_API_TOKENS, _TOKENS_LOCK)
+    except Exception as exc:
+        logger.warning("Ignoring unreadable or corrupt %s on startup: %s", TOKEN_FILE, exc)
 
 TOKEN_TTL = int(os.environ.get('TOKEN_TTL', 14400))  # 4 hours sliding active-user timeout (#247)
 TOKEN_SAVE_INTERVAL_S = 60.0
@@ -582,12 +628,7 @@ def _is_passive_token_request(method: str, path: str) -> bool:
     return False
 
 def save_tokens():
-    with open(TOKEN_FILE, 'w') as f:
-        json.dump(VALID_API_TOKENS, f)
-    try:
-        os.chmod(TOKEN_FILE, 0o600)
-    except OSError:
-        pass
+    atomic_write_json_0600(TOKEN_FILE, VALID_API_TOKENS, _TOKENS_LOCK)
 MAX_TOKENS = 100
 
 

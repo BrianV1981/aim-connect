@@ -192,8 +192,8 @@ def test_tmux_windows_and_exec_endpoints_and_fleet_window_count(
         assert ex_resp.status_code == 200
         assert ex_resp.json()["dispatched"] is True
         assert any(c[:3] == ["tmux", "select-window", "-t"] and c[3] == "aim-connect-workspace:1" for c in dispatched_cmds)
-        assert any(c[:3] == ["tmux", "set-buffer", "--"] and c[3] == "./startup.sh --status" for c in dispatched_cmds)
-        assert any(c[:3] == ["tmux", "paste-buffer", "-t"] and c[3] == "aim-connect-workspace:1.0" for c in dispatched_cmds)
+        assert any(c[:3] == ["tmux", "load-buffer", "-b"] and c[-1] == "-" for c in dispatched_cmds)
+        assert any(c[:3] == ["tmux", "paste-buffer", "-d"] and c[-1] == "aim-connect-workspace:1.0" for c in dispatched_cmds)
         assert any(c[:3] == ["tmux", "send-keys", "-t"] and c[4] == "Enter" for c in dispatched_cmds)
 
         # Reject invalid target syntax
