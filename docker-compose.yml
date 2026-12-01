@@ -7,8 +7,9 @@ services:
     env_file:
       - path: ./.env
         required: false
+    # HTTPS/Tailscale is enforced by default; set ALLOW_HTTP=true explicitly for local plain-HTTP Docker bridge testing.
     environment:
-      - ALLOW_HTTP=${ALLOW_HTTP:-true}
+      - ALLOW_HTTP=${ALLOW_HTTP:-false}
       - AIM_TAILSCALE_MODE=${AIM_TAILSCALE_MODE:-false}
     volumes:
       - ./workspace:/app/workspace

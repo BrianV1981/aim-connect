@@ -14,13 +14,15 @@ check_cmd() {
     fi
 }
 
+check_cmd git "sudo apt install git"
 check_cmd tmux "sudo apt install tmux"
+check_cmd lsof "sudo apt install lsof"
 check_cmd python3 "Python 3.10+ required"
 check_cmd node "Node.js 20+ required"
 check_cmd npm "npm required"
 
 if [ "${1:-}" = "--check" ]; then
-    echo "[OK] Prerequisites ready: tmux, python3, node, npm."
+    echo "[OK] Prerequisites ready: git, tmux, lsof, python3, node, npm."
     exit 0
 fi
 

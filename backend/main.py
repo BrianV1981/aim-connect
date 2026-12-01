@@ -135,6 +135,22 @@ async def enforce_https(request: Request, call_next):
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     """Add Content-Security-Policy and other security headers to all responses."""
+    req_path = request.url.path
+    if is_hosted_modules_enabled():
+        if not _HOSTED_ROUTERS_MOUNTED:
+            _ensure_hosted_routers_mounted()
+    elif req_path == "/api/v1/leads" or req_path.startswith(("/api/v1/", "/api/joshua/")):
+        response = JSONResponse(
+            status_code=404,
+            content={
+                "detail": "Hosted/business modules are disabled by default (set AIM_ENABLE_HOSTED_MODULES=true to enable)."
+            },
+        )
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        return response
+
     response = await call_next(request)
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
@@ -156,7 +172,20 @@ async def add_security_headers(request: Request, call_next):
     return response
 
 
-DEFAULT_WORKSPACE = os.environ.get("AIM_WORKSPACE", os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "workspace")))
+def resolve_workspace_path(raw_workspace: str | None = None, root_dir: str | None = None) -> str:
+    """Resolve AIM_WORKSPACE, anchoring relative paths against AIM_CONNECT_ROOT instead of cwd (#346)."""
+    anchor = os.path.abspath(root_dir or AIM_CONNECT_ROOT)
+    raw = os.environ.get("AIM_WORKSPACE") if raw_workspace is None else raw_workspace
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return os.path.abspath(os.path.join(anchor, "workspace"))
+    expanded = os.path.expanduser(cleaned)
+    if os.path.isabs(expanded):
+        return os.path.abspath(expanded)
+    return os.path.abspath(os.path.join(anchor, expanded))
+
+
+DEFAULT_WORKSPACE = resolve_workspace_path()
 os.makedirs(DEFAULT_WORKSPACE, exist_ok=True)
 
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -167,7 +196,7 @@ if AUTH_STATE_DIR != BACKEND_DIR:
 SECRET_FILE = os.path.join(AUTH_STATE_DIR, "totp.secret")
 
 def _should_print_first_run_creds() -> bool:
-    """Print generated secrets only on an Operator TTY (./startup.sh first launch).
+    """Print generated secrets only on an Operator TTY (./startup.sh first launch) or container first-boot (#181, #346).
 
     CI, pytest, and non-TTY pipes must stay quiet (#181). File generation is unchanged.
     """
@@ -176,6 +205,8 @@ def _should_print_first_run_creds() -> bool:
         return False
     if os.environ.get("AIM_CONNECT_TEST", "").strip():
         return False
+    if (os.environ.get("AIM_PRINT_BOOTSTRAP_CREDS") or "").strip().lower() in ("1", "true", "yes"):
+        return True
     try:
         return bool(sys.stdout.isatty())
     except Exception:
@@ -525,13 +556,35 @@ from routes_agents import router as agents_router
 from routes_fleet import router as fleet_router
 from routes_webauthn import router as webauthn_router
 from ws_handler import router as ws_router
-from routes_api import router as api_router
 from routes_forensics import router as forensics_router
 from routes_browser import router as browser_router
-from routes_joshua_analyst import router as joshua_analyst_router
 
 _hosted_schema_default = is_hosted_modules_enabled()
 _hosted_deps = [Depends(require_hosted_modules_enabled)]
+_HOSTED_ROUTERS_MOUNTED = False
+
+
+def _ensure_hosted_routers_mounted() -> None:
+    """Lazy-import and mount Mode B routers ahead of SPA catch-all only when enabled (#346)."""
+    global _HOSTED_ROUTERS_MOUNTED
+    if _HOSTED_ROUTERS_MOUNTED:
+        return
+    from routes_api import router as api_router
+    from routes_joshua_analyst import router as joshua_analyst_router
+
+    prev_len = len(app.router.routes)
+    app.include_router(api_router, dependencies=_hosted_deps, include_in_schema=_hosted_schema_default)
+    app.include_router(joshua_analyst_router, dependencies=_hosted_deps, include_in_schema=_hosted_schema_default)
+    new_routes = app.router.routes[prev_len:]
+    if new_routes:
+        del app.router.routes[prev_len:]
+        catchall_idx = next(
+            (i for i, r in enumerate(app.router.routes) if getattr(r, "path", None) == "/{catchall:path}"),
+            len(app.router.routes),
+        )
+        app.router.routes[catchall_idx:catchall_idx] = new_routes
+    _HOSTED_ROUTERS_MOUNTED = True
+
 
 app.include_router(auth_router)
 app.include_router(sessions_router)
@@ -540,10 +593,10 @@ app.include_router(agents_router)
 app.include_router(fleet_router, dependencies=_hosted_deps, include_in_schema=_hosted_schema_default)
 app.include_router(webauthn_router)
 app.include_router(ws_router)
-app.include_router(api_router, dependencies=_hosted_deps, include_in_schema=_hosted_schema_default)
 app.include_router(forensics_router)
 app.include_router(browser_router)
-app.include_router(joshua_analyst_router, dependencies=_hosted_deps, include_in_schema=_hosted_schema_default)
+if _hosted_schema_default:
+    _ensure_hosted_routers_mounted()
 
 frontend_path = os.path.join(os.path.dirname(__file__), "../frontend/dist")
 

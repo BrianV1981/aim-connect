@@ -57,6 +57,7 @@ RUN groupadd --system appuser && \
 
 USER appuser
 ENV AIM_AUTH_DIR=/app/auth_data \
+    AIM_PRINT_BOOTSTRAP_CREDS=1 \
     NPM_CONFIG_PREFIX=/app/.local \
     PATH="/app/.local/bin:${PATH}"
 

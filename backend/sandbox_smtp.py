@@ -53,13 +53,19 @@ _RELAY_TOKEN_FLAG_RE = re.compile(
 )
 
 
+from feature_flags import PLACEHOLDER_GATEWAY_SECRETS
+
+
 def get_gateway_signing_secret(environ: Mapping[str, str] | None = None) -> str:
-    """Resolve vendor-neutral AIM_GATEWAY_SIGNING_SECRET with LEADDEED_DOWNLOAD_SIGNING_SECRET fallback (#238)."""
+    """Resolve vendor-neutral AIM_GATEWAY_SIGNING_SECRET with LEADDEED_DOWNLOAD_SIGNING_SECRET fallback (#238, #346)."""
     src = os.environ if environ is None else environ
     primary = (src.get("AIM_GATEWAY_SIGNING_SECRET") or "").strip()
-    if primary:
+    if primary and primary not in PLACEHOLDER_GATEWAY_SECRETS:
         return primary
-    return (src.get("LEADDEED_DOWNLOAD_SIGNING_SECRET") or "").strip()
+    legacy = (src.get("LEADDEED_DOWNLOAD_SIGNING_SECRET") or "").strip()
+    if legacy and legacy not in PLACEHOLDER_GATEWAY_SECRETS:
+        return legacy
+    return ""
 
 
 def _b64url_encode(raw: bytes) -> str:

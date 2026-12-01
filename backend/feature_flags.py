@@ -19,7 +19,9 @@ from fastapi import HTTPException
 PLACEHOLDER_GATEWAY_SECRETS = frozenset({
     "",
     "aim_connect_generate-a-64-char-hex-string-here",
+    "generate-a-64-char-hex-string-here",
     "changeme",
+    "replace_me",
     "your_secret_here",
 })
 

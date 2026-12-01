@@ -16,9 +16,20 @@ SYSTEMD_TEMPLATE_DIR="$SCRIPT_DIR/systemd"
 USER_SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 TMUX_CONF="${AIM_TMUX_CONF:-$HOME/.tmux.conf}"
 
-AIM_MCP_DIR="${AIM_MCP_DIR:-$HOME/aim-mcp}"
-CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-$HOME/.local/bin/cloudflared}"
-CLOUDFLARED_CONFIG="${CLOUDFLARED_CONFIG:-$HOME/.cloudflared/config.yml}"
+AIM_ENV_FILE="${AIM_ENV_FILE:-$REPO_ROOT/.env}"
+_CALLER_AIM_MCP_DIR="${AIM_MCP_DIR:-}"
+_CALLER_CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-}"
+_CALLER_CLOUDFLARED_CONFIG="${CLOUDFLARED_CONFIG:-}"
+if [ -f "$AIM_ENV_FILE" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$AIM_ENV_FILE"
+    set +a
+fi
+
+AIM_MCP_DIR="${_CALLER_AIM_MCP_DIR:-${AIM_MCP_DIR:-$HOME/aim-mcp}}"
+CLOUDFLARED_BIN="${_CALLER_CLOUDFLARED_BIN:-${CLOUDFLARED_BIN:-$HOME/.local/bin/cloudflared}}"
+CLOUDFLARED_CONFIG="${_CALLER_CLOUDFLARED_CONFIG:-${CLOUDFLARED_CONFIG:-$HOME/.cloudflared/config.yml}}"
 
 SUPERVISED_UNITS=(
     "aim-connect.service"
