@@ -106,7 +106,7 @@ async def list_tickets(
     lim = max(1, min(int(limit or 25), 50))
     params: dict[str, str] = {
         "select": "id,ticket_number,submitter_email,operator_id,category,module_context,source,title,description,status,email_subscribed,created_at,updated_at,edited_at,closed_at",
-        "submitter_email": f"ilike.{clean_email}",
+        "submitter_email": f"eq.{clean_email}",
         "order": "updated_at.desc,ticket_number.desc",
         "limit": str(lim),
     }
@@ -130,7 +130,7 @@ async def get_ticket_thread(
         params={
             "select": "id,ticket_number,submitter_email,operator_id,category,module_context,source,title,description,status,email_subscribed,created_at,updated_at,edited_at,closed_at",
             "ticket_number": f"eq.{int(ticket_number)}",
-            "submitter_email": f"ilike.{clean_email}",
+            "submitter_email": f"eq.{clean_email}",
             "limit": "1",
         },
         client=client,
@@ -179,7 +179,7 @@ async def create_ticket(
         "client_tickets",
         params={
             "select": "id",
-            "submitter_email": f"ilike.{clean_email}",
+            "submitter_email": f"eq.{clean_email}",
             "created_at": f"gt.{_one_hour_ago_iso()}",
         },
         client=client,
@@ -234,7 +234,7 @@ async def reply_ticket(
         "client_ticket_comments",
         params={
             "select": "id",
-            "author_email": f"ilike.{clean_email}",
+            "author_email": f"eq.{clean_email}",
             "created_at": f"gt.{_one_hour_ago_iso()}",
         },
         client=client,
@@ -289,7 +289,7 @@ async def edit_ticket_comment(
         params={
             "select": "id,ticket_id,author_email,github_comment_id",
             "id": f"eq.{cid}",
-            "author_email": f"ilike.{clean_email}",
+            "author_email": f"eq.{clean_email}",
             "limit": "1",
         },
         client=client,
@@ -306,7 +306,7 @@ async def edit_ticket_comment(
         params={
             "select": "id",
             "id": f"eq.{comment_row['ticket_id']}",
-            "submitter_email": f"ilike.{clean_email}",
+            "submitter_email": f"eq.{clean_email}",
             "limit": "1",
         },
         client=client,
@@ -348,7 +348,7 @@ async def close_ticket(
         params={
             "select": "id,github_issue_number",
             "ticket_number": f"eq.{int(ticket_number)}",
-            "submitter_email": f"ilike.{clean_email}",
+            "submitter_email": f"eq.{clean_email}",
             "limit": "1",
         },
         client=client,

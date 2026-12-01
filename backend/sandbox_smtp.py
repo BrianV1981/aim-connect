@@ -18,10 +18,12 @@ import os
 import re
 import shlex
 import socket
+import time
 from typing import Iterable, Mapping
 
 DEFAULT_SANDBOX_EMAIL_RELAY_URL = "http://127.0.0.1:8000/api/sandbox/email-relay"
 SANDBOX_RELAY_TOKEN_PURPOSE = "sandbox-email-relay"
+DEFAULT_RELAY_TOKEN_TTL_S = 86400
 
 SMTP_ENV_ALIASES: tuple[tuple[str, str], ...] = (
     ("AIM_SMTP_HOST", "LEADDEED_SMTP_HOST"),
@@ -77,14 +79,28 @@ def _b64url_decode(data: str) -> bytes:
     return base64.urlsafe_b64decode(padded.encode("ascii"))
 
 
-def mint_sandbox_relay_token(operator_email: str, signing_secret: str) -> str:
-    """Mint stateless HMAC-SHA256 bearer token locking email relay to operator_email."""
+def mint_sandbox_relay_token(
+    operator_email: str,
+    signing_secret: str,
+    workspace_id: str = "",
+    ttl_s: int | None = None,
+) -> str:
+    """Mint expiring HMAC-SHA256 bearer token locking email relay to operator_email & optional workspace (#233, #353)."""
     norm_email = (operator_email or "").strip().lower()
     sec = (signing_secret or "").strip()
     if not norm_email or not sec or "@" not in norm_email or "\r" in norm_email or "\n" in norm_email:
         return ""
+    eff_ttl = DEFAULT_RELAY_TOKEN_TTL_S if ttl_s is None else max(1, int(ttl_s))
+    payload_obj: dict[str, object] = {
+        "p": SANDBOX_RELAY_TOKEN_PURPOSE,
+        "e": norm_email,
+        "exp": int(time.time()) + eff_ttl,
+    }
+    clean_wid = (workspace_id or "").strip()
+    if clean_wid:
+        payload_obj["w"] = clean_wid
     payload_bytes = json.dumps(
-        {"p": SANDBOX_RELAY_TOKEN_PURPOSE, "e": norm_email},
+        payload_obj,
         separators=(",", ":"),
         sort_keys=True,
     ).encode("utf-8")
@@ -94,8 +110,12 @@ def mint_sandbox_relay_token(operator_email: str, signing_secret: str) -> str:
     return f"{body_b64}.{sig_b64}"
 
 
-def verify_sandbox_relay_token(token: str, signing_secret: str) -> str | None:
-    """Verify sandbox relay HMAC token using compare_digest and return normalized email or None."""
+def verify_sandbox_relay_token(
+    token: str,
+    signing_secret: str,
+    expected_workspace_id: str = "",
+) -> str | None:
+    """Verify sandbox relay HMAC token, TTL expiry, and optional workspace binding (#233, #353)."""
     tok = (token or "").strip()
     sec = (signing_secret or "").strip()
     if not tok or not sec or "." not in tok:
@@ -117,6 +137,13 @@ def verify_sandbox_relay_token(token: str, signing_secret: str) -> str | None:
         if not isinstance(payload, dict):
             return None
         if payload.get("p") != SANDBOX_RELAY_TOKEN_PURPOSE:
+            return None
+        exp = payload.get("exp")
+        if exp is None or time.time() > float(exp):
+            return None
+        clean_expected_wid = (expected_workspace_id or "").strip()
+        token_wid = str(payload.get("w") or "").strip()
+        if clean_expected_wid and token_wid != clean_expected_wid:
             return None
         email = (payload.get("e") or "").strip().lower()
         if not email or "@" not in email or "\r" in email or "\n" in email:

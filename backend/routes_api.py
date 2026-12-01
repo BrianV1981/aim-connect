@@ -1,13 +1,17 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Header
-from typing import Optional
-import sqlite3
-import os
 import logging
-from main import AGENT_WORKSPACES_DIR, AIM_CONNECT_ROOT
+import os
+from pathlib import Path
+from typing import Optional
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+
 from dashboard_jwt import verify_dashboard_jwt
+from main import AGENT_WORKSPACES_DIR, AIM_CONNECT_ROOT
 
 router = APIRouter(prefix="/api/v1", tags=["api"])
 logger = logging.getLogger("aim-connect")
+
+ALLOWED_API_PURPOSES = frozenset({"ai-analyst", "mcp-access", "web-session", "ai-database"})
 
 
 def verify_vercel_jwt(authorization: str = Header(None)) -> str:
@@ -16,55 +20,90 @@ def verify_vercel_jwt(authorization: str = Header(None)) -> str:
 
     token = authorization[len("Bearer "):].strip()
     payload = verify_dashboard_jwt(token)
+    purpose = str(payload.get("p") or "").strip()
+    if purpose and purpose not in ALLOWED_API_PURPOSES:
+        raise HTTPException(status_code=401, detail="Invalid token purpose")
     return payload["e"]
+
+
+def verify_leads_jwt(authorization: str = Header(None)) -> str:
+    """Strict Mode B leads endpoint verifier requiring an explicit allowed JWT 'p' purpose claim (#353)."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Bearer token")
+    token = authorization[len("Bearer "):].strip()
+    payload = verify_dashboard_jwt(token)
+    purpose = str(payload.get("p") or "").strip()
+    if not purpose or purpose not in ALLOWED_API_PURPOSES:
+        raise HTTPException(status_code=401, detail="Token missing required purpose claim")
+    return str(payload["e"]).strip().lower()
+
 
 def get_operator_db_path(email: str) -> str:
     from ws_handler import resolve_workspace_id_for_email
+
     workspace_id = resolve_workspace_id_for_email(email)
     return os.path.join(AGENT_WORKSPACES_DIR, f"agent-{workspace_id}", "shared_database", "joshua.db")
 
+
 @router.get("/leads")
 def get_leads(
-    limit: int = Query(100, ge=1, le=1000),
+    limit: int = Query(100, ge=1, le=150),
     priority_class: Optional[str] = Query(None, description="Filter by priority class (e.g., 'MULTI_HIT:%')"),
-    operator_email: str = Depends(verify_vercel_jwt)
+    operator_email: str = Depends(verify_leads_jwt),
 ):
-    """
-    Returns a raw JSON array of leads directly from the live JOSHUA database.
-    """
-    db_path = get_operator_db_path(operator_email)
-    if not os.path.exists(db_path):
-        raise HTTPException(status_code=404, detail="Database not found for this operator")
-        
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        
-        query = "SELECT * FROM master_leads"
-        params = []
-        if priority_class:
-            if '%' in priority_class:
-                query += " WHERE priority_class LIKE ?"
-            else:
-                query += " WHERE priority_class = ?"
-            params.append(priority_class)
-            
-        query += " ORDER BY pf_target_acquired DESC, date_discovered DESC LIMIT ?"
-        params.append(limit)
-        
-        cursor.execute(query, params)
-        rows = cursor.fetchall()
-        result = [dict(row) for row in rows]
-        conn.close()
-        
-        return {
-            "data": result,
-            "meta": {
-                "total_returned": len(result),
-                "operator": operator_email
-            }
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+    """Return subscriber-safe leads enforcing SAFE_MASTER_COLUMNS, muted!='1', and monthly metering (#353)."""
+    from routes_joshua_analyst import (
+        _get_table_columns,
+        execute_safe_joshua_sql,
+        reserve_or_increment_turn,
+    )
+    from ws_handler import resolve_workspace_id_for_email
 
+    workspace_id = resolve_workspace_id_for_email(operator_email)
+    ws_dir = Path(AGENT_WORKSPACES_DIR) / f"agent-{workspace_id}"
+    db_path = ws_dir / "shared_database" / "joshua.db"
+    if not db_path.is_file():
+        raise HTTPException(status_code=404, detail="Database not found for this operator")
+
+    # Enforce the seat's monthly query budget before returning lead rows (#353)
+    reserve_or_increment_turn(
+        ws_dir,
+        workspace_id,
+        operator_email,
+        is_byok=False,
+        check_only=False,
+    )
+
+    cols_lc = {c.lower() for c in _get_table_columns(db_path, "master_leads")}
+    query = "SELECT * FROM master_leads"
+    params: list[object] = []
+    if priority_class:
+        if "%" in priority_class:
+            query += " WHERE priority_class LIKE ?"
+        else:
+            query += " WHERE priority_class = ?"
+        params.append(priority_class)
+
+    if "date_discovered" in cols_lc:
+        query += " ORDER BY date_discovered DESC"
+    query += " LIMIT ?"
+    params.append(limit)
+
+    res = execute_safe_joshua_sql(
+        db_path,
+        query,
+        raw_user_query=True,
+        params=tuple(params),
+        max_rows=limit,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=500, detail=res.get("error") or "Database query failed")
+
+    rows = res.get("rows") or []
+    return {
+        "data": rows,
+        "meta": {
+            "total_returned": len(rows),
+            "operator": operator_email,
+        },
+    }

@@ -77,6 +77,23 @@ MAX_SQL_LIMIT = 150
 EMAIL_RATE_LIMIT_PER_HOUR = 15
 EMAIL_RATE_WINDOW_S = 3600
 _analyst_email_timestamps: dict[str, list[float]] = {}
+_SEAT_TURN_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _get_seat_turn_lock(operator_id: str) -> asyncio.Lock:
+    """Return a per-seat asyncio.Lock to serialize concurrent chat turns (#353)."""
+    key = (operator_id or "default").strip()
+    lock = _SEAT_TURN_LOCKS.get(key)
+    if lock is None:
+        if len(_SEAT_TURN_LOCKS) >= 512:
+            for k, existing in list(_SEAT_TURN_LOCKS.items()):
+                if not existing.locked():
+                    _SEAT_TURN_LOCKS.pop(k, None)
+                    if len(_SEAT_TURN_LOCKS) < 384:
+                        break
+        lock = asyncio.Lock()
+        _SEAT_TURN_LOCKS[key] = lock
+    return lock
 
 ALLOWED_TOKEN_PURPOSES = frozenset(
     {"ai-analyst", "mcp-access", "web-session", "ai-database"}
@@ -1213,6 +1230,18 @@ def execute_safe_joshua_sql(
             return {
                 "ok": False,
                 "error": "Only single-statement read-only SELECT queries are permitted.",
+                "rows": [],
+            }
+        # Block schema-qualified references (e.g. main.master_leads, "main"."master_leads", temp.*)
+        # that would bypass the muted='1' exclusion CTE (#353)
+        if re.search(
+            r'(?:\bmain\b|"main"|`main`|\[main\]|\btemp\b|"temp"|`temp`|\[temp\])\s*\.',
+            effective_query,
+            re.IGNORECASE,
+        ):
+            return {
+                "ok": False,
+                "error": "Schema-qualified table references (main./temp.) are not permitted.",
                 "rows": [],
             }
         if not re.search(r"\blimit\b", effective_query, re.IGNORECASE):
@@ -4705,17 +4734,21 @@ async def joshua_chat_turn(
             },
         )
 
+    seat_lock = _get_seat_turn_lock(operator_id)
+
     if not req.stream:
         done_payload: dict[str, Any] = {}
-        async for ev_type, ev_data in _execute_agent_loop_events():
-            if ev_type == "done":
-                done_payload = ev_data
+        async with seat_lock:
+            async for ev_type, ev_data in _execute_agent_loop_events():
+                if ev_type == "done":
+                    done_payload = ev_data
         return done_payload
 
     async def _sse_generator():
         try:
-            async for ev_type, ev_data in _execute_agent_loop_events():
-                yield _sse_pack(ev_type, ev_data)
+            async with seat_lock:
+                async for ev_type, ev_data in _execute_agent_loop_events():
+                    yield _sse_pack(ev_type, ev_data)
         except HTTPException as http_exc:
             yield _sse_pack(
                 "error",

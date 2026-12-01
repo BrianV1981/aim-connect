@@ -72,6 +72,6 @@ def test_joshua_ticket_tools_isolate_seat_and_scrub_internal_fields(tmp_path):
                 seat_email="alice@example.com",
                 raw_token="tok",
             )
-            assert m_rest.call_args.kwargs["params"]["submitter_email"] == "ilike.alice@example.com"
+            assert m_rest.call_args.kwargs["params"]["submitter_email"] == "eq.alice@example.com"
 
     asyncio.run(_run())
