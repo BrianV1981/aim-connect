@@ -35,6 +35,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, Response
 from node_identity import (
     DEFAULT_APP_NAME,
+    build_pwa_scope_extensions,
+    build_web_app_origin_association,
     load_node_identity,
     render_custom_png_icon,
     render_custom_svg_icon,
@@ -591,10 +593,9 @@ _CUSTOMIZABLE_PNG_ICONS = frozenset({
 })
 
 
-def _render_frontend_file(dist_dir: str, catchall: str):
-    """Resolve and render a SPA static asset, manifest.json, badged PWA icon, or dynamic-titled index.html (#237, #306)."""
+def _render_frontend_file(dist_dir: str, catchall: str, request_host: str = ""):
+    """Resolve and render a SPA static asset, manifest.json, badged PWA icon, or dynamic-titled index.html (#237, #306, #344)."""
     import html as _html
-    import urllib.parse
     from fastapi.responses import HTMLResponse
 
     base = os.path.realpath(dist_dir)
@@ -604,7 +605,7 @@ def _render_frontend_file(dist_dir: str, catchall: str):
     elif not os.path.exists(file_path) or not os.path.isfile(file_path):
         file_path = os.path.join(base, "index.html")
 
-    identity = load_node_identity(AUTH_STATE_DIR)
+    identity = load_node_identity(AUTH_STATE_DIR, request_host=request_host)
     is_custom = bool(identity.get("is_customized"))
     app_name = identity.get("app_name") or DEFAULT_APP_NAME
     node_label = identity.get("node_label") or ""
@@ -616,16 +617,17 @@ def _render_frontend_file(dist_dir: str, catchall: str):
     if basename == "manifest.json":
         with open(file_path, "r", encoding="utf-8") as f:
             manifest = json.load(f)
+        manifest["id"] = "/"
+        manifest["start_url"] = "/"
+        manifest["scope"] = "/"
+        scope_exts = build_pwa_scope_extensions(identity.get("peer_servers"), current_host=request_host)
+        if scope_exts:
+            manifest["scope_extensions"] = scope_exts
         if is_custom:
             display_name = app_name if app_name != DEFAULT_APP_NAME else f"AIM // {node_label}"
             short_name = node_label or app_name
             manifest["name"] = display_name
             manifest["short_name"] = short_name[:24]
-            safe_id = urllib.parse.quote((node_label or app_name).lower().replace(" ", "-"))
-            manifest["id"] = f"/?id={safe_id}"
-            manifest["start_url"] = f"/?id={safe_id}"
-            if app_color:
-                manifest["theme_color"] = app_color
             if isinstance(manifest.get("icons"), list):
                 for icon_item in manifest["icons"]:
                     if isinstance(icon_item, dict) and isinstance(icon_item.get("src"), str):
@@ -667,16 +669,26 @@ def _render_frontend_file(dist_dir: str, catchall: str):
     return FileResponse(file_path)
 
 
+@app.get("/.well-known/web-app-origin-association")
+def get_web_app_origin_association(request: Request):
+    """Serve mutual Chromium PWA origin association JSON so multi-server switches never show the out-of-scope bar (#344)."""
+    host_hdr = request.headers.get("host") or (request.url.netloc if request.url else "")
+    identity = load_node_identity(AUTH_STATE_DIR, request_host=host_hdr)
+    assoc = build_web_app_origin_association(identity.get("peer_servers"), current_host=host_hdr)
+    return JSONResponse(assoc, headers=_NO_STORE_HEADERS)
+
+
 if os.path.exists(frontend_path):
     # Mount Vite static assets
     app.mount("/assets", StaticFiles(directory=os.path.join(frontend_path, "assets")), name="assets")
 
     # Catch-all for SPA routing (never mask unmatched /api/* routes with 200 index.html)
     @app.get("/{catchall:path}")
-    def serve_frontend(catchall: str):
+    def serve_frontend(catchall: str, request: Request):
         if catchall == "api" or catchall.startswith("api/"):
             raise HTTPException(status_code=404, detail="Not Found")
-        return _render_frontend_file(frontend_path, catchall)
+        host_hdr = request.headers.get("host") or (request.url.netloc if request.url else "")
+        return _render_frontend_file(frontend_path, catchall, request_host=host_hdr)
 else:
     @app.get("/")
     def read_root():

@@ -156,7 +156,8 @@ def test_dynamic_badged_pwa_manifest_svg_and_png_icons(monkeypatch, tmp_path):
     manifest_resp = main._render_frontend_file(str(dist_dir), "manifest.json")
     manifest_data = json.loads(manifest_resp.body.decode("utf-8"))
     assert manifest_data["short_name"] == "Cloud VPS"
-    assert manifest_data["theme_color"] == "#F59E0B"
+    # #344: Preserve sleek dark #050505 PWA titlebar chrome while keeping app_color on badged icons/header pills
+    assert manifest_data["theme_color"].lower() == "#050505"
     assert all("?v=" in ic["src"] and "?v=4" not in ic["src"] for ic in manifest_data["icons"])
 
     svg_resp = main._render_frontend_file(str(dist_dir), "icon.svg")

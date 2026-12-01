@@ -277,6 +277,58 @@ def save_node_identity(auth_state_dir: str, patch: dict) -> dict:
     return load_node_identity(auth_state_dir)
 
 
+def _extract_https_peer_origins(peer_servers: list[dict] | None, current_host: str = "") -> list[tuple[str, str]]:
+    """Return deduplicated (https_origin, label) tuples for peer servers excluding current_host."""
+    clean_self_host = sanitize_request_host(current_host)
+    normalized = normalize_peer_servers(peer_servers)
+    seen_origins: set[str] = set()
+    results: list[tuple[str, str]] = []
+    for item in normalized:
+        raw_url = item.get("url", "")
+        try:
+            parsed = urllib.parse.urlsplit(raw_url)
+        except ValueError:
+            continue
+        if (parsed.scheme or "").lower() != "https" or not parsed.netloc:
+            continue
+        peer_host = parsed.netloc.lower()
+        if clean_self_host and peer_host == clean_self_host:
+            continue
+        origin = f"https://{peer_host}"
+        if origin in seen_origins:
+            continue
+        seen_origins.add(origin)
+        results.append((origin, str(item.get("label") or "").strip()))
+        if len(results) >= 10:
+            break
+    return results
+
+
+def build_pwa_scope_extensions(peer_servers: list[dict] | None, current_host: str = "") -> list[dict]:
+    """Build Chromium Blink-compliant manifest scope_extensions entries (#344)."""
+    return [
+        {"type": "origin", "origin": origin}
+        for origin, _ in _extract_https_peer_origins(peer_servers, current_host=current_host)
+    ]
+
+
+def build_web_app_origin_association(peer_servers: list[dict] | None, current_host: str = "") -> dict:
+    """Build Chromium ParseAssociatedWebApps JSON mapping valid peer Manifest ID URLs -> {'scope': '/'} (#344)."""
+    assoc: dict[str, dict[str, str]] = {}
+    for origin, label in _extract_https_peer_origins(peer_servers, current_host=current_host):
+        assoc[f"{origin}/"] = {"scope": "/"}
+        if label:
+            full_slug = urllib.parse.quote(label.lower().replace(" ", "-"))
+            if full_slug:
+                assoc[f"{origin}/?id={full_slug}"] = {"scope": "/"}
+            stripped = re.sub(r"\s*\([^)]*\)\s*", " ", label).strip()
+            if stripped and stripped != label:
+                base_slug = urllib.parse.quote(stripped.lower().replace(" ", "-"))
+                if base_slug:
+                    assoc[f"{origin}/?id={base_slug}"] = {"scope": "/"}
+    return assoc
+
+
 def _hex_to_rgba(hex_color: str, alpha: int = 255) -> tuple[int, int, int, int]:
     clean = sanitize_hex_color(hex_color).lstrip("#")
     return (int(clean[0:2], 16), int(clean[2:4], 16), int(clean[4:6], 16), alpha)
