@@ -376,3 +376,39 @@ def test_chat_tool_loop_streaming_and_250_monthly_quota_enforcement(isolated_ana
     assert byok_ok.status_code == 200
     assert byok_ok.json()["usage"]["query_count"] == 1
     assert byok_ok.json()["usage"]["byok_query_count"] == 1
+
+
+def test_raw_sql_and_describe_exclude_muted_commissary_and_residential_rows(isolated_analyst_env):
+    import asyncio
+
+    ws_a = isolated_analyst_env["ws_a"]
+    db_path = ws_a / "shared_database" / "joshua.db"
+
+    # Fixture DB has 2 rows: 1 unmuted (SUNSET ARTISAN BISTRO LLC) and 1 muted=1 (MUTED_RESIDENTIAL).
+    res_cnt = rja.execute_safe_joshua_sql(
+        db_path,
+        "SELECT COUNT(*) AS cnt FROM master_leads",
+        raw_user_query=True,
+    )
+    assert res_cnt["ok"] is True
+    assert res_cnt["rows"][0]["cnt"] == 1
+
+    res_names = rja.execute_safe_joshua_sql(
+        db_path,
+        "SELECT business_name FROM master_leads",
+        raw_user_query=True,
+    )
+    assert [r["business_name"] for r in res_names["rows"]] == ["SUNSET ARTISAN BISTRO LLC"]
+
+    desc_json, _ = asyncio.run(
+        rja.dispatch_joshua_tool(
+            "describe_workspace_data",
+            {},
+            ws_dir=ws_a,
+            operator_id="op_alpha123",
+            seat_email="alpha@example.com",
+            raw_token=isolated_analyst_env["tok_a"],
+        )
+    )
+    desc = json.loads(desc_json)
+    assert desc["tables"]["master_leads"]["row_count"] == 1

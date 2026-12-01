@@ -1129,6 +1129,27 @@ def execute_safe_joshua_sql(
     master_cols = {c.lower() for c in _get_table_columns(db_path, "master_leads")}
     disallowed_physical_cols = master_cols - SAFE_MASTER_COLUMNS_SET
 
+    # Issue #585: Automatically exclude muted='1' rows (residential, unmatched, commissary & mail-drop hubs)
+    # on raw SQL queries against master_leads while keeping hoarded rows in SQLite (0 DELETEs).
+    if (
+        raw_user_query
+        and "muted" in master_cols
+        and re.search(r"\bmaster_leads\b", effective_query, re.IGNORECASE)
+        and "main.master_leads" not in effective_query.lower()
+    ):
+        cte_body = (
+            "master_leads AS (SELECT * FROM main.master_leads "
+            "WHERE COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE'))"
+        )
+        m_rec = re.match(r"^(\s*WITH\s+RECURSIVE\s+)", effective_query, re.IGNORECASE)
+        m_with = re.match(r"^(\s*WITH\s+)", effective_query, re.IGNORECASE)
+        if m_rec:
+            effective_query = f"{m_rec.group(1)}{cte_body}, {effective_query[m_rec.end():]}"
+        elif m_with:
+            effective_query = f"{m_with.group(1)}{cte_body}, {effective_query[m_with.end():]}"
+        else:
+            effective_query = f"WITH {cte_body} {effective_query}"
+
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
@@ -2273,15 +2294,26 @@ async def dispatch_joshua_tool(
                     if r[0] in ALLOWED_TABLES
                 ]
                 for tbl in existing_tables:
-                    cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
                     raw_cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+                    raw_cols_lower = {c.lower() for c in raw_cols}
                     if tbl == "master_leads":
+                        where_parts: list[str] = []
+                        if "muted" in raw_cols_lower:
+                            where_parts.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
+                        if "priority_class" in raw_cols_lower:
+                            where_parts.append("COALESCE(priority_class, '') NOT LIKE 'MUTED%'")
+                            where_parts.append("COALESCE(priority_class, '') NOT LIKE 'ARCHIVED_%'")
+                        w_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+                        cnt = conn.execute(f"SELECT COUNT(*) FROM master_leads{w_sql}").fetchone()[0]
                         safe_cols = [c for c in raw_cols if c.lower() in SAFE_MASTER_COLUMNS_SET]
                     elif tbl == "daily_dossiers":
+                        cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
                         safe_cols = [c for c in raw_cols if c.lower() in SAFE_DOSSIER_COLUMNS_SET]
                     elif tbl == "water_crm_organizations":
+                        cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
                         safe_cols = [c for c in raw_cols if c.lower() in SAFE_WATER_ORG_COLUMNS_SET]
                     else:
+                        cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
                         safe_cols = [c for c in raw_cols if c.lower() in SAFE_WATER_CONTACT_COLUMNS_SET]
                     tables_info[tbl] = {"row_count": cnt, "columns": safe_cols}
             finally:
