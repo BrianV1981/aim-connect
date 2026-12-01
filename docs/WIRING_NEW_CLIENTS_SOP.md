@@ -1,34 +1,54 @@
-# SOP: Wiring a New Operator into a Sovereign Agent Workspace
+# SOP: Provisioning a Mode B Multi-Tenant Operator Seat
 
-This document outlines the standard operating procedure for onboarding a new client/operator so they can interface with an isolated AI agent workspace in `aim-connect`.
+This standard operating procedure covers onboarding an external subscriber/operator seat when running AIM-Connect in **Mode B — Multi-Tenant Sandbox & Per-Contract Database Gateway**.
 
-## 1. Identify the Operator ID
-The operator's workspace is driven by their email address (or an opaque registry ID). By default, convert the primary email into the `operator_id` format by replacing non-alphanumeric characters (`@`, `.`) with underscores:
-- **Example:** `jane.doe@example.com` -> `jane_doe_example_com`
+> [!IMPORTANT]
+> **Mode B Prerequisites (Disabled by Default in Mode A):**
+> 1. Set `AIM_ENABLE_HOSTED_MODULES=true` in `.env` (personal Mode A installs default to `false` and reject JWT `/ws` seats with `WS 4003`).
+> 2. Install Linux Bubblewrap (`sudo apt-get install -y bubblewrap` providing `bwrap`).
+> 3. Configure a strong 64-character hex `AIM_GATEWAY_SIGNING_SECRET` (`openssl rand -hex 32`; placeholder strings are rejected at runtime).
+> 4. *(Optional)* Set `AIM_ADMIN_CLI_EMAILS` only for trusted operator emails permitted to spawn `admin-cli`, and `AIM_SMTP_*` if seats send email via loopback `/api/sandbox/email-relay`.
 
-## 2. Provision the Sovereign Workspace
-The `aim-connect` backend isolates every user in their own physical directory structure under `agent_workspaces/`. Create or clone your agent template repository to provision their environment:
+---
+
+## 1. Resolve the Canonical `workspace_id`
+
+`ws_handler.resolve_workspace_id_for_email(email)` maps a verified JWT email (`"e"` claim) to `agent_workspaces/agent-<workspace_id>/`:
+
+1. **External Registry Lookup (Optional):** If an external operator registry module is present (`core.identity.resolve_workspace_id_for_email`), AIM-Connect resolves opaque registry IDs (e.g., `op_01hxyz...`).
+2. **Standalone Fallback (Default):** Lowercases and replaces **every non-alphanumeric character** (`re.sub(r"[^a-zA-Z0-9]", "_")`) with an underscore:
+   - `Jane.Doe+ops@Example.com` → `jane_doe_ops_example_com`
+
+---
+
+## 2. Provision the Isolated Seat Directory
+
+Create the tenant's workspace and per-contract `shared_database/` directory (`AIM_CONNECT_ROOT` defaults to the repository root):
+
 ```bash
-mkdir -p "$AIM_CONNECT_ROOT/agent_workspaces/agent-<operator_id>/shared_database"
+export AIM_CONNECT_ROOT="${AIM_CONNECT_ROOT:-$(pwd)}"
+mkdir -p "$AIM_CONNECT_ROOT/agent_workspaces/agent-<workspace_id>/shared_database"
 ```
-> **Note:** `AIM_CONNECT_ROOT` defaults to the project root.
 
-## 3. Configure Operator Parameters
-If your external dashboard or data pipeline uses per-operator configuration files, place or generate the operator's configuration before seeding their workspace database.
+---
 
-## 4. Seed the Shared Database (Optional)
-If your agent harness queries a local SQLite database inside the sandbox, initialize or copy the operator's SQLite database into their `shared_database/` directory:
+## 3. Seed Per-Contract SQLite Data (Optional)
+
+Place or initialize the tenant's contract database inside `shared_database/`:
 
 ```bash
-sqlite3 "$AIM_CONNECT_ROOT/agent_workspaces/agent-<operator_id>/shared_database/joshua.db" "VACUUM;"
+sqlite3 "$AIM_CONNECT_ROOT/agent_workspaces/agent-<workspace_id>/shared_database/joshua.db" "VACUUM;"
 ```
-*Note: The `shared_database` folder in the operator's workspace is mounted read/write inside the Bubblewrap (`bwrap`) sandbox across all harnesses.*
 
-## 5. Verify the Sandbox Bridge
-Check the following directory to ensure the workspace was initialized successfully:
+*   Inside `bwrap`, `shared_data_dir` is mounted at `{workspace_dir}/shared_database`.
+*   Gateway API routes (`GET /api/v1/leads` and `/api/joshua/*`) enforce `verify_gateway_jwt` purpose checks (`"p": "leads-dashboard"` / `"ai-analyst"`), read-only `SQLITE_SELECT` authorizers, `SAFE_MASTER_COLUMNS` projection, `muted='1'` row exclusion (including schema-qualified CTE guards), and monthly turn metering.
+
+---
+
+## 4. Verify Seat Readiness
+
 ```bash
-ls "$AIM_CONNECT_ROOT/agent_workspaces/agent-<operator_id>/shared_database/"
+ls -la "$AIM_CONNECT_ROOT/agent_workspaces/agent-<workspace_id>/shared_database/"
 ```
 
-### How the Sandbox Works:
-The next time the client connects via the UI, the `aim-connect` backend will automatically execute `bwrap` (Bubblewrap) to launch their agent inside a sandboxed environment. The backend uses `--bind` flags to natively punch a read/write hole to the `shared_database/` folder, allowing all active harnesses to view and update the data simultaneously. See [SANDBOX_MODEL.md](./SANDBOX_MODEL.md) for the full technical spec.
+When the subscriber connects with a valid HMAC-signed gateway JWT (`AIM_GATEWAY_SIGNING_SECRET`), `ws_handler.py` spawns their selected public harness (`opencode`, `grok`, or `agy`) inside a shell-free `bwrap` namespace (`--tmpfs /tmp`, masked home directory, one-shot unlinked `.seat_env_*.json` API key injection). See [SANDBOX_MODEL.md](./SANDBOX_MODEL.md) for the full `bwrap` specification.

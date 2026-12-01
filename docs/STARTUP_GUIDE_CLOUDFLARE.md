@@ -1,48 +1,61 @@
-# AIM-Connect: Manual Startup Guide (Cloudflare)
+# AIM-Connect: Startup Guide (Cloudflare Tunnel)
 
-This guide walks you through manually starting the `aim-connect` servers in the background using **Cloudflare Quick Tunnels**. Cloudflare is great for rapid testing because it requires no account or authentication, though it will assign you a random URL every time it restarts.
+This guide shows how to expose a single-port AIM-Connect deployment (`http://127.0.0.1:8000`) over HTTPS using **Cloudflare Tunnel (`cloudflared`)**.
 
-If the servers shut down, you can spin them back up persistently using detached `tmux` sessions:
-
-## 1. Start the Backend API
-Run this command from the root of the `aim-connect` project to start the Python FastAPI backend in a background session named `aim_backend`:
-```bash
-tmux new-session -d -s aim_backend "cd backend && source venv/bin/activate && uvicorn main:app --host 0.0.0.0 --port 8000 --reload"
-```
-
-## 2. Start the Frontend Vite Server
-Run this command to start the React frontend in a background session named `aim_frontend`:
-```bash
-tmux new-session -d -s aim_frontend "cd frontend && npm run dev -- --host"
-```
-
-## 3. Start the Cloudflare Tunnel
-To expose your frontend over HTTPS quickly without an account, run:
-```bash
-tmux new-session -d -s aim_tunnel "npx -y cloudflared tunnel --url http://localhost:5173"
-```
-*(You will need to check the terminal output of `tmux attach -t aim_tunnel` to find your random `trycloudflare.com` URL)*
+> [!IMPORTANT]
+> **Always Tunnel Port `8000` (Compiled Production Bundle):**
+> Never expose the local Vite development server publicly. Tunneling FastAPI `:8000` ensures all traffic passes through AIM-Connect's `Content-Security-Policy`, HTTPS enforcement, WebSocket `Origin` checks, and `CF-Connecting-IP` rate-limit protections.
 
 ---
 
-### Useful Tmux Commands
+## 1. Build & Start AIM-Connect (`:8000`)
 
-* **View running background servers:**
+From the root of your clone:
+
+```bash
+./scripts/quickstart.sh   # one-time frontend dist/ build + Python virtualenv setup
+./startup.sh              # starts FastAPI on :8000 (prints 3FA credentials on first boot)
+```
+
+---
+
+## 2. Expose Port `8000` via Cloudflare
+
+### Option A: Named Cloudflare Tunnel (Recommended for Permanent Domains)
+1. Create a dedicated tunnel for this machine (`cloudflared tunnel create aim-node-1`). **Never reuse the same tunnel UUID across two machines simultaneously.**
+2. Configure `~/.cloudflared/config.yml` (adding `protocol: http2` prevents residential UDP/QUIC buffer drops on heavy terminal streams):
+   ```yaml
+   tunnel: <YOUR-TUNNEL-UUID>
+   credentials-file: /home/<user>/.cloudflared/<YOUR-TUNNEL-UUID>.json
+   protocol: http2
+
+   ingress:
+     - hostname: aim.example.com
+       service: http://127.0.0.1:8000
+     - service: http_status:404
+   ```
+3. Set `CLOUDFLARED_CONFIG="$HOME/.cloudflared/config.yml"` in `.env` and re-run `./startup.sh` (or install supervised boot units via `./scripts/install-headless-boot.sh --install --start`).
+
+### Option B: Ephemeral Quick Tunnel (Rapid Testing Without a Domain)
+```bash
+tmux new-session -d -s aim_quick_tunnel "cloudflared tunnel --url http://127.0.0.1:8000"
+tmux capture-pane -pt aim_quick_tunnel | grep trycloudflare.com
+```
+
+---
+
+## 3. Safe Service Operations
+
+* **Recycle only the `:8000` backend (keeps tunnels and agent sessions alive):**
+  ```bash
+  ./backend/restart_server.sh
+  ```
+* **Inspect running `tmux` sessions:**
   ```bash
   tmux ls
   ```
-* **Watch a server live (Attach):**
+* **Stop only a temporary Quick Tunnel session:**
   ```bash
-  tmux attach -t aim_backend
+  tmux kill-session -t aim_quick_tunnel
   ```
-  *(To leave the server running and detach your view, press `Ctrl+B`, then press `D`)*
-
-* **Kill a specific server:**
-  ```bash
-  tmux kill-session -t aim_frontend
-  ```
-
-* **Kill EVERYTHING:**
-  ```bash
-  tmux kill-server
-  ```
+  *(Avoid destroying the entire `tmux` server indiscriminately, as doing so terminates all active AI agent workspaces).*

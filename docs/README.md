@@ -1,36 +1,49 @@
-# 📖 The Sovereign Wiki
+# 📖 AIM-Connect Documentation Wiki
 
-Welcome to the **aim-connect** knowledge base. 
+Welcome to the **AIM-Connect** documentation hub.
 
-While the root `README.md` is designed to get you up and running as quickly as possible, this local Wiki is designed for deep dives. This is where we document the philosophy, the architectural decisions, security hardening, and the raw cypherpunk ethos behind sovereign computing.
-
-By keeping this Wiki inside the `docs/` folder instead of a separate GitHub Wiki repository, we ensure that the documentation stays perfectly synced with the codebase and remains instantly accessible to any autonomous AI agents operating within this environment.
+While the root [README.md](../README.md) provides a 3-command quick start, this `docs/` directory contains architecture specs, deployment topologies, operational SOPs, and historical design records.
 
 ---
 
-## 🏛️ Architecture & Engineering
+## 🧭 Dual-Use Architecture Overview
 
-Deep dives into the technical stack, how the WebSocket-to-PTY bridge works, agent sandboxing, and the modular backend structure.
+AIM-Connect supports two distinct operating modes from a single codebase (controlled via `AIM_ENABLE_HOSTED_MODULES` in `.env`):
 
-*   [**Agent Architecture & Handoff Guide**](./AGENT_ARCHITECTURE.md) - The master reference for new agents: module structure, 4-layer auth, bwrap sandboxing, env vars.
-*   [**Sandbox Model (bwrap)**](./SANDBOX_MODEL.md) - Technical spec for Bubblewrap filesystem isolation per agent.
-*   [**Multi-Server Architecture**](./MULTI_SERVER_ARCHITECTURE.md) - Hub & Spoke design for managing remote server fleets.
+1. **Mode A — Personal / Self-Hosted AI Fleet Cockpit (`AIM_ENABLE_HOSTED_MODULES=false`, Default):** Supervises local `tmux` coding agents (`Claude Code`, `Codex`, `OpenCode`, `Grok`, `Antigravity`), Co-Pilot Browser (`CDP :9222`), Split-Pane Monaco IDE, SQLite `FTS5` Forensics, Neural TTS, and Cold-Boot Selective Restore with OS user shell access.
+2. **Mode B — Multi-Tenant Sandbox & Database Gateway (`AIM_ENABLE_HOSTED_MODULES=true`, Opt-In):** Provisions isolated Linux Bubblewrap (`bwrap`) subscriber seats and metered read-only/per-contract SQLite workspaces authenticated via HMAC-signed gateway JWTs.
+
+Both modes can run independently or pair across personal workstations and cloud VPS nodes via the Multi-Server Switcher (`AIM_PEER_SERVERS`).
+
+---
+
+## 🏛️ Architecture & Security
+
+*   [**Agent Architecture & Handoff Guide**](./AGENT_ARCHITECTURE.md) — Complete `backend/` module map, 4-layer auth & session-prefix RBAC, WebSocket PTY & E2EE framing, and Mode A / Mode B boundaries.
+*   [**Sandbox Model (`bwrap`)**](./SANDBOX_MODEL.md) — Mode B Bubblewrap filesystem isolation, shell-free `argv` spawning, read-only CLI mounts, and one-shot secret injection.
+*   [**Multi-Server Architecture**](./MULTI_SERVER_ARCHITECTURE.md) — Pairing multiple AIM-Connect servers via `node_identity.json`, mutual PWA `scope_extensions`, and FIDO2 Passkeys.
 
 ## 🌐 Deployment & Networking
 
-Advanced configuration guides for exposing your sovereign terminal to the outside world safely.
+*   [**Headless Boot, Supervised `systemd` & Break-Glass Recovery**](./HEADLESS_BOOT_AND_RECOVERY.md) — Out-of-`tmux` `systemd --user` supervision (`:8000`), Two-Stage Safe-Boot selective session restore, Windows 11 WSL2 `ONSTART`, and Tailscale SSH recovery.
+*   [**Self-Hosted Reverse Proxy Architecture (Caddy)**](./SELF_HOSTED_PROXY_ARCHITECTURE.md) — Exposing port `8000` directly on a static-IP VPS with automatic Let's Encrypt TLS via Caddy.
+*   [**Startup Guide (Cloudflare Tunnel)**](./STARTUP_GUIDE_CLOUDFLARE.md) — Exposing `:8000` over Cloudflare Named or Quick Tunnels without port forwarding.
+*   [**Startup Guide (Ngrok)**](./STARTUP_GUIDE_NGROK.md) — Exposing `:8000` over an authenticated static Ngrok HTTPS endpoint.
 
-*   [**Startup Guide (Ngrok)**](./STARTUP_GUIDE_NGROK.md) - Manual startup with Ngrok tunneling.
-*   [**Startup Guide (Cloudflare)**](./STARTUP_GUIDE_CLOUDFLARE.md) - Alternative tunneling with Cloudflare.
+## 🔧 Operations & UI Reference
 
-## 🔧 Operations
+*   [**Mobile Keyboard & Terminal Shortcuts**](./TERMINAL_SHORTCUTS.md) — Difference between `STANDARD ABC` (sticky `Ctrl` + QWERTY) and `HACKER KEYS` quick-action touch decks, plus essential `readline` / `tmux` shortcuts.
+*   [**SOP: Wiring New Mode B Clients**](./WIRING_NEW_CLIENTS_SOP.md) — Standard operating procedure for provisioning Mode B `agent_workspaces/agent-<id>/` directories and per-contract SQLite databases.
 
-*   [**Headless Boot, Supervised Systemd & Break-Glass Recovery**](./HEADLESS_BOOT_AND_RECOVERY.md) - OS-supervised control plane (`:8000` / `cloudflared` outside `tmux`), Two-Stage Safe-Boot selective session restore, WSL2 `ONSTART`, and Tailscale SSH recovery.
-*   [**Wiring New Clients**](./WIRING_NEW_CLIENTS_SOP.md) - SOP for onboarding new operators into the Joshua Matrix.
+## 🗄️ Exploratory & Historical Design Archive
 
-## 🔒 Security & Release History
+Preserved pre-`v2.0` design explorations and articles (superseded where noted by current production specs above):
 
-See the root [SECURITY.md](../SECURITY.md) for the SPA threat model and [CHANGELOG.md](../CHANGELOG.md) for historical audit sprints and version notes.
+*   [**AIM-Connect Native App Whitepaper**](./NATIVE_APP_WHITEPAPER.md) — Exploratory comparison between the shipped PWA (`scope_extensions`) and a hypothetical React Native + OS Widget port.
+*   [**Historical Feature Brief: Native HTML Scrollback**](./MOBILE_SCROLLING_UPGRADE.md) — Early design brief that led to `ScrollbackOverlay.jsx` (`RAW TERM`) and default Markdown `CHAT VIEW`.
+*   [**Historical Vision: Multi-Tenant AI Hosting Platform**](./SOVEREIGN_AI_PLATFORM_VISION.md) — Early conceptual draft that evolved into Mode A (`CHAT VIEW` + `users.json` RBAC) and Mode B (`bwrap` gateway).
+*   [**Historical Launch Article Draft (`v1.6` Era)**](./aim_connect_article.md) — Early long-form essay preserved for background context.
 
----
-*Knowledge is power. Hosted knowledge is a dependency. Local knowledge is sovereignty.*
+## 🔒 Security Policy & Changelog
+
+See the root [SECURITY.md](../SECURITY.md) for vulnerability disclosure and threat model details, and [CHANGELOG.md](../CHANGELOG.md) for release notes.

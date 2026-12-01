@@ -1,4 +1,7 @@
-# Feature Brief: Native HTML Scrollback & Copy Mode Overlay
+# Historical Feature Brief: Native HTML Scrollback & Copy Mode Overlay
+
+> [!NOTE]
+> **Historical Design Record (Pre-`v2.0`):** This early feature brief is preserved for architectural history. In `v2.0+`, AI agent sessions open by default in formatted Markdown **`CHAT VIEW`** (`LiveTranscriptStage.jsx`) with smart stick-to-bottom autoscroll, while **`RAW TERM`** uses `ScrollbackOverlay.jsx` (with sanitized external OSC-8 links and explicit `CLOSE` / `↓` copy-mode exit rather than auto-closing on bottom scroll). See [`AGENT_ARCHITECTURE.md`](./AGENT_ARCHITECTURE.md) for current behavior.
 
 **Target:** `aim-connect` Frontend (`App.jsx`)
 **Inspiration:** [tmuxy (GitHub)](https://github.com/flplima/tmuxy)

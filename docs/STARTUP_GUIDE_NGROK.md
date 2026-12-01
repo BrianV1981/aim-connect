@@ -1,48 +1,48 @@
-# AIM-Connect: Manual Startup Guide (Ngrok)
+# AIM-Connect: Startup Guide (Ngrok)
 
-This guide walks you through manually starting the `aim-connect` servers in the background using **Ngrok** as the primary tunnel. Ngrok is recommended because it provides a permanent, static URL.
+This guide shows how to expose a single-port AIM-Connect deployment (`http://127.0.0.1:8000`) over HTTPS using **Ngrok**.
 
-If the servers shut down, you can spin them back up persistently using detached `tmux` sessions:
-
-## 1. Start the Backend API
-Run this command from the root of the `aim-connect` project to start the Python FastAPI backend in a background session named `aim_backend`:
-```bash
-tmux new-session -d -s aim_backend "cd backend && source venv/bin/activate && uvicorn main:app --host 0.0.0.0 --port 8000 --reload"
-```
-
-## 2. Start the Frontend Vite Server
-Run this command to start the React frontend in a background session named `aim_frontend`:
-```bash
-tmux new-session -d -s aim_frontend "cd frontend && npm run dev -- --host"
-```
-
-## 3. Start the Ngrok Tunnel
-To expose your frontend over HTTPS using your static Ngrok domain, run:
-```bash
-tmux new-session -d -s aim_tunnel "ngrok http --url=your-static-domain.ngrok-free.dev 5173"
-```
-*(Make sure you have authenticated the ngrok CLI with your authtoken first!)*
+> [!IMPORTANT]
+> **Always Tunnel Port `8000` (Compiled Production Bundle):**
+> Never expose the local Vite development server publicly. Tunneling FastAPI `:8000` ensures all traffic receives AIM-Connect's `Content-Security-Policy`, HTTPS/Origin enforcement, and per-IP rate limiting.
 
 ---
 
-### Useful Tmux Commands
+## 1. Build & Start AIM-Connect (`:8000`)
 
-* **View running background servers:**
-  ```bash
-  tmux ls
-  ```
-* **Watch a server live (Attach):**
-  ```bash
-  tmux attach -t aim_backend
-  ```
-  *(To leave the server running and detach your view, press `Ctrl+B`, then press `D`)*
+From the root of your clone:
 
-* **Kill a specific server:**
-  ```bash
-  tmux kill-session -t aim_frontend
-  ```
+```bash
+./scripts/quickstart.sh   # one-time frontend dist/ build + Python virtualenv setup
+./startup.sh              # starts FastAPI on :8000 (prints 3FA credentials on first boot)
+```
 
-* **Kill EVERYTHING:**
+---
+
+## 2. Start the Ngrok HTTPS Tunnel to `:8000`
+
+Authenticate your local `ngrok` CLI once (`ngrok config add-authtoken <TOKEN>`), then bind your static Ngrok HTTPS domain to `127.0.0.1:8000`:
+
+```bash
+tmux new-session -d -s aim_ngrok "ngrok http --url=your-static-domain.ngrok-free.app 8000"
+```
+
+*(Note: AIM-Connect does not read Ngrok tokens from `.env`; `ngrok` manages its own CLI config under `~/.config/ngrok/ngrok.yml`).*
+
+---
+
+## 3. Safe Service Operations
+
+* **Recycle only the `:8000` backend without dropping your tunnel:**
   ```bash
-  tmux kill-server
+  ./backend/restart_server.sh
   ```
+* **Watch the Ngrok tunnel status:**
+  ```bash
+  tmux attach -t aim_ngrok   # detach with Ctrl+B, then D
+  ```
+* **Stop only the Ngrok tunnel session:**
+  ```bash
+  tmux kill-session -t aim_ngrok
+  ```
+  *(Avoid destroying the entire `tmux` server indiscriminately, as doing so terminates all active AI agent workspaces).*

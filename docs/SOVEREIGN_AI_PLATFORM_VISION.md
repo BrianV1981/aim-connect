@@ -1,4 +1,7 @@
-# Sovereign A.I. Hosting Platform: The Vision
+# Historical Vision Draft: Self-Hosted Multi-Tenant A.I. Platform
+
+> [!NOTE]
+> **Historical Design Record (Pre-`v2.0`):** This early conceptual draft predates AIM-Connect's Dual-Use architecture. Rather than splitting into a separate `aim-chat` repo or `.env` dual-PINs, AIM-Connect shipped unified **`CHAT VIEW` + `RAW TERM`** inside one React SPA, `users.json` multi-user session-prefix RBAC in **Mode A**, and opt-in `bwrap` + HMAC JWT subscriber sandboxes in **Mode B** (`AIM_ENABLE_HOSTED_MODULES=true`). See [`README.md`](../README.md) and [`AGENT_ARCHITECTURE.md`](./AGENT_ARCHITECTURE.md) for current ground truth.
 
 ## 1. Executive Summary
 The ultimate goal of this project is to evolve beyond a simple remote server management tool into a **Self-Hosted, Multi-Tenant A.I. Platform**. 

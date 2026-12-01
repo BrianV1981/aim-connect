@@ -1,84 +1,54 @@
-# True Sovereignty: The Self-Hosted Reverse Proxy Architecture
+# Self-Hosted Reverse Proxy Architecture (Caddy + Static IP)
 
-If you have a server with a **Static IP address** (e.g., a DigitalOcean VPS, an AWS EC2 instance, or a business/home network with a static IP and port-forwarding access), you do not need third-party tunneling services like Ngrok or Cloudflare. 
-
-You can achieve **True Sovereignty** by routing your own domains directly to your hardware. This path requires a bit more initial setup, but gives you absolute control, zero monthly fees for tunnels, and infinite scalability.
+If your server has a **public static IPv4/IPv6 address** (such as a cloud VPS or dedicated server), you can expose AIM-Connect directly over HTTPS using **Caddy** with automatic Let's Encrypt TLS certificates—no third-party tunnel daemon required.
 
 ---
 
-## 1. The Power of Subdomains
+## 1. Subdomain Layout (`example.com`)
 
-When you own a domain like `tbsoftwash.com`, you have the power to create **infinite subdomains for free** through your DNS provider (e.g., Bluehost).
+Point DNS `A` / `AAAA` records for each AIM-Connect node to its server's static IP:
 
-You can spin up as many servers as you want, and assign each one its own dedicated subdomain. For example, if you want a Hub and 3 Spoke servers:
-* **The Hub:** `agent.tbsoftwash.com` (Points to Server 1's Static IP)
-* **Spoke 1:** `db-server.tbsoftwash.com` (Points to Server 2's Static IP)
-* **Spoke 2:** `pi-cluster.tbsoftwash.com` (Points to Server 3's Static IP)
-* **Spoke 3:** `office-node.tbsoftwash.com` (Points to Server 4's Static IP)
+* **Primary Node:** `aim.example.com` → Server 1 Static IP
+* **Secondary Node (Optional):** `lab.example.com` → Server 2 Static IP
 
-You simply create a new **A-Record** in your DNS dashboard for each subdomain and point it to the respective static IP.
+Link multiple nodes together via `AIM_PEER_SERVERS="MAIN|https://aim.example.com|#00FFA3,LAB|https://lab.example.com|#00B8FF"` (see [`MULTI_SERVER_ARCHITECTURE.md`](./MULTI_SERVER_ARCHITECTURE.md)).
 
 ---
 
-## 2. The Architecture: Caddy (The Magic Reverse Proxy)
+## 2. Step-by-Step Production Setup
 
-When a browser connects to `agent.tbsoftwash.com`, it expects standard secure HTTPS traffic on Port 443. However, `aim-connect` runs as an unprotected FastAPI app on Port 8000. 
-
-To bridge this gap, you need a **Reverse Proxy**. While Nginx is the industry standard, **Caddy** is heavily recommended for this architecture because it is incredibly lightweight and handles SSL completely automatically.
-
-### How Caddy Works:
-1. Caddy sits at the front door of your server listening on Port 443 (HTTPS) and Port 80 (HTTP).
-2. When you start Caddy, it automatically reaches out to Let's Encrypt, proves you own the subdomain, and generates a valid SSL certificate for you silently in the background.
-3. When your phone visits `agent.tbsoftwash.com`, Caddy decrypts the secure traffic and forwards it internally to `localhost:8000` where `aim-connect` is running.
-
----
-
-## 3. Step-by-Step Setup Guide
-
-### Phase 1: DNS Setup
-1. Log into your domain registrar (e.g., Bluehost).
-2. Go to the DNS Zone Editor.
-3. Create a new **A-Record**.
-4. Set the host/name to `agent` (or whatever you want).
-5. Set the Value/IP to your server's Public Static IP.
-
-### Phase 2: Server Prep
-Make sure your server's firewall allows incoming web traffic. 
+### Phase 1: Firewall & Host Prerequisites
+Allow inbound HTTP (ACME challenge) and HTTPS, while keeping port `8000` closed to the public internet:
 ```bash
-# Ubuntu/Debian Example
 sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
 ```
 
-### Phase 3: Install and Configure Caddy
-1. Install Caddy on your Linux server following their official instructions (`apt install caddy`).
-2. Open the Caddy configuration file (usually `/etc/caddy/Caddyfile`).
-3. Replace the entire contents with this exact block (replacing the domain):
+### Phase 2: Build & Start AIM-Connect on `:8000`
+In production, FastAPI serves the compiled `frontend/dist` bundle directly on port `8000` (never run Vite `npm run dev` in production):
+```bash
+./scripts/quickstart.sh
+AIM_HOST=127.0.0.1 ./startup.sh
+```
+*(For unattended reboot recovery on `systemd` Linux hosts, run `./scripts/install-headless-boot.sh --install --configure-tmux --start`; see [`HEADLESS_BOOT_AND_RECOVERY.md`](./HEADLESS_BOOT_AND_RECOVERY.md)).*
+
+### Phase 3: Configure Caddy (`/etc/caddy/Caddyfile`)
+Install Caddy (`sudo apt-get install -y caddy`) and proxy HTTPS + WebSockets to loopback `127.0.0.1:8000`. Because Caddy connects from `127.0.0.1`, AIM-Connect's `resolve_client_ip()` and `is_secure_transport()` automatically honor `X-Forwarded-For` and `X-Forwarded-Proto: https`:
 
 ```caddyfile
-agent.tbsoftwash.com {
-    reverse_proxy localhost:8000
+aim.example.com {
+    reverse_proxy 127.0.0.1:8000
 }
 ```
 
-4. Restart Caddy to apply the changes:
+Reload Caddy:
 ```bash
-sudo systemctl restart caddy
+sudo systemctl reload caddy
 ```
-
-### Phase 4: Start AIM-Connect
-Now, instead of running an Ngrok tunnel, you just spin up your backend and frontend in the background!
-```bash
-tmux new-session -d -s aim_backend "cd backend && source venv/bin/activate && uvicorn main:app --host 127.0.0.1 --port 8000 --reload"
-tmux new-session -d -s aim_frontend "cd frontend && npm run dev"
-```
-
-*Note: In a true proxy environment, you only need to run the `backend` since it is configured to serve the production-built React assets directly, saving you from running the Node `npm run dev` server in production!*
 
 ---
 
-## 4. The Result
+## 3. Verifying Your Deployment
 
-Within seconds of restarting Caddy, your server will have a beautiful, secure HTTPS connection. You can now visit `https://agent.tbsoftwash.com` on your phone.
-
-You have eliminated the middleman. You are running 100% sovereign infrastructure using your own domain, your own IPs, and your own hardware.
+1. Check local health: `curl -sf https://aim.example.com/api/health`
+2. Visit `https://aim.example.com` from your phone or laptop browser, sign in with your 3FA credentials printed on first boot, and optionally register a **FaceID / TouchID** passkey in **Settings → Security**.

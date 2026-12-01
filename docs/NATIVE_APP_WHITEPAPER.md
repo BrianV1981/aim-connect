@@ -1,5 +1,8 @@
 # AIM-Connect Native: Architectural Whitepaper
 
+> [!NOTE]
+> **Exploratory / Historical Whitepaper:** AIM-Connect remains a zero-install Progressive Web App (PWA). Note that `v2.0+` solved multi-server full-screen PWA switching natively via Web App Manifest `scope_extensions` (`#344`) and mobile scrolling via Markdown `CHAT VIEW` + `ScrollbackOverlay.jsx`.
+
 **Status:** Exploratory / Conceptual
 **Objective:** Evaluate the transition of AIM-Connect from a Progressive Web App (PWA) to a Native Mobile Application (React Native / Expo) to achieve absolute hardware sovereignty.
 
@@ -9,7 +12,7 @@
 
 AIM-Connect was built as a PWA to achieve frictionless deployment. However, web browsers (Safari/Chrome) aggressively sandbox web applications, leading to friction that cannot be solved with pure JavaScript:
 
-*   **Canvas Hijacking (`xterm.js`):** Terminal emulators render via `<canvas>`. This completely breaks native OS touch events, meaning the user cannot long-press to paste, nor use the native magnifying glass for cursor placement.
+*   **Terminal Grid Touch Limits (`xterm.js`):** Terminal emulators render a custom DOM/canvas character grid rather than standard flowing paragraphs. This breaks native OS long-press text selection and magnifying-glass cursor placement (mitigated in `v2.0+` by `CHAT VIEW` and `ScrollbackOverlay`).
 *   **Aggressive Suspension:** When a user switches to another app (e.g., to read a text message), iOS/Android suspends the browser tab after ~30 seconds. This instantly kills the Tmux WebSocket, forcing a reconnection sequence upon returning.
 *   **Hardware Abstraction:** Web APIs for Voice Dictation (`SpeechRecognition`) and Haptics (`navigator.vibrate`) are unreliable across different OS versions and often require constant permission prompts.
 

@@ -1,191 +1,145 @@
 # A.I.M. Connect — Agent Architecture & Handoff Guide
 
-> **MANDATE:** If you are a new AI agent assigned to this repository, read this document carefully before making any code changes. This project relies on a deeply integrated, stateful architecture bridging a Python FastAPI backend, a React/Vite frontend, and raw system `tmux` and `pty` processes.
+> **MANDATE:** Read this architectural reference before modifying backend routes, WebSocket handlers, or frontend state managers. AIM-Connect bridges a Python FastAPI control plane, a React 19 + Vite SPA (`xterm.js` + locally bundled `monaco-editor`), system `tmux` / PTY processes, Chrome DevTools Protocol (`:9222`), and optional Bubblewrap (`bwrap`) sandboxes.
 
-> **Last Updated:** 2026-08-10 (post-security-hardening sprint #157–#174)
-
----
-
-## 1. Core Architecture
-
-AIM-Connect is a **Sovereign Web Terminal + Multi-Tenant AI Agent Platform**. It uses WebSockets to pipe raw byte streams from system pseudo-terminals (PTYs) directly into an `xterm.js` canvas in a React web app. Each customer (operator) gets their own sandboxed AI agent workspace running inside `bwrap` (Bubblewrap) filesystem isolation.
-
-*   **Backend (`/backend`):** A Python FastAPI server split across 8 modules, running via `uvicorn`. Handles multi-factor authentication, WebSocket binary streams, PTY bridging, tmux session management, and bwrap sandboxing.
-*   **Frontend (`/frontend`):** A React app built with Vite. Uses `xterm.js` with custom DOM manipulation (Visual Viewport listeners) for mobile keyboard compatibility.
+> **Last Updated:** 2026-12-01 (`v2.0.1` — Post-6-Wave EGM Remediation `#345`–`#358`)
 
 ---
 
-## 2. Backend Module Structure
+## 1. Dual-Use Operating Model (`Mode A` vs. `Mode B`)
 
-The backend was split from a monolithic `main.py` into logical modules using FastAPI `APIRouter`:
+AIM-Connect supports two explicit operating modes controlled by `AIM_ENABLE_HOSTED_MODULES` (`backend/feature_flags.py`):
 
-```
+1. **Mode A — Personal / Self-Hosted AI Fleet Cockpit (`AIM_ENABLE_HOSTED_MODULES=false`, Default):**
+   - Supervises local `tmux` sessions running `Claude Code`, `Codex`, `OpenCode`, `Grok`, `Antigravity`, or standard shells as the host OS user.
+   - Provides formatted `CHAT VIEW` + `RAW TERM` (`xterm.js`), Co-Pilot Browser V2 (`CDP :9222`), Split-Pane Monaco IDE + Git Diffs, SQLite `FTS5` Forensics, Cold-Boot Selective Restore, and optional `users.json` session-prefix RBAC.
+   - Mode B multi-tenant `/ws` JWT branches and `/api/joshua/*` + `/api/v1/leads` routers are unmounted/rejected (`WS 4003`).
+2. **Mode B — Multi-Tenant Sandbox & Per-Contract Database Gateway (`AIM_ENABLE_HOSTED_MODULES=true`, Opt-In):**
+   - Lazily mounts hosted gateway routers and enables HMAC-signed JWT authentication (`AIM_GATEWAY_SIGNING_SECRET`) on `/ws`, `/api/joshua/*`, `/api/v1/leads`, and `/api/fleet/*`.
+   - Spawns per-subscriber Linux Bubblewrap (`bwrap`) sandboxes inside `agent_workspaces/agent-<id>/` with read-only `SQLITE_SELECT` authorizers and metered query budgets.
+
+---
+
+## 2. Backend Module Structure (`backend/`)
+
+```text
 backend/
-├── main.py               Orchestrator: app setup, middleware, config, token management
-├── routes_auth.py         POST /api/auth, POST /api/logout, GET /api/health
-├── routes_sessions.py     Tmux session CRUD, E2EE settings, scrollback capture
-├── routes_files.py        File explorer CRUD, macros
-├── routes_agents.py       Agent data ingestion, integrations, Grok OAuth, history, download
-├── routes_fleet.py        Fleet dashboard session list/kill (JWT-authenticated)
-├── routes_webauthn.py     WebAuthn passkey register/authenticate
-├── ws_handler.py          WebSocket /ws endpoint, PTY bridge, bwrap sandbox spawning
-├── webauthn_manager.py    WebAuthn credential storage and verification logic
-└── e2ee.py                End-to-end encryption helpers
+├── main.py                      FastAPI orchestrator, trusted-proxy HTTPS/CSP middleware, auth/token state
+├── config.py                    Shared runtime flags (ENABLE_E2EE, E2EE_SECRET) mutated atomically across modules
+├── feature_flags.py             AIM_ENABLE_HOSTED_MODULES gate separating Mode A from Mode B
+├── harness_registry.py          Single source of truth classifying claude, codex, opencode, grok, and agy
+├── harness_transcript.py        Transcript normalization helpers for multi-harness JSONL streams
+├── ws_handler.py                WebSocket /ws bridge (Plane A admin PTY + Mode B shell-free bwrap argv spawn)
+├── e2ee.py                      Salted PBKDF2-HMAC-SHA256 (AIM2) + legacy SHA-256 AES-256-GCM framing
+├── routes_auth.py               POST /api/auth (3FA + multi-slot TOTP replay cache), /api/logout, /api/health
+├── routes_webauthn.py           FIDO2 Passkey registration & login with server-origin + peer allowlist checks
+├── webauthn_manager.py          0600 webauthn.json storage & 60s-TTL atomic nonce challenge consumption
+├── node_identity.py             Server badge metadata, AIM_PEER_SERVERS parsing, & PWA scope_extensions
+├── routes_sessions.py           Tmux fleet telemetry, session CRUD, Cold-Boot restore, E2EE toggle, Neural TTS
+├── pane_sessions.py             Exact per-pane CLI conversation manifest for Cold-Boot Selective Restore
+├── recent_sessions.py           MRU session tracker persisted in AIM_AUTH_DIR
+├── tmux_workspace_manager.py    tmux-resurrect snapshot parser, Empty-Save Guardrail, & selective restore
+├── routes_forensics.py          Live CHAT VIEW tailing (Claude/Codex/OpenCode/Grok/AGY), History Vault, FTS5 DB
+├── routes_browser.py            Co-Pilot Browser V2 CDP (:9222) proxy, /ws/browser screencast, tab leases, maps
+├── routes_files.py              Symlink-safe File Explorer CRUD, Git diffs, .env/AUTH_STATE_DIR deny guards
+├── dashboard_jwt.py             Shared HMAC-SHA256 gateway JWT verifier (purpose, expiry, placeholder reject)
+├── sandbox_smtp.py              Expiring workspace-bound loopback SMTP relay tokens & secret redaction
+├── routes_agents.py             Mode B workspace setup, Grok OAuth, sandboxed /history HTML, symlink-safe /download
+├── routes_fleet.py              Mode B JWT-authenticated subscriber session list/kill
+├── routes_api.py                Mode B metered GET /api/v1/leads routed through SAFE_MASTER_COLUMNS & mute CTE
+├── routes_joshua_analyst.py     Mode B Territory Analyst SSE loop, SQLITE_SELECT authorizer, & IP-pinned web_recon
+├── tickets_bridge.py            Mode B PostgREST exact-match support ticket helper
+├── opencode_providers.py        Mode B OpenCode provider config writer (pure JSON, zero shell interpolation)
+├── opencode_skills.py           Mode B read-only skill mount builder for OpenCode sandboxes
+└── grok_auth.py                 Mode B Grok OAuth PKCE helper
 ```
 
-### Shared State (lives in `main.py`, imported by modules)
+### Shared State & Path Portability (`main.py`)
 
-| Symbol | Purpose |
-|--------|---------|
-| `app` | The FastAPI application instance |
-| `VALID_API_TOKENS` | In-memory token dict, persisted to `tokens.json` |
-| `verify_token` | FastAPI `Depends()` — validates `X-API-Token` header |
-| `require_admin` | FastAPI `Depends()` — rejects non-admin users (403) |
-| `AIM_CONNECT_ROOT` | Project root, configurable via env var |
-| `HOME_DIR` | `os.path.expanduser("~")` |
-| `AGENT_WORKSPACES_DIR` | `{AIM_CONNECT_ROOT}/agent_workspaces` |
-
-### Path Portability
-
-All paths are built from three constants. **There are zero hardcoded `/home/<user>` paths in the codebase.** Override via environment:
-
-```bash
-export AIM_CONNECT_ROOT="/opt/aim-connect"  # defaults to parent of backend/
-```
+All filesystem paths resolve dynamically from `AIM_CONNECT_ROOT` and `AUTH_STATE_DIR` (`AIM_AUTH_DIR`, defaulting to `backend/` on bare metal and `/app/auth_data` in Docker)—there are zero hardcoded `/home/<user>` paths in runtime code.
 
 ---
 
-## 3. Authentication Model (4-Layer)
+## 3. Authentication, Transport Trust & E2EE
 
-A.I.M. Connect implements up to 4 authentication factors, layered for defense-in-depth:
-
-### Layer 1: Passphrase (the "Name" field)
-The login screen's "Name" field is actually a **stealth passphrase**. It's bcrypt-hashed and stored in `backend/passphrase.hash`. This deters casual probing — most attackers won't even know it's a security field.
-
-### Layer 2: Password
-A standard password, bcrypt-hashed and stored in `backend/password.hash`.
-
-### Layer 3: TOTP (Time-Based One-Time Password)
-A 6-digit Google Authenticator / Authy code. The TOTP secret is in `backend/totp.secret`. A QR code is printed to the server console on first run for enrollment. Replay protection prevents reuse of the same code within its time window.
-
-### Layer 4: WebAuthn / Biometric (Optional)
-**FaceID, TouchID, Windows Hello, or hardware security keys** via the WebAuthn / FIDO2 standard. Once registered, operators can authenticate with a single biometric scan instead of entering TOTP codes. Credentials are stored in `backend/webauthn.json`.
-
-Configuration:
-```bash
-WEBAUTHN_RP_ID="your-domain.com"  # Optional; defaults to incoming request hostname
-```
-
-### Token Lifecycle
-1. Client POSTs all auth factors to `POST /api/auth`
-2. Server issues an opaque `secrets.token_hex(32)` token with a 4-hour TTL
-3. Client sends the token via `X-API-Token` header on all API calls
-4. WebSocket auth: client sends `{"type": "auth", "token": "..."}` within 10 seconds
-5. `POST /api/logout` deletes the token
-6. Expired tokens are pruned on server startup
-
-### Route Protection
-- **All admin routes** (files, sessions, macros, scrollback, agent settings, integrations) require `verify_token` + `require_admin`
-- **Fleet/dashboard routes** (history, download, fleet sessions) use HMAC-signed JWTs from the LeadDeed dashboard
-- **WebAuthn register** requires `verify_token`; WebAuthn authenticate is open (it IS the auth)
+1. **Trusted Proxy Resolution (`resolve_client_ip` & `is_secure_transport`):**
+   - `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Forwarded-Proto` are honored **only** when the immediate peer socket IP is loopback (`127.0.0.1` / `::1`) or listed in `AIM_TRUSTED_PROXIES`.
+   - Both HTTP middleware and WebSocket endpoints (`/ws`, `/ws/browser`) enforce HTTPS (or `AIM_TAILSCALE_MODE=true` CGNAT / `ALLOW_HTTP=true`), `ALLOWED_IPS`, and `Origin` allowlists.
+2. **4-Layer Mode A Auth & RBAC:**
+   - Stealth Passphrase (`passphrase.hash`) + Password (`password.hash`) + TOTP (`totp.secret`, `90s` multi-slot replay window) — or server-bound FIDO2 WebAuthn Passkeys (`webauthn.json`).
+   - Multi-user accounts in `users.json` with `role: "user"` enforce `prefix` scoping across both REST (`/api/sessions`) and WebSocket (`/ws`) session attachment.
+3. **WebSocket E2EE (`e2ee.py` / `frontend/src/e2ee.js`):**
+   - Plane A uses versioned `AIM2` framing (`PBKDF2-HMAC-SHA256`, `100,000` iterations, random 16-byte salt + 12-byte IV + `AES-256-GCM`) with `v1` fallback; runtime toggles update `backend/config.py` immediately without restart.
 
 ---
 
-## 4. Infrastructure & Process Management
+## 4. Infrastructure Supervision & Service Recycling
 
-This application runs persistently using `tmux` sessions. **Do not use standard backgrounding (`&`) to run core services.**
+AIM-Connect supports two process topologies:
 
-### Primary Tmux Session (`aim-connect-workspace`)
+### A. Supervised `systemd --user` Control Plane (Recommended on Linux / WSL2)
+Installed via `./scripts/install-headless-boot.sh --install --configure-tmux`:
+- `aim-connect.service` runs `./startup.sh --foreground` (`:8000`) outside `tmux` (`Restart=always`), so `tmux` restarts never drop the web UI.
+- Optional `aim-mcp.service` (`:8001`) and `aim-cloudflared.service` run alongside it.
 
-1.  **`aim-connect-workspace:servers` (`:8000`):** Runs the Python FastAPI server.
-    *   *Command:* `cd backend && ./venv/bin/python3 ./venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000`
-2.  **`aim-connect-workspace:mcp` (`:8001`, optional):** Runs the sister MCP SSE server if configured via `AIM_MCP_DIR`.
-3.  **`aim-connect-workspace:cloudflared` (optional):** Secure Cloudflare tunnel to the internet if `CLOUDFLARED_CONFIG` is present.
+### B. Fallback Tmux Topology (`aim-connect-workspace`)
+On hosts without `systemd --user` (containers, macOS, minimal environments), `./startup.sh` manages windows inside `aim-connect-workspace`:
+1. **`aim-connect-workspace:servers` (`:8000`):** FastAPI / Uvicorn backend.
+2. **`aim-connect-workspace:mcp` (`:8001`, optional):** Sister MCP SSE server (`AIM_MCP_DIR`).
+3. **`aim-connect-workspace:cloudflared` (optional):** Cloudflare edge tunnel (`CLOUDFLARED_CONFIG`).
 
-### How to Start / Recycle
+### Safe Start & Single-Service Recycle Commands
+
+Always filter `lsof` with `-sTCP:LISTEN` so Chrome or client sockets connected to `:8000` are never killed:
 
 ```bash
 # Idempotent health-check startup (starts only stopped services)
 ./startup.sh
 
-# Recycle only the :8000 FastAPI backend by TCP LISTEN PID
-kill "$(lsof -tiTCP:8000 -sTCP:LISTEN)" && ./startup.sh
+# Preferred helper: cleanly recycles ONLY :8000 (via systemd --user or aim-connect-workspace:servers)
+./backend/restart_server.sh
+
+# Manual TCP LISTEN PID lookup check
+lsof -tiTCP:8000 -sTCP:LISTEN
 ```
 
 ---
 
-## 5. Agent Sandboxing (bwrap)
+## 5. High-Risk Subsystems & Engineering Invariants
 
-Each customer's AI agent session runs inside a **Bubblewrap (`bwrap`)** sandbox with filesystem isolation:
-
-- **Root FS**: Read-only bind of host `/`
-- **Home dir**: Masked with tmpfs (agent cannot see host home files)
-- **CLI tools**: Read-only mounts of `.local/bin`, `.gemini/`, `.grok/bin`, `.opencode/`
-- **Workspace**: Read-write bind of the agent's specific workspace directory
-- **Shared DB**: Read-write bind to `shared_database/` for SQLite access
-
-See [SANDBOX_MODEL.md](./SANDBOX_MODEL.md) for the full technical spec with example `bwrap` commands.
+*   **WebSocket Binary PTY Stream (`ws_handler.py`):** Transports raw PTY bytes in `ArrayBuffer` frames; JSONL transcript tailing (`read_jsonl_lines_from_offset`) reads in binary mode so multi-byte UTF-8 emojis (`🔊`) never desynchronize `f.seek()` byte offsets.
+*   **Concurrent Tmux Paste Buffers:** Always use named buffers (`tmux load-buffer -b <unique_name>` + `tmux paste-buffer -d -b <unique_name>`) via `asyncio.create_subprocess_exec`—never global unnamed `tmux set-buffer`.
+*   **Mobile Virtual Keyboard (`Keyboard.jsx`):** Injects bytes directly over the WebSocket (or into Monaco only when `editorRef.current.hasTextFocus()` is true) while `xterm.js` uses passive `textarea.readOnly` touch handling.
+*   **Persisted `0600` State (`AUTH_STATE_DIR`):** `totp.secret`, `password.hash`, `passphrase.hash`, `tokens.json`, `users.json`, `webauthn.json`, `macros.json`, `pane_sessions.json`, `recent_sessions.json`, `tmux_settings.json`, and `forensics_fts.db` all reside inside `AUTH_STATE_DIR` (`AIM_AUTH_DIR`) and write atomically via `atomic_write_json_0600()`.
 
 ---
 
-## 6. High-Risk Components & Nuances
+## 6. Key Environment Variables (`.env`)
 
-### The WebSocket PTY Bridge (`ws_handler.py`)
-*   Lives in `ws_handler.py` (~1,148 lines) — the largest module.
-*   Transports **raw array buffers**. Do not stringify the terminal data stream or you will corrupt ANSI escape codes.
-*   Uses `os.fork()` + `os.openpty()` to create real pseudo-terminals, then `os.execvp("tmux", ...)` in the child process.
-*   If the user deletes a session from the UI, the PTY process will crash the WebSocket. **The frontend handles this** by sending a `switch_session` command *before* the `DELETE` API call. Do not alter this execution order.
-
-### The Mobile Keyboard (`Keyboard.jsx`)
-*   Native mobile OS keyboards use predictive text buffers that ghost characters in `xterm.js`.
-*   **The Fix:** A Sovereign HTML Keyboard that injects bytes directly into the WebSocket, bypassing native DOM inputs.
-*   **Do not remove the `disableStdin` dynamic toggle** in `App.jsx` — it prevents the native keyboard from appearing while the custom keyboard is open.
-
-### End-to-End Encryption (`e2ee.py`)
-*   Optional AES encryption for WebSocket traffic, controlled by `ENABLE_E2EE=true` in `.env`.
-*   Uses `E2EE_SECRET` from `.env` for key derivation.
-
----
-
-## 7. Secret Files & Security
-
-All secret files live under `backend/` with `600` permissions and are `.gitignore`d:
-
-| File | Content | Rotation |
-|------|---------|----------|
-| `totp.secret` | TOTP base32 secret | Delete file → regenerated on next boot |
-| `password.hash` | bcrypt password hash | `add_user.py` or manual bcrypt |
-| `passphrase.hash` | bcrypt passphrase hash | Same |
-| `tokens.json` | Active session tokens | Auto-pruned on boot; purge = write `{}` |
-| `webauthn.json` | WebAuthn credential store | Delete to reset passkey registrations |
-| `.env` (root) | NGROK, E2EE, signing secrets | Manual edit |
-
-**CI Guard:** `.github/workflows/secret-guard.yml` fails the build if any secret file appears in the git tree.
-
----
-
-## 8. Environment Variables
-
-All configurable via `.env` (see `.env.example` for full list):
+See [`.env.example`](../.env.example) for the complete annotated template:
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `CORS_ORIGINS` | `*` | Comma-separated allowed origins |
-| `TOKEN_TTL` | `14400` (4h) | Token lifetime in seconds |
-| `WEBAUTHN_RP_ID` | `(request hostname)` | WebAuthn relying party domain |
-| `AIM_CONNECT_ROOT` | Auto-detected | Project root directory |
-| `ENABLE_E2EE` | `false` | Enable WebSocket encryption |
-| `E2EE_SECRET` | — | AES key derivation secret |
-| `NGROK_AUTHTOKEN` | — | Ngrok tunnel auth |
-| `AIM_GATEWAY_SIGNING_SECRET` | — | HMAC signing for external dashboard JWTs & sandbox relay (falls back to `LEADDEED_DOWNLOAD_SIGNING_SECRET`) |
-| `AIM_SMTP_HOST` / `PORT` / `USER` / `PASS` | — | Host-only loopback email relay SMTP config (falls back to `LEADDEED_SMTP_*`) |
+| `AIM_CONNECT_ROOT` | Auto-detected | Repository root directory |
+| `AIM_AUTH_DIR` | `backend/` (`/app/auth_data` in Docker) | Directory for `0600` credentials, tokens, passkeys, macros, & FTS5 cache |
+| `AIM_ENABLE_HOSTED_MODULES` | `false` | `false` = Mode A Personal Cockpit; `true` = Mode B Sandbox & DB Gateway |
+| `AIM_TAILSCALE_MODE` | `false` | Permit Tailscale CGNAT/ULA WireGuard peers without allowing LAN HTTP |
+| `ALLOW_HTTP` | `false` | Permit plain HTTP on non-Tailscale private bridges (`false` in Docker by default) |
+| `AIM_TRUSTED_PROXIES` | `127.0.0.1,::1` | Proxies trusted to supply `X-Forwarded-Proto` & `CF-Connecting-IP` |
+| `AIM_PEER_SERVERS` | — | Paired servers (`Label\|https://host\|#HexColor`) for Multi-Server Switcher |
+| `ENABLE_E2EE` / `E2EE_SECRET` | `false` / `""` | Optional `PBKDF2` + `AES-256-GCM` WebSocket frame encryption |
+| `AIM_GATEWAY_SIGNING_SECRET` | — | Mode B 64-char hex HMAC secret (placeholder values rejected) |
+| `AIM_ADMIN_CLI_EMAILS` | `""` (deny all) | Mode B email allowlist permitted to spawn `admin-cli` |
+| `AIM_SMTP_HOST` / `PORT` / `USER` / `PASS` | — | Mode B host-only loopback SMTP relay credentials |
 
 ---
 
-## 9. Related Documentation
+## 7. Related Documentation
 
-- [Sandbox Model](./SANDBOX_MODEL.md) — bwrap isolation details
-- [Multi-Server Architecture](./MULTI_SERVER_ARCHITECTURE.md) — Hub & Spoke design
-- [Startup Guide (Ngrok)](./STARTUP_GUIDE_NGROK.md) — Manual server startup
-- [Startup Guide (Cloudflare)](./STARTUP_GUIDE_CLOUDFLARE.md) — Alternative tunnel
-- [Wiring New Clients](./WIRING_NEW_CLIENTS_SOP.md) — Operator onboarding SOP
+- [Documentation Index](./README.md)
+- [Mode B Sandbox Model (`bwrap`)](./SANDBOX_MODEL.md)
+- [Headless Boot & Recovery](./HEADLESS_BOOT_AND_RECOVERY.md)
+- [Multi-Server Architecture](./MULTI_SERVER_ARCHITECTURE.md)
+- [Self-Hosted Reverse Proxy (Caddy)](./SELF_HOSTED_PROXY_ARCHITECTURE.md)
+- [Startup Guide (Cloudflare)](./STARTUP_GUIDE_CLOUDFLARE.md) · [Startup Guide (Ngrok)](./STARTUP_GUIDE_NGROK.md)
+- [SOP: Wiring New Mode B Clients](./WIRING_NEW_CLIENTS_SOP.md)

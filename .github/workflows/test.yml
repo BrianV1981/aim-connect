@@ -18,17 +18,29 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
       - name: Ensure system test tools
         run: |
-          command -v tmux >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y tmux)
+          command -v tmux >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y tmux lsof)
           node --version
-      - name: Install dependencies
+      - name: Install backend dependencies
         working-directory: ./backend
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install -r requirements-test.txt
-      - name: Run tests
+      - name: Run backend pytest suite
         working-directory: ./backend
         run: |
-          python -m pytest tests/ -v
+          python -m pytest tests/ test_auth.py -v
+      - name: Run frontend unit tests & oxlint
+        working-directory: ./frontend
+        run: |
+          npm ci
+          npm test
+          npm run lint

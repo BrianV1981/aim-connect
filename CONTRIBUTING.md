@@ -1,54 +1,53 @@
 # Contributing to AIM-Connect
 
-First off, thank you for considering contributing to AIM-Connect! 
+Thank you for contributing to AIM-Connect!
 
-> ⚠️ **Project Status:** This project is maintained by a single developer in my spare time. While I am actively developing it, please be patient with feature requests, bug fixes, and PR reviews. 
-
-As a solo maintainer, this document outlines the rules of engagement to help keep the project sustainable and ensure we align on architectural decisions before you invest your valuable time.
+> ⚠️ **Project Status:** AIM-Connect is maintained by a solo developer. Please read the guidelines below so we align on design before you invest time in a large pull request.
 
 ## 1. Security Reporting 🚨
 
-Because AIM-Connect involves **root-level terminal access**, security is our highest priority. 
-**If you discover a security vulnerability, PLEASE DO NOT OPEN A PUBLIC ISSUE.** 
-Instead, submit a private report via **[GitHub Security Advisories](https://github.com/BrianV1981/aim-connect/security/advisories/new)** (see `SECURITY.md` for our threat model) so we can patch it responsibly before disclosure.
+Because AIM-Connect grants **interactive OS user shell access** in Mode A (and orchestrates multi-tenant `bwrap` sandboxes in Mode B), security is our highest priority.
+**If you discover a security vulnerability, PLEASE DO NOT OPEN A PUBLIC ISSUE.**
+Instead, submit a private report via **[GitHub Security Advisories](https://github.com/BrianV1981/aim-connect/security/advisories/new)** (see [`SECURITY.md`](SECURITY.md) for our threat model and invariants) so we can patch and disclose responsibly.
 
 ## 2. Reporting Bugs
 
-If you find a bug, please open an Issue. To help me fix it quickly, your Issue **must** include:
-*   **OS and Browser Version**
-*   **Deployment Method** (Docker vs. manual `startup.sh`)
+When opening a bug report Issue, please include:
+*   **OS, Python/Node version, and Browser**
+*   **Operating Mode & Deployment Method** (Mode A vs. Mode B; bare-metal `./startup.sh`, `systemd --user`, or Docker)
 *   **Steps to Reproduce**
 *   **Expected Behavior vs. Actual Behavior**
-*   **Logs** (e.g. `docker logs aim-connect` or browser console errors)
-
-Issues like *"It doesn't work"* will be closed.
+*   **Relevant Logs** (e.g. `journalctl --user -u aim-connect.service -n 50`, `docker logs aim-connect`, or browser console errors)
 
 ## 3. Suggesting Enhancements
 
-Before requesting a new feature, please read `ROADMAP.md` and `docs/README.md` to see if it is already planned or documented. If it is a brand new idea, open an Issue to propose it.
+Before proposing a new feature, check [`ROADMAP.md`](ROADMAP.md) and [`docs/README.md`](docs/README.md) to see what is already shipped or planned. Open an Issue to align on scope before writing a large architectural PR; small bug fixes, tests, and documentation fixes are welcome directly as PRs.
 
-## 4. Pull Requests (The Golden Rule)
+## 4. Local Development, Testing & Linting
 
-**Please open an Issue discussing your proposed change BEFORE submitting a Pull Request.**
+Ensure host prerequisites (`tmux` 3.2+, `git`, `lsof`, `python3` 3.10+ with `python3-venv`, and `nodejs` 20+ with `npm`) are installed.
 
-Because this is a solo project with a very specific, minimal "Sovereign" philosophy, I want to ensure we agree on the design approach before you spend hours writing code. 
-*   **Small bug fixes** (typos, CSS tweaks, obvious logical errors) can be submitted as PRs immediately.
-*   **Large features or architectural shifts** submitted without prior discussion will likely be rejected to prevent scope creep.
+1. **Backend (`127.0.0.1:8000`):**
+   ```bash
+   cd backend
+   python3 -m venv venv
+   ./venv/bin/pip install -r requirements.txt -r requirements-test.txt
+   ./venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+   ```
+   *(Never expose `--reload` or Vite `:5173` directly to a public tunnel; use `./startup.sh` on `:8000` for any remote test).*
 
-## 5. Development Setup
+2. **Frontend (`http://localhost:5173` proxying `/api` & `/ws` to `127.0.0.1:8000`):**
+   ```bash
+   cd frontend
+   npm ci
+   npm run dev
+   ```
 
-If you are hacking on the codebase locally:
+3. **Pre-PR Verification Gate (Required):**
+   ```bash
+   # Backend pytest suite
+   cd backend && ./venv/bin/python3 -m pytest tests/ test_auth.py -q
 
-1. **Backend:**
-   * Uses standard Python 3.11+. 
-   * `cd backend && python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt`
-   * Run the dev server manually: `uvicorn main:app --reload`
-2. **Frontend:**
-   * Uses Node v20+, React, and Vite.
-   * `cd frontend && npm install`
-   * Run the dev server: `npm run dev`
-
-*(Note: In development, you will have two servers running. In production, the backend serves the built frontend statically.)*
-
----
-Thank you for respecting these boundaries and helping to keep the AIM-Connect ecosystem clean and focused!
+   # Frontend unit tests, oxlint static analysis, production build, and GitHub Pages demo build
+   cd ../frontend && npm test && npm run lint && npm run build && npm run build:demo
+   ```

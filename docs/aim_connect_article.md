@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Archival Essay (`v1.6` Release Era):** Preserved as a historical snapshot from AIM-Connect's early terminal-only release (`18` tests, `13` macros, pre-`CHAT VIEW`). In `v2.0.1+`, AIM-Connect runs as a Dual-Use AI Fleet Cockpit (`Claude Code`, `Codex`, `OpenCode`, `Grok`, `Antigravity`), includes `Node.js` + developer CLIs inside its Docker image, uses a `4h` sliding token TTL (`24h` WS horizon), bundles `550+` automated tests, and ships Co-Pilot Browser V2 (`CDP :9222`) + Cold-Boot Selective Restore. See [`../README.md`](../README.md) for current specifications.
+
 I Run Grok, Claude, and Gemini From My Phone. No App. No SSH. Just a Browser.
 
 Right now, from my phone, I can spin up a Grok CLI session, pivot to a Claude agent, kick off a Gemini task, or load a local LLM — all with full tool access, full terminal control, zero restrictions. No special app installed. No SSH keys stored on my device. Just a web browser pointed at my own hardware.

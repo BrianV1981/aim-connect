@@ -1,133 +1,81 @@
-# A.I.M. Connect Sandbox Model (Bubblewrap)
+# A.I.M. Connect Sandbox Model (Bubblewrap — Mode B)
 
-**Ticket:** #168  
-**Status:** Documented  
-**Component:** Backend Execution Engine (`backend/main.py`)  
-
----
-
-## 1. Overview
-
-A.I.M. Connect is a multi-tenant SaaS platform where each customer is provisioned dedicated AI agent CLI sessions (e.g., Gemini/Antigravity, Grok, OpenCode). To guarantee multi-tenant security and system stability, AI agent processes must operate in strict filesystem isolation.
-
-Without isolation, an autonomous AI agent CLI process could access other tenants' workspaces, read host configuration/credentials in user home directories, or modify critical system configuration files.
-
-A.I.M. Connect uses **Bubblewrap (`bwrap`)**—an unprivileged user namespace sandboxing tool—to wrap all agent CLI session execution inside lightweight containerized environments on Linux.
+**Component:** Mode B Multi-Tenant Execution Engine (`backend/ws_handler.py` · `build_public_sandbox_bwrap_argv`)  
+**Gate:** Opt-in via `AIM_ENABLE_HOSTED_MODULES=true` (disabled by default in **Mode A** personal cockpit installs)
 
 ---
 
-## 2. Core `bwrap` Mechanics
+## 1. Dual-Use Scope: Mode A vs. Mode B
 
-When the backend (`backend/main.py`) spawns an agent CLI process (inside a persistent `tmux` session), it constructs a `bwrap` invocation with specific isolation layers:
-
-- **Root Filesystem Read-Only Bind (`--ro-bind / /`):** Gives the agent process read-only access to host system libraries, tools, python environments, and system binaries necessary for shell command execution.
-- **Virtual Mounts (`--dev /dev --proc /proc --bind /tmp /tmp`):** Provides minimal pseudo-filesystems for process management, standard I/O, device nodes, and local temporary execution space.
-- **Home Directory Tmpfs Masking (`--tmpfs /home/operator`):** Mounts an empty memory-backed temporary filesystem over the host user home directory (`/home/operator`). This hides all personal files, credentials, and configuration files stored on the host home directory from the sandbox.
-- **Selective Read-Only Binary Mounts:** Selectively mounts only required CLI binaries back into the home directory structure (e.g., `--ro-bind /home/operator/.local /home/operator/.local`, `--ro-bind /home/operator/.gemini /home/operator/.gemini`).
-- **Targeted Read-Write Mounts:** Exposes only the tenant's designated workspace directory (`--bind {workspace_dir} {workspace_dir}`), shared database (`--bind {shared_data_dir} {workspace_dir}/shared_database`), and agent-specific runtime directories.
+*   **Mode A — Personal / Self-Hosted AI Fleet Cockpit (`AIM_ENABLE_HOSTED_MODULES=false`, Default):** Runs your own `tmux` sessions directly as your local OS user without `bwrap` wrapping so you have full access to your host repositories, compilers, Docker daemon, and system tools.
+*   **Mode B — Multi-Tenant Sandbox & Database Gateway (`AIM_ENABLE_HOSTED_MODULES=true`, Opt-In):** Provisions isolated subscriber seats authenticated via HMAC-signed gateway JWTs (`AIM_GATEWAY_SIGNING_SECRET`). Every subscriber CLI runs inside an unprivileged Linux **Bubblewrap (`bwrap`)** namespace (`agent_workspaces/agent-<id>/`) so tenants cannot inspect host dotfiles, `/tmp` sockets, or neighboring workspaces.
 
 ---
 
-## 3. Per-Harness Configurations
+## 2. Core `bwrap` Security Mechanics (`backend/ws_handler.py`)
 
-A.I.M. Connect supports three distinct agent CLI harnesses, each with specific sandbox volume mappings configured in `backend/main.py`:
+When Mode B spawns a subscriber `tmux` session, `ws_handler.py` constructs a shell-free argument vector via `build_public_sandbox_bwrap_argv()` and invokes `asyncio.create_subprocess_exec("tmux", "new-session", ..., "--", "bwrap", ...)` directly—never `/bin/sh -c` string interpolation:
 
-### 3.1 Antigravity (`agy` / `admin-cli`)
-- **CLI Binary:** `/home/operator/.local/bin/agy`
-- **Config & Tooling:** Read-only access to `/home/operator/.gemini`
-- **Isolated Storage Binds:**
-  - Read-write brain storage: `--bind {agent_brain_dir} /home/operator/.gemini/antigravity-cli/brain`
-  - Read-write conversation history: `--bind {agent_conv_dir} /home/operator/.gemini/antigravity-cli/conversations`
-  - Read-write logs, crashes, and implicit state: `--bind {agent_brain_dir}/.system_generated/logs ...`
-  - OAuth token access: `--bind {agent_brain_dir}/antigravity-oauth-token /home/operator/.gemini/antigravity-cli/antigravity-oauth-token`
-  - Workspace directory: `--bind {workspace_dir} {workspace_dir}`
+1. **Read-Only Root Filesystem (`--ro-bind / /`):** Grants read-only access to `/usr`, `/bin`, `/lib`, Python runtimes, and system libraries while preventing modification of host OS files.
+2. **Private Ephemeral `/tmp` & Masked Home (`--dev /dev --proc /proc --tmpfs /tmp --tmpfs <home_dir>`):**
+   - `--tmpfs /tmp` isolates `/tmp` per seat so sandboxes **cannot** see host `/tmp/tmux-<uid>/default` sockets or temporary host artifacts.
+   - `--tmpfs <home_dir>` masks the host operator's home directory (`~/.ssh`, `~/.aws`, shell history, `.env`, and other tenants' credentials).
+3. **Scoped Read-Only Tooling Mounts (`--ro-bind-try` & `_scoped_local_ro_binds`):**
+   - Mounts only non-secret CLI binary/runtime subtrees (`~/.local/bin`, `~/.local/lib`, `~/.local/pipx`, `~/.gemini/antigravity-cli/bin`, `~/.gemini/trustedFolders.json`, `~/.opencode`, `~/.grok/bin`) **read-only (`--ro-bind-try`)**—never writable `--bind` on host executables or `~/.local/share` credential stores.
+4. **Targeted Read-Write Tenant Mounts:**
+   - `--bind {workspace_dir} {workspace_dir}` (`agent_workspaces/agent-<id>`)
+   - `--bind {shared_data_dir} {workspace_dir}/shared_database`
+5. **One-Shot Unlinked `0600` Secret Injection (`.seat_env_*.json`):**
+   - BYOK API keys (`XAI_API_KEY`, `GEMINI_API_KEY`, provider tokens) are written to a `0600` one-shot JSON file inside `agent_brain_dir` and loaded + immediately `os.unlink()`ed by a tiny Python bootstrapper inside `bwrap`, keeping secrets out of `/proc/<pid>/cmdline` and `tmux list-panes` arguments.
+   - Outbound email uses expiring workspace-bound loopback tokens (`AIM_EMAIL_RELAY_TOKEN` -> `/api/sandbox/email-relay`); raw `AIM_SMTP_PASS` credentials never enter the sandbox.
+6. **Privileged Harness Allowlist (`AIM_ADMIN_CLI_EMAILS`):**
+   - Public harnesses are restricted to `ALLOWED_PUBLIC_HARNESSES` (`opencode`, `grok`, `agy`). Requests for `admin-cli` are rejected unless the verified JWT email is explicitly listed in `AIM_ADMIN_CLI_EMAILS` (default empty / deny-all).
 
-**Example Command:**
-```bash
-bwrap --ro-bind / / --dev /dev --proc /proc --bind /tmp /tmp \
-  --tmpfs /home/operator \
-  --setenv AIM_VESSEL_CLI 'agy' \
-  --ro-bind /home/operator/.local /home/operator/.local \
-  --ro-bind /home/operator/.gemini /home/operator/.gemini \
-  --bind /home/operator/.gemini/antigravity-cli/bin /home/operator/.gemini/antigravity-cli/bin \
-  --bind /home/operator/aim-connect/agent_workspaces/tenant_1 /home/operator/aim-connect/agent_workspaces/tenant_1 \
-  --bind /home/operator/aim-connect/agent_workspaces/shared_data /home/operator/aim-connect/agent_workspaces/tenant_1/shared_database \
-  --bind /home/operator/aim-connect/agent_workspaces/tenant_1/brain /home/operator/.gemini/antigravity-cli/brain \
-  --bind /home/operator/aim-connect/agent_workspaces/tenant_1/conversations /home/operator/.gemini/antigravity-cli/conversations \
-  --bind /home/operator/aim-connect/agent_workspaces/tenant_1/brain/antigravity-oauth-token /home/operator/.gemini/antigravity-cli/antigravity-oauth-token \
-  --chdir /home/operator/aim-connect/agent_workspaces/tenant_1 \
-  /home/operator/.local/bin/agy --log-file /dev/null --model gemini-flash-latest
+---
+
+## 3. Per-Harness Sandbox Profiles (`agent_workspaces/agent-<id>`)
+
+### 3.1 OpenCode (`opencode`)
+- Writes pure-JSON provider config and auth into `{workspace_dir}/opencode_data/` (`opencode_providers.py`).
+- Mounts `{workspace_dir}/opencode_data` to `~/.local/share/opencode`, scoped read-only binaries via `_scoped_local_ro_binds`, and read-only skills via `opencode_skills.py`.
+
+```text
+bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /home/operator \
+  --setenv AIM_VESSEL_CLI opencode \
+  --dir /home/operator/.config \
+  --bind .../agent_workspaces/agent-jane_doe_example_com/opencode_data/joshua_config /home/operator/.config/opencode \
+  --ro-bind-try /home/operator/.local/bin /home/operator/.local/bin \
+  --ro-bind-try /home/operator/.opencode /home/operator/.opencode \
+  --bind .../agent_workspaces/agent-jane_doe_example_com/opencode_data /home/operator/.local/share/opencode \
+  --bind .../agent_workspaces/agent-jane_doe_example_com .../agent_workspaces/agent-jane_doe_example_com \
+  --bind .../shared_data .../agent_workspaces/agent-jane_doe_example_com/shared_database \
+  --chdir .../agent_workspaces/agent-jane_doe_example_com -- \
+  python3 -c "<loads & unlinks .seat_env_*.json, then os.execvpe opencode --auto --model ...>"
 ```
-
----
 
 ### 3.2 Grok (`grok`)
-- **CLI Binary:** Read-only bind `/home/operator/.grok/bin` and `/home/operator/.grok/downloads`
-- **Data Dir Mapping:** Binds tenant workspace `grok_data` directory to home config: `--bind {workspace_dir}/grok_data /home/operator/.grok`
-- **Environment:** Injects `AIM_VESSEL_CLI='grok'` and `XAI_API_KEY` (if provisioned)
+- Mounts `{workspace_dir}/grok_data` at `~/.grok` and overlays `~/.grok/bin` + `~/.grok/downloads` read-only (`--ro-bind-try`), validating `--model` and `--reasoning-effort` against strict allowlists.
 
-**Example Command:**
-```bash
-bwrap --ro-bind / / --dev /dev --proc /proc --bind /tmp /tmp \
-  --tmpfs /home/operator \
-  --setenv AIM_VESSEL_CLI 'grok' \
-  --setenv XAI_API_KEY 'xai-...' \
-  --ro-bind /home/operator/.local /home/operator/.local \
-  --bind /home/operator/aim-connect/agent_workspaces/tenant_1/grok_data /home/operator/.grok \
-  --ro-bind /home/operator/.grok/bin /home/operator/.grok/bin \
-  --ro-bind /home/operator/.grok/downloads /home/operator/.grok/downloads \
-  --bind /home/operator/aim-connect/agent_workspaces/tenant_1 /home/operator/aim-connect/agent_workspaces/tenant_1 \
-  --bind /home/operator/aim-connect/agent_workspaces/shared_data /home/operator/aim-connect/agent_workspaces/tenant_1/shared_database \
-  --chdir /home/operator/aim-connect/agent_workspaces/tenant_1 \
-  /home/operator/.grok/bin/grok --always-approve --disallowed-tools ask_question --model grok-4.5
-```
+### 3.3 Antigravity (`agy`)
+- Mounts `~/.gemini` and `~/.gemini/antigravity-cli/bin` read-only (`--ro-bind-try`), while binding per-tenant `brain/`, `conversations/`, `summary_store.db`, and per-tenant `antigravity-oauth-token` inside `agent_workspaces/agent-<id>/`.
 
 ---
 
-### 3.3 OpenCode (`opencode`)
-- **CLI Binary:** `/home/operator/.opencode/bin/opencode`
-- **Config & Tooling:** Read-only access to `/home/operator/.opencode`
-- **Data Dir Mapping:** Binds `{workspace_dir}/opencode_data` to `/home/operator/.local/share/opencode`
-- **OAuth Binds:** Binds `opencode-oauth-token` into `/home/operator/.opencode/opencode-oauth-token`
+## 4. Security Boundaries Summary
 
-**Example Command:**
-```bash
-bwrap --ro-bind / / --dev /dev --proc /proc --bind /tmp /tmp \
-  --tmpfs /home/operator \
-  --setenv AIM_VESSEL_CLI 'opencode' \
-  --ro-bind /home/operator/.local /home/operator/.local \
-  --ro-bind /home/operator/.gemini /home/operator/.gemini \
-  --ro-bind /home/operator/.opencode /home/operator/.opencode \
-  --bind /home/operator/aim-connect/agent_workspaces/tenant_1/opencode_data /home/operator/.local/share/opencode \
-  --bind /home/operator/aim-connect/agent_workspaces/tenant_1 /home/operator/aim-connect/agent_workspaces/tenant_1 \
-  --bind /home/operator/aim-connect/agent_workspaces/tenant_1/brain/antigravity-oauth-token /home/operator/.opencode/opencode-oauth-token \
-  --chdir /home/operator/aim-connect/agent_workspaces/tenant_1 \
-  /home/operator/.opencode/bin/opencode --auto --model google/gemini-flash-lite-latest
-```
-
----
-
-## 4. Security Boundaries
-
-| Boundary | Enforcement Mechanism | Consequence |
+| Boundary | Enforcement Mechanism | Protection Guaranteed |
 |---|---|---|
-| **Inter-Tenant Workspace Isolation** | Selective `--bind {workspace_dir}` | Agent A cannot view or write to Agent B's workspace directory (`agent_workspaces/tenant_2`). |
-| **Host Home Directory Protection** | `--tmpfs /home/operator` | Host SSH keys, shell history, and personal dotfiles in `/home/operator` are masked by empty temporary mounts. |
-| **Host OS Read-Only Protection** | `--ro-bind / /` | Agents can read system binaries (`/usr/bin`, `/bin`, `/lib`) to run tools, but cannot tamper with host binaries or configuration. |
-| **OAuth Token Isolation** | Per-agent token bind mounts | Each agent CLI session only sees its assigned OAuth token bind mount for service authentication. |
+| **Mode A Safe Default** | `AIM_ENABLE_HOSTED_MODULES=false` | Subscriber JWT `/ws` connections are rejected (`4003`) on personal cockpit nodes. |
+| **Zero Host Shell Pre-Exec** | `create_subprocess_exec("tmux", ..., "--", "bwrap", ...)` | User-supplied model/provider strings never touch `/bin/sh -c` on the host OS. |
+| **Inter-Tenant Isolation** | `--tmpfs <home_dir>` + `--bind .../agent-<id>` | Seat A cannot read or write Seat B's `agent_workspaces/agent-<other>` files. |
+| **Host `/tmp` & Socket Isolation** | `--tmpfs /tmp` | Sandboxed processes cannot attach to host `/tmp/tmux-<uid>` sockets. |
+| **Host Binary Integrity** | `--ro-bind / /` + `--ro-bind-try` CLI mounts | Sandboxed processes cannot overwrite host binaries or `trustedFolders.json`. |
+| **Secret Argv Hygiene** | One-shot unlinked `0600` `.seat_env_*.json` + `sandbox_smtp.py` | API keys and SMTP passwords do not leak in `ps aux` argv or sandbox env dumps. |
 
 ---
 
-## 5. Future Enhancements
+## 5. Planned Phase 2 Hardening
 
-To strengthen sandbox security beyond filesystem isolation, the following upgrades are planned for upcoming releases:
-
-1. **Network Namespace Isolation (`--unshare-net`):**
-   - Isolate network interfaces so agents cannot directly access host localhost services (e.g. redis, host DBs).
-   - Implement selective proxy/firewall egress rules allowing access only to LLM provider endpoints and authorized public scraping domains.
-
-2. **Seccomp Filters (`--seccomp`):**
-   - Apply seccomp BPF filters to restrict dangerous Linux syscalls (e.g. `chroot`, `ptrace`, kernel module loads, keyring operations).
-
-3. **Cgroup Resource Controls (`cgroups v2`):**
-   - Limit CPU usage, RAM allocation, and maximum process counts per agent container to prevent denial-of-service or runaway loops from affecting neighboring agents or host performance.
+1. **Network Namespace Isolation (`--unshare-net`):** Restrict sandbox egress via a local proxy to approved LLM API endpoints and loopback `/api/sandbox/email-relay`.
+2. **Seccomp Syscall Filters (`--seccomp`):** Block kernel keyring, `ptrace`, and mount-namespace syscalls inside seats.
+3. **Cgroup Quotas (`cgroups v2`):** Cap per-seat CPU, RSS memory, and PID counts.

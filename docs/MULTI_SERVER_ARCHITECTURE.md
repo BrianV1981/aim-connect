@@ -1,56 +1,39 @@
-# Multi-Server "Hub & Spoke" Architecture Options
+# Multi-Server Architecture (`#306` Origin Switcher & `#344` Mutual PWA Scope)
 
-The `aim-connect` UI is designed to be a centralized mobile dashboard capable of managing a fleet of remote Linux machines, VPS instances, or Raspberry Pis across multiple physical locations—all from a single secure mobile bookmark.
-
-This document outlines the architectural patterns for connecting multiple "Spoke" servers to a single master "Hub" frontend.
+AIM-Connect lets you link multiple machines—such as a local Linux/WSL2 **Workstation** running **Mode A** (`AIM_ENABLE_HOSTED_MODULES=false`) and a remote **Cloud VPS** running **Mode A** or **Mode B** (`AIM_ENABLE_HOSTED_MODULES=true`)—and jump between them in a single tap from desktop or mobile.
 
 ---
 
-## 1. Authentication Strategy: Shared Secrets vs. Independent Keys
+## 1. How Multi-Server Switching Actually Works
 
-To prevent users from having to type a new 6-digit Google Authenticator PIN every time they switch servers in the UI, we recommend the **Shared Secret** approach.
+Unlike fragile proxy designs, **every AIM-Connect node is a complete, self-contained HTTPS web app** serving its own compiled `frontend/dist` bundle and FastAPI `:8000` backend:
 
-### The "Shared Secret" Method (Recommended for UX)
-1. Generate the TOTP secret on your primary Hub server (the initial setup).
-2. Copy the `backend/totp.secret` file from the Hub and securely paste it into the `backend/` folder of all your remote Spoke servers.
-3. **The Result:** Because all servers share the identical cryptographic secret, they all validate against the exact same 6-digit PIN. When you log into the Hub UI on your phone, the React frontend securely holds your validated token in memory. When you hot-swap your connection to Server B, the UI silently passes that same token along. You get instant, zero-friction teleportation between servers while maintaining cryptographic zero-trust security.
-
----
-
-## 2. Networking Strategy: Overcoming Dynamic APIs and NAT
-
-The Spoke servers only run the headless Python FastAPI backend (Port 8000). They do not need to host the React frontend. Because the React UI (running in your mobile browser) must connect its WebSocket directly to the Spoke, the Spoke must be reachable over the internet.
-
-If your remote servers are behind strict firewalls, NAT, or dynamic residential IPs, you cannot rely on port forwarding. Instead, use one of the following outbound networking strategies:
-
-### Option A: Cloudflare Authenticated Tunnels (Best for Public Domains)
-If you own a domain (e.g., `tbsoftwash.com`), you can bind permanent Cloudflare tunnels to your remote servers for free.
-* **How it works:** You run the `cloudflared` daemon on the Spoke server. It establishes an outbound connection to Cloudflare's edge and permanently binds the Spoke's Port 8000 to a subdomain (e.g., `spoke1.tbsoftwash.com`).
-* **The Setup:** In your Hub's UI, you simply add `wss://spoke1.tbsoftwash.com/ws` to your Server Selector list. 
-* **Pros:** Completely bypasses firewalls. Never changes on reboot. Uses standard web ports.
-* **Cons:** Requires a free Cloudflare account and DNS setup.
-
-### Option B: Tailscale Mesh VPN (Best for Private, Hidden Networks)
-Tailscale is a free, zero-config Mesh VPN built on WireGuard. It creates a magical, flat, encrypted network over the public internet.
-* **How it works:** You install the Tailscale daemon on your phone, your Hub, and all your Spoke servers. Tailscale assigns every device a permanent, static internal IP address (e.g., `100.x.x.x`) regardless of where they are physically located in the world.
-* **The Setup:** In your Hub's UI, you add `ws://100.x.x.x:8000/ws` to your Server Selector list.
-* **Pros:** Absolute maximum security. The Spoke servers are completely invisible to the public internet. Bypasses all firewalls and NAT instantly without any DNS configuration.
-* **Cons:** Requires the Tailscale app to be running on your mobile device to access the private IPs.
-
-### Option C: Cloudflare "Quick" Tunnels (Best for Rapid Prototyping)
-* **How it works:** You run `npx cloudflared tunnel --url http://localhost:8000` on the Spoke server. Cloudflare assigns a random URL (e.g., `https://random-words.trycloudflare.com`).
-* **The Setup:** You paste that URL into the Hub's UI.
-* **Pros:** Zero account required. Instant HTTPS access through firewalls.
-* **Cons:** The URL is randomized. If the Spoke server restarts or loses power, you will get a brand new URL and will have to manually update your Hub's UI settings. **Not recommended for permanent infrastructure.**
-
-### Option D: Dedicated Ngrok Domains (The "Solo/Spoke" Hybrid)
-* **How it works:** If you have an Ngrok paid account (or multiple free accounts), you can assign a dedicated, static Ngrok URL (e.g., `spoke1.ngrok.app`) to each remote server. 
-* **The Setup:** Run the Ngrok tunnel on the Spoke server pointing to port 8000. Add `wss://spoke1.ngrok.app/ws` to your Hub's Server Selector.
-* **Pros:** This gives you the ultimate flexibility. The Spoke can connect to the Hub seamlessly. But, if the Hub ever goes down, the Spoke is still running its own independent Ngrok URL! You can simply hit the Spoke's URL in your browser and manage it completely solo.
-* **Cons:** Requires multiple static Ngrok domains (which usually requires a paid tier on Ngrok).
+1. **Configure Peer Nodes (`AIM_PEER_SERVERS` or Settings → Server Badge):**
+   Set `AIM_PEER_SERVERS` in `.env` (or add peers in **Settings → Appearance / Server Identity**, persisted to `node_identity.json`) using `https://` origin URLs:
+   ```ini
+   AIM_NODE_LABEL="HOME-PC"
+   AIM_APP_COLOR="#00FFA3"
+   AIM_PEER_SERVERS="HOME-PC|https://aim.example.com|#00FFA3,CLOUD-VPS|https://vps.example.com|#00B8FF"
+   ```
+   *(Note: Always enter standard `https://` web origins—never raw WebSocket scheme paths; `sanitize_server_url()` normalizes and validates `http(s)://` origins automatically).*
+2. **Mutual PWA `scope_extensions` (`#344`):**
+   Each node's dynamic `/manifest.json` (`backend/node_identity.py`) automatically publishes `scope_extensions` listing its configured `https://` peers (`/.well-known/web-app-origin-association`), so switching between `https://aim.example.com` and `https://vps.example.com` inside an installed mobile PWA stays fullscreen without popping open an in-app browser address bar.
+3. **Per-Origin Authentication & 1-Tap Passkeys (`#349`):**
+   - Each server maintains its own isolated `tokens.json` session store—tokens are **not** shared across origins.
+   - Register a **FIDO2 Passkey (`FaceID` / `TouchID` / `YubiKey`)** once on each node (or share a common parent `WEBAUTHN_RP_ID="example.com"` across subdomains like `aim.example.com` and `vps.example.com`). Switching servers re-authenticates in `<1s` via biometric prompt with zero TOTP typing.
 
 ---
 
-## Summary Recommendation
-For the absolute most secure and resilient setup for a single administrator:
-**Deploy Tailscale.** It makes all your servers act as if they are sitting on a secure ethernet switch under your desk, granting permanent static IPs that are completely invisible to the public internet, requiring zero domain configuration.
+## 2. Recommended Networking Topologies
+
+### Option A: Tailscale Serve (`https://<node>.<tailnet>.ts.net` — Best for Private Fleets)
+* **Setup:** Install Tailscale on each host and your phone, then run `./scripts/tailscale-serve.sh on` on every server to expose `:8000` over automatic MagicDNS TLS certificates.
+* **Peer Config:** Add `https://workstation.tailnet.ts.net` and `https://vps.tailnet.ts.net` to `AIM_PEER_SERVERS`.
+* **Pros:** Zero public internet exposure, automatic HTTPS for WebAuthn Passkeys, and survives residential IP changes.
+
+### Option B: Cloudflare Named Tunnels (Best for Clientless Browser Access)
+* **Setup:** Bind each server's port `8000` to its own subdomain (`https://aim.example.com`, `https://vps.example.com`) using `cloudflared`.
+* **Critical Dual-Tunnel Rule:** Mint a **separate Cloudflare tunnel UUID** for every physical/cloud machine (e.g., `aim-workstation` vs. `aim-vps`). Never run the same tunnel UUID on two hosts simultaneously, or Cloudflare will load-balance requests across both machines and break stateful WebSockets.
+
+### Option C: Direct VPS Reverse Proxy (Caddy / Nginx)
+* **Setup:** On cloud servers with static public IPs, reverse-proxy `https://vps.example.com` to `127.0.0.1:8000` via Caddy (see [`SELF_HOSTED_PROXY_ARCHITECTURE.md`](./SELF_HOSTED_PROXY_ARCHITECTURE.md)).
