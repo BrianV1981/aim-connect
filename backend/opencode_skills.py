@@ -356,6 +356,17 @@ def inspect_tmux_pane_context(session_target: str) -> tuple[str, str, float | No
     return vessel, cwd, get_linux_process_start_epoch(pid)
 
 
+def build_opencode_bwrap_skill_bind_args(home_dir: str, oc_cfg_dir: str) -> list[str]:
+    """Return argv list mounting ~/.config/opencode/{skills,commands} read-only under oc_cfg_dir (#323, #347)."""
+    args: list[str] = []
+    for sub in ("skills", "commands"):
+        host_sub = os.path.join(home_dir, ".config", "opencode", sub)
+        if os.path.isdir(host_sub):
+            os.makedirs(os.path.join(oc_cfg_dir, sub), exist_ok=True)
+            args.extend(["--ro-bind", host_sub, f"{home_dir}/.config/opencode/{sub}"])
+    return args
+
+
 def build_opencode_bwrap_skill_binds(home_dir: str, oc_cfg_dir: str) -> str:
     """Mount host ~/.config/opencode/{skills,commands} read-only underneath sandboxed oc_cfg_dir (#323)."""
     flags: list[str] = []

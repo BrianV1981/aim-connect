@@ -14,6 +14,7 @@ import subprocess
 import pty
 import signal
 import errno
+import hashlib
 import select
 import uuid
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
@@ -62,19 +63,24 @@ from harness_transcript import (
 )
 from sandbox_smtp import (
     bwrap_smtp_setenv,
+    bwrap_smtp_setenv_args,
     get_gateway_signing_secret,
     redact_bwrap_cmd,
     smtp_configured,
 )
 from dashboard_jwt import verify_dashboard_jwt
+from feature_flags import is_hosted_modules_enabled
 from opencode_providers import (
+    _SAFE_CLI_MODEL_RE,
     map_opencode_cli_model,
     opencode_bwrap_setenv,
+    opencode_env_pairs,
     resolve_opencode_auth,
     write_opencode_auth_json,
     write_opencode_user_config,
 )
 from opencode_skills import (
+    build_opencode_bwrap_skill_bind_args,
     build_opencode_bwrap_skill_binds,
     inspect_tmux_pane_context,
     translate_opencode_skill_slash,
@@ -84,9 +90,244 @@ import logging
 router = APIRouter()
 logger = logging.getLogger("aim-connect")
 
-# Public ingest must not paste until the CLI can accept it (#191).
+ALLOWED_PUBLIC_HARNESSES = frozenset({
+    "opencode",
+    "grok",
+    "admin-cli",
+    "chat",
+    "google-ai",
+    "google-news",
+    "google-web",
+})
+ALLOWED_GROK_THINKING = frozenset({"low", "medium", "high"})
+
+_ONESHOT_ENV_EXEC_SNIPPET = (
+    "import json,os,sys; p=sys.argv[1]; "
+    "f=open(p,'r',encoding='utf-8'); e=json.load(f); f.close(); "
+    "os.unlink(p); os.environ.update(e); os.execv(sys.argv[2], sys.argv[2:])"
+)
+
+
+def is_admin_cli_email_allowed(email: str) -> bool:
+    """Server-side operator email allowlist for 'admin-cli' sandbox seats (#347)."""
+    norm = (email or "").strip().lower()
+    if not norm:
+        return False
+    raw = (os.environ.get("AIM_ADMIN_CLI_EMAILS") or "").strip()
+    if not raw:
+        return False
+    allowed = {item.strip().lower() for item in raw.split(",") if item.strip()}
+    return norm in allowed
+
+
+def _write_oneshot_seat_env_file(agent_brain_dir: str, env_vars: dict[str, str]) -> str:
+    """Write secret API keys to a 0600 one-shot file inside agent_brain_dir so they never appear in argv/ps (#347)."""
+    filtered = {str(k): str(v) for k, v in (env_vars or {}).items() if k and v}
+    if not filtered:
+        return ""
+    os.makedirs(agent_brain_dir, exist_ok=True)
+    path = os.path.join(agent_brain_dir, f".seat_env_{uuid.uuid4().hex[:12]}.json")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(filtered, fh)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def _wrap_cli_with_oneshot_env(sandbox_env_file: str, cli_argv: list[str]) -> list[str]:
+    if not sandbox_env_file:
+        return list(cli_argv)
+    return ["/usr/bin/python3", "-c", _ONESHOT_ENV_EXEC_SNIPPET, sandbox_env_file, *cli_argv]
+
+
+def _scoped_local_ro_binds(home_dir: str) -> list[str]:
+    """Mount only safe read-only runtime subdirs under ~/.local without exposing ~/.local/share/opencode/auth.json (#347)."""
+    args: list[str] = [
+        "--dir", f"{home_dir}/.local",
+        "--dir", f"{home_dir}/.local/share",
+    ]
+    for rel in (".local/bin", ".local/lib", ".local/pipx", ".local/share/aim-voices"):
+        src = os.path.join(home_dir, rel)
+        if os.path.exists(src):
+            args.extend(["--ro-bind-try", src, src])
+    return args
+
+
+def build_public_sandbox_bwrap_argv(
+    *,
+    harness: str,
+    home_dir: str,
+    workspace_dir: str,
+    shared_data_dir: str,
+    agent_brain_dir: str,
+    agent_conv_dir: str,
+    smtp_setenv_args: list[str],
+    api_key: str = "",
+    gemini_model: str | None = None,
+    opencode_provider: str = "google",
+    opencode_cli_model: str | None = None,
+    opencode_variant: str | None = None,
+    grok_thinking: str | None = None,
+) -> list[str]:
+    """Construct explicit shell-free bwrap argv list for Mode B subscriber sandboxes (#347)."""
+    import glob as _glob
+
+    clean_harness = (harness or "opencode").strip().lower()
+    if clean_harness not in ALLOWED_PUBLIC_HARNESSES:
+        raise ValueError(f"Unsupported public harness: {clean_harness!r}")
+
+    base_bwrap: list[str] = [
+        "bwrap",
+        "--ro-bind", "/", "/",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--tmpfs", "/tmp",
+        "--tmpfs", home_dir,
+        "--setenv", "AIM_VESSEL_CLI", clean_harness,
+        *smtp_setenv_args,
+    ]
+
+    secret_env: dict[str, str] = {}
+    extra_mounts: list[str] = []
+    cli_argv: list[str] = []
+
+    if clean_harness == "opencode":
+        cli_model = opencode_cli_model or map_opencode_cli_model(opencode_provider, gemini_model)
+        if cli_model and not _SAFE_CLI_MODEL_RE.fullmatch(cli_model):
+            cli_model = map_opencode_cli_model(opencode_provider, None)
+        oc_data_dir = os.path.join(workspace_dir, "opencode_data")
+        oc_cfg_dir = os.path.join(oc_data_dir, "joshua_config")
+        oc_state_dir = os.path.join(oc_data_dir, "joshua_state")
+        os.makedirs(oc_state_dir, exist_ok=True)
+        write_opencode_user_config(oc_cfg_dir, cli_model, opencode_variant)
+        write_opencode_auth_json(oc_data_dir, opencode_provider, api_key or "")
+        for env_k, env_v in opencode_env_pairs(opencode_provider, api_key or ""):
+            secret_env[env_k] = env_v
+
+        extra_mounts.extend([
+            "--dir", f"{home_dir}/.config",
+            "--bind", oc_cfg_dir, f"{home_dir}/.config/opencode",
+            *build_opencode_bwrap_skill_bind_args(home_dir, oc_cfg_dir),
+            *_scoped_local_ro_binds(home_dir),
+            "--dir", f"{home_dir}/.local/state",
+            "--bind", oc_state_dir, f"{home_dir}/.local/state/opencode",
+            "--ro-bind-try", f"{home_dir}/.gemini", f"{home_dir}/.gemini",
+            "--ro-bind-try", f"{home_dir}/.opencode", f"{home_dir}/.opencode",
+            "--bind", oc_data_dir, f"{home_dir}/.local/share/opencode",
+            "--ro-bind-try", f"{home_dir}/.gemini/antigravity-cli/bin", f"{home_dir}/.gemini/antigravity-cli/bin",
+            "--bind", workspace_dir, workspace_dir,
+            "--bind", shared_data_dir, f"{workspace_dir}/shared_database",
+            "--bind", agent_brain_dir, f"{home_dir}/.gemini/antigravity-cli/brain",
+            "--bind", agent_conv_dir, f"{home_dir}/.gemini/antigravity-cli/conversations",
+            "--ro-bind-try", f"{home_dir}/.gemini/trustedFolders.json", f"{home_dir}/.gemini/trustedFolders.json",
+            "--bind", f"{agent_brain_dir}/.system_generated/logs", f"{home_dir}/.gemini/antigravity-cli/log",
+            "--bind", f"{agent_brain_dir}/.system_generated/crashes", f"{home_dir}/.gemini/antigravity-cli/crashes",
+            "--bind", f"{agent_brain_dir}/.system_generated/implicit", f"{home_dir}/.gemini/antigravity-cli/implicit",
+            "--bind", f"{agent_brain_dir}/summary_store.db", f"{home_dir}/.gemini/antigravity-cli/summary_store.db",
+            "--bind", f"{agent_brain_dir}/antigravity-oauth-token", f"{home_dir}/.gemini/antigravity-cli/antigravity-oauth-token",
+            "--bind", f"{agent_brain_dir}/antigravity-oauth-token", f"{home_dir}/.opencode/opencode-oauth-token",
+        ])
+        cli_argv = [f"{home_dir}/.opencode/bin/opencode", "--auto"]
+        if cli_model:
+            cli_argv.extend(["--model", cli_model])
+
+    elif clean_harness == "grok":
+        cli_argv = [f"{home_dir}/.grok/bin/grok", "--always-approve", "--disallowed-tools", "ask_question"]
+        if gemini_model:
+            grok_models = {
+                "grok-4.6": "grok-4.6",
+                "grok-4.5": "grok-4.6",
+                "grok-4.3": "grok-4.3",
+                "grok-beta": "grok-beta",
+            }
+            mapped = grok_models.get(gemini_model.strip())
+            if mapped:
+                cli_argv.extend(["--model", mapped])
+        clean_thinking = (grok_thinking or "").strip().lower()
+        if clean_thinking in ALLOWED_GROK_THINKING:
+            cli_argv.extend(["--reasoning-effort", clean_thinking])
+        if api_key:
+            secret_env["XAI_API_KEY"] = api_key
+
+        extra_mounts.extend([
+            *_scoped_local_ro_binds(home_dir),
+            "--bind", f"{workspace_dir}/grok_data", f"{home_dir}/.grok",
+            "--ro-bind-try", f"{home_dir}/.grok/bin", f"{home_dir}/.grok/bin",
+            "--ro-bind-try", f"{home_dir}/.grok/downloads", f"{home_dir}/.grok/downloads",
+            "--bind", workspace_dir, workspace_dir,
+            "--bind", shared_data_dir, f"{workspace_dir}/shared_database",
+        ])
+
+    else:
+        # admin-cli (operator allowlisted) or other AGY-backed harnesses
+        has_conv_db = bool(_glob.glob(os.path.join(agent_conv_dir, "*.db")))
+        cli_argv = [f"{home_dir}/.local/bin/agy"]
+        if clean_harness == "admin-cli":
+            cli_argv.append("--dangerously-skip-permissions")
+        if has_conv_db:
+            cli_argv.append("-c")
+        cli_argv.extend(["--log-file", "/dev/null"])
+
+        if gemini_model:
+            agy_models = {
+                "gemini-3.5-flash-lite": "gemini-3.8-flash-low",
+                "gemini-3.5-flash": "gemini-3.8-flash-medium",
+                "gemini-3.1-pro": "gemini-4-argon-high",
+                "gemini-3.8-flash-low": "gemini-3.8-flash-low",
+                "gemini-3.8-flash-medium": "gemini-3.8-flash-medium",
+                "gemini-3.8-flash-high": "gemini-3.8-flash-high",
+                "gemini-4-argon-low": "gemini-4-argon-low",
+                "gemini-4-argon-medium": "gemini-4-argon-medium",
+                "gemini-4-argon-high": "gemini-4-argon-high",
+            }
+            mapped_agy = agy_models.get(gemini_model.strip())
+            if mapped_agy:
+                cli_argv.extend(["--model", mapped_agy])
+
+        if api_key:
+            secret_env["GEMINI_API_KEY"] = api_key
+            if clean_harness == "admin-cli":
+                secret_env["GOOGLE_GENERATIVE_AI_API_KEY"] = api_key
+
+        extra_mounts.extend([
+            *_scoped_local_ro_binds(home_dir),
+            "--ro-bind-try", f"{home_dir}/.gemini", f"{home_dir}/.gemini",
+            "--ro-bind-try", f"{home_dir}/.gemini/antigravity-cli/bin", f"{home_dir}/.gemini/antigravity-cli/bin",
+            "--bind", workspace_dir, workspace_dir,
+            "--bind", shared_data_dir, f"{workspace_dir}/shared_database",
+            "--bind", agent_brain_dir, f"{home_dir}/.gemini/antigravity-cli/brain",
+            "--bind", agent_conv_dir, f"{home_dir}/.gemini/antigravity-cli/conversations",
+            "--ro-bind-try", f"{home_dir}/.gemini/trustedFolders.json", f"{home_dir}/.gemini/trustedFolders.json",
+            "--bind", f"{agent_brain_dir}/.system_generated/logs", f"{home_dir}/.gemini/antigravity-cli/log",
+            "--bind", f"{agent_brain_dir}/.system_generated/crashes", f"{home_dir}/.gemini/antigravity-cli/crashes",
+            "--bind", f"{agent_brain_dir}/.system_generated/implicit", f"{home_dir}/.gemini/antigravity-cli/implicit",
+            "--bind", f"{agent_brain_dir}/summary_store.db", f"{home_dir}/.gemini/antigravity-cli/summary_store.db",
+        ])
+        if clean_harness != "admin-cli":
+            extra_mounts.extend([
+                "--bind",
+                f"{agent_brain_dir}/antigravity-oauth-token",
+                f"{home_dir}/.gemini/antigravity-cli/antigravity-oauth-token",
+            ])
+
+    host_env_file = _write_oneshot_seat_env_file(agent_brain_dir, secret_env)
+    sandbox_env_file = (
+        f"{home_dir}/.gemini/antigravity-cli/brain/{os.path.basename(host_env_file)}"
+        if host_env_file and clean_harness != "grok"
+        else host_env_file
+    )
+    if host_env_file and clean_harness == "grok":
+        # agent_brain_dir is inside workspace_dir which is bound 1:1 in grok
+        sandbox_env_file = host_env_file
+
+    wrapped_cli = _wrap_cli_with_oneshot_env(sandbox_env_file, cli_argv)
+    return [*base_bwrap, *extra_mounts, "--chdir", workspace_dir, "--", *wrapped_cli]
 # Boot matches the existing trust-folder wait; settle matches the admin
 # PTY is_new_session pause. Do not emit auth_success before both finish.
+# Public ingest must not paste until the CLI can accept it (#191).
 PUBLIC_HARNESS_BOOT_S = 5
 PUBLIC_HARNESS_SETTLE_S = 4
 ADMIN_KEEPALIVE_INTERVAL_S = 20.0
@@ -705,13 +946,29 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                         )
                         _cleanup_admin_pty_entry(stale_entry)
             elif "." in token:
+                if not is_hosted_modules_enabled():
+                    logger.warning("Rejected gateway JWT on /ws because AIM_ENABLE_HOSTED_MODULES is disabled")
+                    await websocket.close(code=4003, reason="Hosted modules disabled")
+                    return
+                clean_harness_req = str(client_harness or "opencode").strip().lower()
+                if clean_harness_req not in ALLOWED_PUBLIC_HARNESSES:
+                    await websocket.close(code=1008, reason="Invalid harness")
+                    return
+                client_harness = clean_harness_req
                 try:
                     payload = verify_dashboard_jwt(token)
                     email = payload["e"]
+                    jwt_operator_email = str(email).strip().lower()
+                    if (
+                        client_harness == "admin-cli"
+                        or (sub_session_id and "admin-cli" in str(sub_session_id).lower())
+                    ) and not is_admin_cli_email_allowed(jwt_operator_email):
+                        logger.warning("Rejected unallowlisted admin-cli WS request for %s", jwt_operator_email)
+                        await websocket.close(code=4003, reason="admin-cli harness requires operator allowlist")
+                        return
                     secret = get_gateway_signing_secret()
                     authenticated = True
                     auth_attempts[client_ip] = (0, None)
-                    jwt_operator_email = str(email).strip().lower()
                     public_session_e2ee_secret = derive_session_transport_key(token, secret)
                     sanitized_email = resolve_workspace_id_for_email(email)
                     if sub_session_id and re.match(r'^[a-zA-Z0-9_-]+$', sub_session_id):
@@ -865,221 +1122,66 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                 await kill_proc.wait()
                 needs_reboot = True
 
-        if proc.returncode == 0 and not needs_reboot and client_byok_fingerprint:
+        byok_fp_hash = (
+            hashlib.sha256(client_byok_fingerprint.encode("utf-8")).hexdigest()
+            if client_byok_fingerprint
+            else ""
+        )
+        if proc.returncode == 0 and not needs_reboot and byok_fp_hash:
             env_proc = await asyncio.create_subprocess_exec(
-                "tmux", "show-environment", "-t", target_session_override, "BYOK_API_KEY",
+                "tmux", "show-environment", "-t", target_session_override, "BYOK_FP_SHA256",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
             stdout, _ = await env_proc.communicate()
             existing_key = stdout.decode().strip()
-            if existing_key != f"BYOK_API_KEY={client_byok_fingerprint}":
+            if existing_key != f"BYOK_FP_SHA256={byok_fp_hash}":
                 logger.info(f"API key changed for {target_session_override}. Killing old session.")
-                await asyncio.create_subprocess_exec("tmux", "kill-session", "-t", target_session_override)
+                kill_old = await asyncio.create_subprocess_exec("tmux", "kill-session", "-t", target_session_override)
+                await kill_old.wait()
                 needs_reboot = True
                 
         if proc.returncode != 0 or needs_reboot:
             logger.info(f"Starting TMUX session for {target_session_override}...")
-            smtp_flags = bwrap_smtp_setenv(operator_email=jwt_operator_email)
+            smtp_setenv_args = bwrap_smtp_setenv_args(
+                operator_email=jwt_operator_email,
+                workspace_id=base_agent_name,
+            )
             if smtp_configured():
                 logger.info(
                     "Injecting loopback sandbox email relay token into bwrap (SMTP credentials kept on host)."
                 )
             else:
                 logger.warning("AIM_SMTP_* / LEADDEED_SMTP_* missing on host — customer agents cannot send mail.")
-            
-            # Completely decoupled execution pipelines for each harness
-            if client_harness == "opencode":
-                cli_args = f"{HOME_DIR}/.opencode/bin/opencode --auto"
-                cli_model = client_opencode_cli_model or map_opencode_cli_model(
-                    client_opencode_provider, client_gemini_model
-                )
-                if cli_model:
-                    cli_args += f" --model {cli_model}"
-                # TUI rejects --variant (prints help). Set it via sandbox config.
-                oc_data_dir = os.path.join(workspace_dir, "opencode_data")
-                oc_cfg_dir = os.path.join(oc_data_dir, "joshua_config")
-                oc_state_dir = os.path.join(oc_data_dir, "joshua_state")
-                os.makedirs(oc_state_dir, exist_ok=True)
-                write_opencode_user_config(oc_cfg_dir, cli_model, client_opencode_variant)
-                # Match the working host login: auth.json, not env-only.
-                write_opencode_auth_json(
-                    oc_data_dir, client_opencode_provider, client_gemini_api_key or ""
-                )
-                
-                env_injections = f"--setenv AIM_VESSEL_CLI 'opencode' {smtp_flags}"
-                env_injections += opencode_bwrap_setenv(
-                    client_opencode_provider, client_gemini_api_key or ""
-                )
-                
-                oauth_binds = (
-                    f"--bind {agent_brain_dir}/antigravity-oauth-token {HOME_DIR}/.gemini/antigravity-cli/antigravity-oauth-token "
-                    f"--bind {agent_brain_dir}/antigravity-oauth-token {HOME_DIR}/.opencode/opencode-oauth-token "
-                )
-                
-                oc_skill_binds = build_opencode_bwrap_skill_binds(HOME_DIR, oc_cfg_dir)
 
-                bwrap_cmd = (
-                    f"bwrap --ro-bind / / --dev /dev --proc /proc --bind /tmp /tmp "
-                    f"--tmpfs {HOME_DIR} "
-                    f"{env_injections}"
-                    f"--dir {HOME_DIR}/.config "
-                    f"--bind {oc_cfg_dir} {HOME_DIR}/.config/opencode "
-                    f"{oc_skill_binds}"
-                    f"--ro-bind {HOME_DIR}/.local {HOME_DIR}/.local "
-                    f"--bind {oc_state_dir} {HOME_DIR}/.local/state/opencode "
-                    f"--ro-bind {HOME_DIR}/.gemini {HOME_DIR}/.gemini "
-                    f"--ro-bind {HOME_DIR}/.opencode {HOME_DIR}/.opencode "
-                    f"--bind {oc_data_dir} {HOME_DIR}/.local/share/opencode "
-                    f"--bind {HOME_DIR}/.gemini/antigravity-cli/bin {HOME_DIR}/.gemini/antigravity-cli/bin "
-                    f"--bind {workspace_dir} {workspace_dir} "
-                    f"--bind {shared_data_dir} {workspace_dir}/shared_database "
-                    f"--bind {agent_brain_dir} {HOME_DIR}/.gemini/antigravity-cli/brain "
-                    f"--bind {agent_conv_dir} {HOME_DIR}/.gemini/antigravity-cli/conversations "
-                    f"--bind {HOME_DIR}/.gemini/trustedFolders.json {HOME_DIR}/.gemini/trustedFolders.json "
-                    f"--bind {agent_brain_dir}/.system_generated/logs {HOME_DIR}/.gemini/antigravity-cli/log "
-                    f"--bind {agent_brain_dir}/.system_generated/crashes {HOME_DIR}/.gemini/antigravity-cli/crashes "
-                    f"--bind {agent_brain_dir}/.system_generated/implicit {HOME_DIR}/.gemini/antigravity-cli/implicit "
-                    f"--bind {agent_brain_dir}/summary_store.db {HOME_DIR}/.gemini/antigravity-cli/summary_store.db "
-                    f"{oauth_binds}"
-                    f"--chdir {workspace_dir} {cli_args}"
-                )
-
-            elif client_harness == "grok":
-                cli_args = f"{HOME_DIR}/.grok/bin/grok --always-approve --disallowed-tools ask_question"
-                if client_gemini_model:
-                    model_mapping = {
-                        "grok-4.6": "grok-4.6",
-                        "grok-4.5": "grok-4.6",
-                        "grok-4.3": "grok-4.3",
-                        "grok-beta": "grok-beta"
-                    }
-                    mapped_model = model_mapping.get(client_gemini_model, "grok-4.6")
-                    cli_args += f" --model {mapped_model}"
-                
-                env_injections = f"--setenv AIM_VESSEL_CLI 'grok' {smtp_flags}"
-                if client_gemini_api_key:
-                    env_injections += f"--setenv XAI_API_KEY '{client_gemini_api_key}' "
-                if client_grok_thinking:
-                    cli_args += f" --reasoning-effort {client_grok_thinking}"
-                
-                bwrap_cmd = (
-                    f"bwrap --ro-bind / / --dev /dev --proc /proc --bind /tmp /tmp "
-                    f"--tmpfs {HOME_DIR} "
-                    f"{env_injections}"
-                    f"--ro-bind {HOME_DIR}/.local {HOME_DIR}/.local "
-                    f"--bind {workspace_dir}/grok_data {HOME_DIR}/.grok "
-                    f"--ro-bind {HOME_DIR}/.grok/bin {HOME_DIR}/.grok/bin "
-                    f"--ro-bind {HOME_DIR}/.grok/downloads {HOME_DIR}/.grok/downloads "
-                    f"--bind {workspace_dir} {workspace_dir} "
-                    f"--bind {shared_data_dir} {workspace_dir}/shared_database "
-                    f"--chdir {workspace_dir} {cli_args}"
-                )
-
-            elif client_harness == "admin-cli":
-                import glob as _glob
-                resume_flag = " -c" if _glob.glob(os.path.join(agent_conv_dir, "*.db")) else ""
-                cli_args = f"{HOME_DIR}/.local/bin/agy --dangerously-skip-permissions{resume_flag} --log-file /dev/null"
-                if client_gemini_model:
-                    model_mapping = {
-                        "gemini-3.5-flash-lite": "gemini-3.8-flash-low",
-                        "gemini-3.5-flash": "gemini-3.8-flash-medium",
-                        "gemini-3.1-pro": "gemini-4-argon-high",
-                        "gemini-3.8-flash-low": "gemini-3.8-flash-low",
-                        "gemini-3.8-flash-medium": "gemini-3.8-flash-medium",
-                        "gemini-3.8-flash-high": "gemini-3.8-flash-high",
-                        "gemini-4-argon-low": "gemini-4-argon-low",
-                        "gemini-4-argon-medium": "gemini-4-argon-medium",
-                        "gemini-4-argon-high": "gemini-4-argon-high",
-                    }
-                    mapped_model = model_mapping.get(client_gemini_model)
-                    if mapped_model:
-                        cli_args += f" --model {mapped_model}"
-                
-                env_injections = f"--setenv AIM_VESSEL_CLI 'admin-cli' {smtp_flags}"
-                if client_gemini_api_key:
-                    env_injections += f"--setenv GEMINI_API_KEY '{client_gemini_api_key}' --setenv GOOGLE_GENERATIVE_AI_API_KEY '{client_gemini_api_key}' "
-                
-                bwrap_cmd = (
-                    f"bwrap --ro-bind / / --dev /dev --proc /proc --bind /tmp /tmp "
-                    f"--tmpfs {HOME_DIR} "
-                    f"{env_injections}"
-                    f"--ro-bind {HOME_DIR}/.local {HOME_DIR}/.local "
-                    f"--ro-bind {HOME_DIR}/.gemini {HOME_DIR}/.gemini "
-                    f"--bind {HOME_DIR}/.gemini/antigravity-cli/bin {HOME_DIR}/.gemini/antigravity-cli/bin "
-                    f"--bind {workspace_dir} {workspace_dir} "
-                    f"--bind {shared_data_dir} {workspace_dir}/shared_database "
-                    f"--bind {agent_brain_dir} {HOME_DIR}/.gemini/antigravity-cli/brain "
-                    f"--bind {agent_conv_dir} {HOME_DIR}/.gemini/antigravity-cli/conversations "
-                    f"--bind {HOME_DIR}/.gemini/trustedFolders.json {HOME_DIR}/.gemini/trustedFolders.json "
-                    f"--bind {agent_brain_dir}/.system_generated/logs {HOME_DIR}/.gemini/antigravity-cli/log "
-                    f"--bind {agent_brain_dir}/.system_generated/crashes {HOME_DIR}/.gemini/antigravity-cli/crashes "
-                    f"--bind {agent_brain_dir}/.system_generated/implicit {HOME_DIR}/.gemini/antigravity-cli/implicit "
-                    f"--bind {agent_brain_dir}/summary_store.db {HOME_DIR}/.gemini/antigravity-cli/summary_store.db "
-                    f"--chdir {workspace_dir} {cli_args}"
-                )
-                
-            else:
-                # Default AGY Harness
-                import glob as _glob
-                resume_flag = " -c" if _glob.glob(os.path.join(agent_conv_dir, "*.db")) else ""
-                cli_args = f"{HOME_DIR}/.local/bin/agy{resume_flag} --log-file /dev/null"
-                if client_gemini_model:
-                    model_mapping = {
-                        "gemini-3.5-flash-lite": "gemini-3.8-flash-low",
-                        "gemini-3.5-flash": "gemini-3.8-flash-medium",
-                        "gemini-3.1-pro": "gemini-4-argon-high",
-                        "gemini-3.8-flash-low": "gemini-3.8-flash-low",
-                        "gemini-3.8-flash-medium": "gemini-3.8-flash-medium",
-                        "gemini-3.8-flash-high": "gemini-3.8-flash-high",
-                        "gemini-4-argon-low": "gemini-4-argon-low",
-                        "gemini-4-argon-medium": "gemini-4-argon-medium",
-                        "gemini-4-argon-high": "gemini-4-argon-high",
-                    }
-                    mapped_model = model_mapping.get(client_gemini_model)
-                    if mapped_model:
-                        cli_args += f" --model {mapped_model}"
-                
-                env_injections = f"--setenv AIM_VESSEL_CLI '{client_harness}' {smtp_flags}"
-                if client_gemini_api_key:
-                    env_injections += f"--setenv GEMINI_API_KEY '{client_gemini_api_key}' "
-                
-                oauth_binds = (
-                    f"--bind {agent_brain_dir}/antigravity-oauth-token {HOME_DIR}/.gemini/antigravity-cli/antigravity-oauth-token "
-                )
-                
-                bwrap_cmd = (
-                    f"bwrap --ro-bind / / --dev /dev --proc /proc --bind /tmp /tmp "
-                    f"--tmpfs {HOME_DIR} "
-                    f"{env_injections}"
-                    f"--ro-bind {HOME_DIR}/.local {HOME_DIR}/.local "
-                    f"--ro-bind {HOME_DIR}/.gemini {HOME_DIR}/.gemini "
-                    f"--bind {HOME_DIR}/.gemini/antigravity-cli/bin {HOME_DIR}/.gemini/antigravity-cli/bin "
-                    f"--bind {workspace_dir} {workspace_dir} "
-                    f"--bind {shared_data_dir} {workspace_dir}/shared_database "
-                    f"--bind {agent_brain_dir} {HOME_DIR}/.gemini/antigravity-cli/brain "
-                    f"--bind {agent_conv_dir} {HOME_DIR}/.gemini/antigravity-cli/conversations "
-                    f"--bind {HOME_DIR}/.gemini/trustedFolders.json {HOME_DIR}/.gemini/trustedFolders.json "
-                    f"--bind {agent_brain_dir}/.system_generated/logs {HOME_DIR}/.gemini/antigravity-cli/log "
-                    f"--bind {agent_brain_dir}/.system_generated/crashes {HOME_DIR}/.gemini/antigravity-cli/crashes "
-                    f"--bind {agent_brain_dir}/.system_generated/implicit {HOME_DIR}/.gemini/antigravity-cli/implicit "
-                    f"--bind {agent_brain_dir}/summary_store.db {HOME_DIR}/.gemini/antigravity-cli/summary_store.db "
-                    f"{oauth_binds}"
-                    f"--chdir {workspace_dir} {cli_args}"
-                )
+            bwrap_argv = build_public_sandbox_bwrap_argv(
+                harness=client_harness,
+                home_dir=HOME_DIR,
+                workspace_dir=workspace_dir,
+                shared_data_dir=shared_data_dir,
+                agent_brain_dir=agent_brain_dir,
+                agent_conv_dir=agent_conv_dir,
+                smtp_setenv_args=smtp_setenv_args,
+                api_key=client_gemini_api_key or "",
+                gemini_model=client_gemini_model,
+                opencode_provider=client_opencode_provider,
+                opencode_cli_model=client_opencode_cli_model,
+                opencode_variant=client_opencode_variant,
+                grok_thinking=client_grok_thinking,
+            )
 
             bwrap_log_path = os.path.join(BACKEND_DIR, "bwrap_cmd.log")
             os.makedirs(BACKEND_DIR, exist_ok=True)
             log_fd = os.open(bwrap_log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(log_fd, "w", encoding="utf-8") as f:
-                f.write(redact_bwrap_cmd(bwrap_cmd, secrets=[client_gemini_api_key or ""]))
+                f.write(redact_bwrap_cmd(shlex.join(bwrap_argv), secrets=[client_gemini_api_key or ""]))
             try:
                 os.chmod(bwrap_log_path, 0o600)
             except OSError:
                 pass
 
             start_proc = await asyncio.create_subprocess_exec(
-                "tmux", "new-session", "-d", "-s", target_session_override, bwrap_cmd,
+                "tmux", "new-session", "-d", "-s", target_session_override, "--", *bwrap_argv,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
             )
             stdout, stderr = await start_proc.communicate()
@@ -1092,13 +1194,19 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                 await websocket.close(code=1011, reason="Harness spawn failed")
                 return
             logger.info(f"TMUX session {target_session_override} created successfully.")
-            if client_byok_fingerprint:
-                subprocess.run(["tmux", "set-environment", "-t", target_session_override, "BYOK_API_KEY", client_byok_fingerprint])
+            if byok_fp_hash:
+                set_fp = await asyncio.create_subprocess_exec(
+                    "tmux", "set-environment", "-t", target_session_override, "BYOK_FP_SHA256", byok_fp_hash,
+                )
+                await set_fp.wait()
 
             # Trust-folder splash, then the same settle the admin PTY uses on
             # is_new_session. Only then is paste safe (#191).
             await asyncio.sleep(PUBLIC_HARNESS_BOOT_S)
-            subprocess.run(["tmux", "send-keys", "-t", target_session_override, "Enter"])
+            boot_enter = await asyncio.create_subprocess_exec(
+                "tmux", "send-keys", "-t", target_session_override, "Enter",
+            )
+            await boot_enter.wait()
             await asyncio.sleep(PUBLIC_HARNESS_SETTLE_S)
 
         # JWT is already verified. Unlock Joshua only now that tmux can take paste.

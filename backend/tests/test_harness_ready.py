@@ -32,21 +32,26 @@ def _token(email: str = "tester191@example.com") -> str:
 
 
 class _FakeProc:
-    def __init__(self, returncode=0, stdout=b"", stderr=b""):
+    def __init__(self, returncode=0, stdout=b"", stderr=b"", events=None, cmd=None):
         self.returncode = returncode
         self._stdout = stdout
         self._stderr = stderr
+        self._events = events
+        self._cmd = cmd or []
 
     async def wait(self):
         return self.returncode
 
-    async def communicate(self):
+    async def communicate(self, input=None):
+        if input is not None and self._events is not None and self._cmd[:2] == ["tmux", "load-buffer"]:
+            self._events.append(("stdin", input.decode("utf-8", errors="replace")))
         return self._stdout, self._stderr
 
 
 @pytest.fixture
 def jwt_secret(monkeypatch):
     monkeypatch.setenv("LEADDEED_DOWNLOAD_SIGNING_SECRET", TEST_SIGNING_SECRET)
+    monkeypatch.setenv("AIM_ADMIN_CLI_EMAILS", "tester191@example.com")
     return TEST_SIGNING_SECRET
 
 
@@ -84,11 +89,11 @@ def tmux_recorder(monkeypatch, isolated_seat):
         cmd = list(args)
         events.append(("exec", cmd))
         if cmd[:2] == ["tmux", "has-session"]:
-            return _FakeProc(1)
+            return _FakeProc(1, events=events, cmd=cmd)
         if cmd[:2] == ["tmux", "new-session"]:
             events.append("spawn")
-            return _FakeProc(spawn_returncode["n"])
-        return _FakeProc(0)
+            return _FakeProc(spawn_returncode["n"], events=events, cmd=cmd)
+        return _FakeProc(0, events=events, cmd=cmd)
 
     def _fake_run(args, **kwargs):
         cmd = list(args)
@@ -175,25 +180,30 @@ class TestPublicHarnessReady:
             assert json.loads(ws.receive_text())["type"] == "auth_success"
             ws.send_text(json.dumps({"type": "submit", "payload": "hello"}))
 
-        runs = [e[1] for e in events if isinstance(e, tuple) and e[0] == "run"]
-        set_buffers = [cmd for cmd in runs if cmd[:2] == ["tmux", "set-buffer"]]
-        pastes = [cmd for cmd in runs if cmd[:2] == ["tmux", "paste-buffer"]]
-        assert any(len(cmd) > 2 and cmd[2] == "hello" for cmd in set_buffers)
+        execs = [e[1] for e in events if isinstance(e, tuple) and e[0] == "exec"]
+        stdins = [e[1] for e in events if isinstance(e, tuple) and e[0] == "stdin"]
+        pastes = [cmd for cmd in execs if cmd[:2] == ["tmux", "paste-buffer"]]
+        assert "hello" in stdins
         assert pastes, "first submit must paste into the recorded tmux session"
         assert events.index("spawn") < events.index("auth_success")
 
     def test_paste_failure_sends_ingest_error(self, tmux_recorder, monkeypatch):
         events, _ = tmux_recorder
-        import subprocess
         import ws_handler
 
-        def _run(args, **kwargs):
+        async def _fail_paste_exec(*args, **_kwargs):
             cmd = list(args)
-            events.append(("run", cmd))
-            rc = 1 if cmd[:2] == ["tmux", "paste-buffer"] else 0
-            return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="no pane")
+            events.append(("exec", cmd))
+            if cmd[:2] == ["tmux", "has-session"]:
+                return _FakeProc(1, events=events, cmd=cmd)
+            if cmd[:2] == ["tmux", "new-session"]:
+                events.append("spawn")
+                return _FakeProc(0, events=events, cmd=cmd)
+            if cmd[:2] == ["tmux", "paste-buffer"]:
+                return _FakeProc(1, stderr=b"no pane", events=events, cmd=cmd)
+            return _FakeProc(0, events=events, cmd=cmd)
 
-        monkeypatch.setattr(ws_handler.subprocess, "run", _run)
+        monkeypatch.setattr(ws_handler.asyncio, "create_subprocess_exec", _fail_paste_exec)
         client = _client()
         with client.websocket_connect("/ws") as ws:
             ws.send_text(

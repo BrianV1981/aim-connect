@@ -165,6 +165,7 @@ def test_public_ws_e2ee_per_jwt_transport_key_and_cross_tenant_rejection(tmp_pat
     from main import app
 
     monkeypatch.setenv("LEADDEED_DOWNLOAD_SIGNING_SECRET", TEST_SIGNING_SECRET)
+    monkeypatch.setenv("AIM_ADMIN_CLI_EMAILS", "tenant_a@example.com")
     monkeypatch.setattr(ws_handler, "ENABLE_E2EE", True)
     monkeypatch.setattr(ws_handler, "E2EE_SECRET", TEST_STATIC_E2EE_SECRET)
 

@@ -198,6 +198,34 @@ def smtp_configured(environ: Mapping[str, str] | None = None) -> bool:
     )
 
 
+def bwrap_smtp_setenv_args(
+    operator_email: str = "",
+    environ: Mapping[str, str] | None = None,
+    relay_url: str = DEFAULT_SANDBOX_EMAIL_RELAY_URL,
+    workspace_id: str = "",
+) -> list[str]:
+    """Return explicit argv tokens (`['--setenv', KEY, VALUE, ...]`) for bwrap without shell quoting (#347)."""
+    src = os.environ if environ is None else environ
+    if not smtp_configured(src):
+        return []
+    signing_secret = get_gateway_signing_secret(src)
+    relay_token = mint_sandbox_relay_token(operator_email, signing_secret, workspace_id=workspace_id)
+    effective_url = (
+        src.get("AIM_EMAIL_RELAY_URL")
+        or src.get("LEADDEED_EMAIL_RELAY_URL")
+        or relay_url
+        or ""
+    ).strip()
+    if not relay_token or not effective_url:
+        return []
+    return [
+        "--setenv", "AIM_EMAIL_RELAY_URL", effective_url,
+        "--setenv", "AIM_EMAIL_RELAY_TOKEN", relay_token,
+        "--setenv", "LEADDEED_EMAIL_RELAY_URL", effective_url,
+        "--setenv", "LEADDEED_EMAIL_RELAY_TOKEN", relay_token,
+    ]
+
+
 def bwrap_smtp_setenv(
     operator_email: str = "",
     environ: Mapping[str, str] | None = None,

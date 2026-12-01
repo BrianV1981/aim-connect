@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
+
+_SAFE_CLI_MODEL_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,96}$")
 
 # models.dev / `opencode models deepseek --verbose` on this host.
 # "default" means omit the variant key (OpenCode's built-in default).
@@ -77,9 +80,9 @@ def map_opencode_cli_model(provider: str, model: str | None) -> str:
     mid = (model or "").strip()
     if mid in table["models"]:
         return table["models"][mid]
-    if "/" in mid:
-        return mid
-    if mid:
+    if mid and _SAFE_CLI_MODEL_RE.fullmatch(mid):
+        if "/" in mid:
+            return mid
         return f"{provider}/{mid}"
     return table["default_model"]
 

@@ -370,7 +370,7 @@ def test_ws_spawn_injects_relay_only_and_writes_0600_log_outside_shared_tmp(tmp_
         if cmd[:2] == ["tmux", "has-session"]:
             return _FakeProc(1)
         if cmd[:2] == ["tmux", "new-session"]:
-            spawned_cmds.append(cmd[-1])
+            spawned_cmds.append(" ".join(cmd))
             return _FakeProc(0)
         return _FakeProc(0)
 
@@ -412,10 +412,13 @@ def test_ws_spawn_injects_relay_only_and_writes_0600_log_outside_shared_tmp(tmp_
 
     assert len(spawned_cmds) == 1
     bwrap_cmd = spawned_cmds[0]
-    expected_relay_tok = mint_sandbox_relay_token("alice@example.org", TEST_SIGNING_SECRET)
+    import re as _re
+    m_tok = _re.search(r"--setenv\s+LEADDEED_EMAIL_RELAY_TOKEN\s+(\S+)", bwrap_cmd)
+    assert m_tok, f"Expected LEADDEED_EMAIL_RELAY_TOKEN in {bwrap_cmd}"
+    extracted_tok = m_tok.group(1)
+    assert verify_sandbox_relay_token(extracted_tok, TEST_SIGNING_SECRET) == "alice@example.org"
 
     assert "LEADDEED_EMAIL_RELAY_URL" in bwrap_cmd
-    assert expected_relay_tok in bwrap_cmd
     assert "LEADDEED_SMTP_PASS" not in bwrap_cmd
     assert TEST_SMTP_ENV["LEADDEED_SMTP_PASS"] not in bwrap_cmd
     assert "LEADDEED_SMTP_USER" not in bwrap_cmd
@@ -426,6 +429,6 @@ def test_ws_spawn_injects_relay_only_and_writes_0600_log_outside_shared_tmp(tmp_
     mode = stat.S_IMODE(os.stat(log_file).st_mode)
     assert mode == 0o600
     log_text = log_file.read_text(encoding="utf-8")
-    assert expected_relay_tok not in log_text
+    assert extracted_tok not in log_text
     assert TEST_SMTP_ENV["LEADDEED_SMTP_PASS"] not in log_text
     assert "***" in log_text

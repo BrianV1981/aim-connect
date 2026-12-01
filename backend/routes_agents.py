@@ -218,22 +218,31 @@ async def init_grok_oauth(agent_id: str = "", token: str = "", force: str = ""):
         except Exception:
             pass
     
-    bwrap_cmd = (
-        f"script -e -q -c 'bwrap --ro-bind / / --dev /dev --proc /proc --bind /tmp /tmp "
-        f"--tmpfs {HOME_DIR} "
-        f"--ro-bind {HOME_DIR}/.local {HOME_DIR}/.local "
-        f"--bind {workspace_dir}/grok_data {HOME_DIR}/.grok "
-        f"--ro-bind {HOME_DIR}/.grok/bin {HOME_DIR}/.grok/bin "
-        f"--ro-bind {HOME_DIR}/.grok/downloads {HOME_DIR}/.grok/downloads "
-        f"--bind {workspace_dir} {workspace_dir} "
-        f"--chdir {workspace_dir} {HOME_DIR}/.grok/bin/grok login --device-auth' /dev/null"
-    )
+    grok_argv = [
+        "bwrap",
+        "--ro-bind", "/", "/",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--tmpfs", "/tmp",
+        "--tmpfs", HOME_DIR,
+        "--dir", f"{HOME_DIR}/.local",
+        "--ro-bind-try", f"{HOME_DIR}/.local/bin", f"{HOME_DIR}/.local/bin",
+        "--bind", f"{workspace_dir}/grok_data", f"{HOME_DIR}/.grok",
+        "--ro-bind-try", f"{HOME_DIR}/.grok/bin", f"{HOME_DIR}/.grok/bin",
+        "--ro-bind-try", f"{HOME_DIR}/.grok/downloads", f"{HOME_DIR}/.grok/downloads",
+        "--bind", workspace_dir, workspace_dir,
+        "--chdir", workspace_dir,
+        "--",
+        f"{HOME_DIR}/.grok/bin/grok",
+        "login",
+        "--device-auth",
+    ]
 
     try:
-        proc = await asyncio.create_subprocess_shell(
-            bwrap_cmd,
+        proc = await asyncio.create_subprocess_exec(
+            *grok_argv,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
+            stderr=asyncio.subprocess.PIPE,
         )
     except Exception as e:
         logger.error(f"Failed to spawn grok login: {e}")
