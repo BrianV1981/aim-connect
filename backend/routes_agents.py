@@ -298,15 +298,52 @@ async def get_grok_oauth_status(agent_id: str = "", token: str = ""):
         return {"status": mem["status"], "workspace_id": wid, "source": "memory"}
     return {"status": grok_auth_state(workspace_dir), "workspace_id": wid, "source": "disk"}
 
+_HISTORY_CSP_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    "X-Content-Type-Options": "nosniff",
+}
+_AGENT_SLUG_RE = re.compile(r"^agent-[a-zA-Z0-9_.-]{1,128}$")
+
+
+def _path_has_symlink_component(base_dir: str, candidate_path: str) -> bool:
+    """Return True if candidate_path or any relative parent component under base_dir is a symlink (#350)."""
+    abs_base = os.path.abspath(base_dir)
+    abs_cand = os.path.abspath(candidate_path)
+    if os.path.islink(abs_cand):
+        return True
+    try:
+        rel = os.path.relpath(abs_cand, abs_base)
+    except ValueError:
+        return True
+    if rel.startswith(".."):
+        return True
+    cur = abs_base
+    for part in Path_parts(rel):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return True
+    return False
+
+
+def Path_parts(rel: str) -> list[str]:
+    return [p for p in rel.split(os.sep) if p and p != "."]
+
+
 @router.get("/history/{agent_id}", dependencies=[Depends(require_hosted_modules_enabled)])
 async def get_history(agent_id: str, token: str = Query(None), limit: int = Query(3, description="Number of reincarnations to show")):
+    import html as escape_html
+
     try:
         payload = _verify_dashboard_jwt(token)
     except HTTPException as exc:
-        return HTMLResponse(f"<h1 style='color:red; font-family:monospace; text-align:center; padding: 50px;'>{exc.status_code}: {exc.detail}</h1>", status_code=exc.status_code)
+        safe_detail = escape_html.escape(str(exc.detail or ""), quote=True)
+        return HTMLResponse(
+            f"<h1 style='color:red; font-family:monospace; text-align:center; padding: 50px;'>{exc.status_code}: {safe_detail}</h1>",
+            status_code=exc.status_code,
+            headers=_HISTORY_CSP_HEADERS,
+        )
 
     try:
-        import re
         email = payload["e"]
 
         # #184: filesystem seat id is op_* (registry). Dashboard still builds
@@ -315,16 +352,18 @@ async def get_history(agent_id: str, token: str = Query(None), limit: int = Quer
         workspace_id = resolve_workspace_id_for_email(email)
         legacy_id = legacy_sanitize_email(email)
         expected_bases = [f"agent-{workspace_id}", f"agent-{legacy_id}"]
-        # de-dupe if registry falls back to sanitize
         expected_bases = list(dict.fromkeys(expected_bases))
 
         if not any(agent_id == b or agent_id.startswith(b + "-") for b in expected_bases):
-            return HTMLResponse("<h1 style='color:red; font-family:monospace; text-align:center; padding: 50px;'>403 FORBIDDEN: Agent ID Mismatch.</h1>", status_code=403)
+            return HTMLResponse(
+                "<h1 style='color:red; font-family:monospace; text-align:center; padding: 50px;'>403 FORBIDDEN: Agent ID Mismatch.</h1>",
+                status_code=403,
+                headers=_HISTORY_CSP_HEADERS,
+            )
 
         workspace_dir = f"{AGENT_WORKSPACES_DIR}/agent-{workspace_id}"
         agent_brain_dir = os.path.join(workspace_dir, "brain")
 
-        # Harness / fleet suffix after whichever base matched (email slug or op_*)
         sub_id = None
         for base in expected_bases:
             if agent_id == base:
@@ -333,11 +372,17 @@ async def get_history(agent_id: str, token: str = Query(None), limit: int = Quer
             if agent_id.startswith(base + "-"):
                 sub_id = agent_id[len(base) + 1 :] or None
                 break
-            
-    except Exception as e:
-        return HTMLResponse(f"<h1 style='color:red; font-family:monospace; text-align:center; padding: 50px;'>401 UNAUTHORIZED: Token Parsing Failed.</h1>", status_code=401)
 
-    html = f"<html><head><title>A.I.M. History: {agent_id}</title><style>body{{font-family: 'Courier New', Courier, monospace; background: #080c0a; color: #e0f2e9; padding: 2rem; max-width: 900px; margin: 0 auto; line-height: 1.6;}} h2{{color: #00ff88; text-transform: uppercase; border-bottom: 1px solid #00ff88; padding-bottom: 10px; letter-spacing: 2px; text-shadow: 0 0 5px rgba(0,255,136,0.5);}} .user{{background: #111a15; padding: 1.5rem; border-radius: 4px; margin-bottom: 1rem; border-left: 3px solid #0088ff; color: #a0c4ff;}} .agent{{background: #0d1410; padding: 1.5rem; border-radius: 4px; margin-bottom: 2rem; border-left: 3px solid #00ff88; white-space: pre-wrap; box-shadow: -2px 0 10px rgba(0, 255, 136, 0.1);}} strong{{color: #fff; text-transform: uppercase; letter-spacing: 1px;}} .meta{{font-size: 0.8rem; color: #00ff88; margin-bottom: 15px; opacity: 0.7;}} .boundary{{text-align: center; color: #00ff88; padding: 15px 0; border-top: 1px dashed #00FFA3; border-bottom: 1px dashed #00FFA3; margin: 40px 0; letter-spacing: 3px; font-size: 0.9rem; opacity: 0.6;}}</style></head><body><h2>A.I.M. Sovereign Data Core</h2><div class='meta'>TARGET IDENTIFIER: {agent_id}<br/>WORKSPACE: agent-{workspace_id}<br/>ACCESS LEVEL: ADMINISTRATOR</div>"
+    except Exception:
+        return HTMLResponse(
+            "<h1 style='color:red; font-family:monospace; text-align:center; padding: 50px;'>401 UNAUTHORIZED: Token Parsing Failed.</h1>",
+            status_code=401,
+            headers=_HISTORY_CSP_HEADERS,
+        )
+
+    safe_agent_id = escape_html.escape(str(agent_id or ""), quote=True)
+    safe_workspace_id = escape_html.escape(str(workspace_id or ""), quote=True)
+    html = f"<html><head><title>A.I.M. History: {safe_agent_id}</title><style>body{{font-family: 'Courier New', Courier, monospace; background: #080c0a; color: #e0f2e9; padding: 2rem; max-width: 900px; margin: 0 auto; line-height: 1.6;}} h2{{color: #00ff88; text-transform: uppercase; border-bottom: 1px solid #00ff88; padding-bottom: 10px; letter-spacing: 2px; text-shadow: 0 0 5px rgba(0,255,136,0.5);}} .user{{background: #111a15; padding: 1.5rem; border-radius: 4px; margin-bottom: 1rem; border-left: 3px solid #0088ff; color: #a0c4ff;}} .agent{{background: #0d1410; padding: 1.5rem; border-radius: 4px; margin-bottom: 2rem; border-left: 3px solid #00ff88; white-space: pre-wrap; box-shadow: -2px 0 10px rgba(0, 255, 136,0.1);}} strong{{color: #fff; text-transform: uppercase; letter-spacing: 1px;}} .meta{{font-size: 0.8rem; color: #00ff88; margin-bottom: 15px; opacity: 0.7;}} .boundary{{text-align: center; color: #00ff88; padding: 15px 0; border-top: 1px dashed #00FFA3; border-bottom: 1px dashed #00FFA3; margin: 40px 0; letter-spacing: 3px; font-size: 0.9rem; opacity: 0.6;}}</style></head><body><h2>A.I.M. Sovereign Data Core</h2><div class='meta'>TARGET IDENTIFIER: {safe_agent_id}<br/>WORKSPACE: agent-{safe_workspace_id}<br/>ACCESS LEVEL: ADMINISTRATOR</div>"
     
     opencode_db_path = None
     grok_chat_path = None
@@ -427,53 +472,64 @@ async def get_history(agent_id: str, token: str = Query(None), limit: int = Quer
         conn.close()
     else:
         if not os.path.exists(agent_brain_dir):
-            return HTMLResponse(f"<html><head><title>A.I.M. History: {agent_id}</title><style>body{{font-family: 'Courier New', Courier, monospace; background: #080c0a; color: #e0f2e9; padding: 2rem; max-width: 900px; margin: 0 auto; line-height: 1.6;}}</style></head><body><h2>A.I.M. Sovereign Data Core</h2><h1 style='color:#00ff88; text-align:center; padding: 50px; font-weight: normal; font-size: 1.2rem; border: 1px dashed #00ff88; border-radius: 4px; background: rgba(0,255,136,0.05);'>NO DATA CORE ESTABLISHED YET.</h1></body></html>", status_code=404)
-            
+            return HTMLResponse(
+                f"<html><head><title>A.I.M. History: {safe_agent_id}</title><style>body{{font-family: 'Courier New', Courier, monospace; background: #080c0a; color: #e0f2e9; padding: 2rem; max-width: 900px; margin: 0 auto; line-height: 1.6;}}</style></head><body><h2>A.I.M. Sovereign Data Core</h2><h1 style='color:#00ff88; text-align:center; padding: 50px; font-weight: normal; font-size: 1.2rem; border: 1px dashed #00ff88; border-radius: 4px; background: rgba(0,255,136,0.05);'>NO DATA CORE ESTABLISHED YET.</h1></body></html>",
+                status_code=404,
+                headers=_HISTORY_CSP_HEADERS,
+            )
+
         log_files = glob.glob(os.path.join(agent_brain_dir, "*", ".system_generated", "logs", "transcript.jsonl"))
         if not log_files:
-            return HTMLResponse("<h1>Agent brain is empty.</h1>", status_code=404)
-            
-        # Sort by modification time of the actual transcript files descending (newest first)
+            return HTMLResponse("<h1>Agent brain is empty.</h1>", status_code=404, headers=_HISTORY_CSP_HEADERS)
+
         log_files.sort(key=os.path.getmtime, reverse=True)
-        
-        # Take the top N (limit) and reverse it back to chronological (oldest to newest)
         target_files = log_files[:limit]
         target_files.reverse()
-            
+
         for i, log_file in enumerate(target_files):
             import datetime
             mtime = os.path.getmtime(log_file)
-            dt_str = datetime.datetime.fromtimestamp(mtime).strftime('%Y-%m-%d %H:%M:%S')
-            
+            dt_str = escape_html.escape(
+                datetime.datetime.fromtimestamp(mtime).strftime('%Y-%m-%d %H:%M:%S'),
+                quote=True,
+            )
+
             if i > 0:
                 html += f"<div class='boundary'>--- SYSTEM REBOOT: CONTEXT DROPPED ---<br/>REINCARNATION INITIATED: {dt_str}</div>"
             else:
                 html += f"<div style='text-align: center; color: #00ff88; padding: 10px 0; margin-bottom: 30px; letter-spacing: 3px; font-size: 0.9rem; opacity: 0.5;'>--- BEGIN SESSION ARCHIVE: {dt_str} ---</div>"
-                
-            with open(log_file, "r") as f:
+
+            with open(log_file, "r", encoding="utf-8", errors="replace") as f:
                 for line in f:
                     try:
                         entry = json.loads(line)
                         if entry.get("type") == "USER_INPUT":
-                            content = entry.get("content", "")
+                            content = escape_html.escape(str(entry.get("content", "")), quote=True)
                             html += f"<div class='user'><strong>[OPERATOR INPUT]</strong><br/><br/>{content}</div>"
                         elif entry.get("source") == "MODEL" and entry.get("type") == "PLANNER_RESPONSE":
-                            content = entry.get("content")
+                            raw_content = entry.get("content")
                             tool_calls = entry.get("tool_calls")
-                            if content and not tool_calls:
+                            if raw_content and not tool_calls:
+                                content = escape_html.escape(str(raw_content), quote=True)
                                 html += f"<div class='agent'><strong>[A.I.M. SYSTEM RESPONSE]</strong><br/><br/>{content}</div>"
                     except Exception:
                         pass
-                
-    html += "<script>window.scrollTo(0, document.body.scrollHeight);</script></body></html>"
-    return HTMLResponse(html)
+
+    html += "</body></html>"
+    return HTMLResponse(html, headers=_HISTORY_CSP_HEADERS)
 
 @router.get("/download/{agent_id}", dependencies=[Depends(require_hosted_modules_enabled)])
 async def download_file(agent_id: str, filepath: str = Query(...), token: str = Query(None)):
+    import html as escape_html
+
     try:
         payload = _verify_dashboard_jwt(token)
     except HTTPException as exc:
-        return HTMLResponse(f"<h1>{exc.status_code}: {exc.detail}</h1>", status_code=exc.status_code)
+        safe_detail = escape_html.escape(str(exc.detail or ""), quote=True)
+        return HTMLResponse(f"<h1>{exc.status_code}: {safe_detail}</h1>", status_code=exc.status_code)
+
+    if not _AGENT_SLUG_RE.fullmatch(agent_id or ""):
+        return HTMLResponse("<h1>400 BAD REQUEST: Invalid Agent ID.</h1>", status_code=400)
 
     try:
         email = payload["e"]
@@ -483,29 +539,38 @@ async def download_file(agent_id: str, filepath: str = Query(...), token: str = 
         if not any(agent_id == b or agent_id.startswith(b + "-") for b in allowed):
             return HTMLResponse("<h1>403 FORBIDDEN: Agent ID Mismatch.</h1>", status_code=403)
 
-        # Always open registry-resolved workspace on disk
         workspace_dir = f"{AGENT_WORKSPACES_DIR}/agent-{workspace_id}"
-            
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         return HTMLResponse("<h1>401 UNAUTHORIZED: Token Parsing Failed.</h1>", status_code=401)
-    
-    # Security: Ensure the requested filepath is an absolute path within the workspace
+
+    if not filepath or "\x00" in filepath:
+        return HTMLResponse("<h1>400 BAD REQUEST: Invalid File Path.</h1>", status_code=400)
+
+    real_base = os.path.realpath(workspace_dir)
     if not filepath.startswith("/"):
-        # If relative, assume it's relative to workspace
-        target_path = os.path.abspath(os.path.join(workspace_dir, filepath))
+        raw_target = os.path.abspath(os.path.join(workspace_dir, filepath))
     else:
-        target_path = os.path.abspath(filepath)
-        
-    if not target_path.startswith(os.path.abspath(workspace_dir)):
+        raw_target = os.path.abspath(filepath)
+
+    if _path_has_symlink_component(workspace_dir, raw_target):
+        return HTMLResponse("<h1>403 FORBIDDEN: Symlink Escape Blocked.</h1>", status_code=403)
+
+    real_target = os.path.realpath(raw_target)
+    try:
+        inside_workspace = os.path.commonpath([real_base, real_target]) == real_base and real_target != real_base
+    except ValueError:
+        inside_workspace = False
+
+    if not inside_workspace:
         return HTMLResponse("<h1>403 FORBIDDEN: Path Traversal Detected.</h1>", status_code=403)
-        
-    if not os.path.isfile(target_path):
+
+    if not os.path.isfile(real_target) or os.path.islink(real_target):
         return HTMLResponse("<h1>404 NOT FOUND: File does not exist.</h1>", status_code=404)
-        
-    filename = os.path.basename(target_path)
-    return FileResponse(target_path, filename=filename)
+
+    filename = os.path.basename(real_target)
+    return FileResponse(real_target, filename=filename)
 
 
 class SandboxEmailRelayRequest(BaseModel):

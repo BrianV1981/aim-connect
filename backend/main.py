@@ -362,18 +362,19 @@ async def add_security_headers(request: Request, call_next):
         return response
 
     response = await call_next(request)
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; "
-        "script-src 'self' https://cdn.jsdelivr.net blob:; "
-        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
-        "connect-src 'self' wss: ws:; "
-        "img-src 'self' data: blob:; "
-        "media-src 'self' blob: data:; "
-        "font-src 'self' https://cdn.jsdelivr.net https://fonts.gstatic.com data:; "
-        "worker-src 'self' blob:; "
-        "object-src 'none'; "
-        "base-uri 'self'"
-    )
+    if "Content-Security-Policy" not in response.headers:
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self' https://cdn.jsdelivr.net blob:; "
+            "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
+            "connect-src 'self' wss: ws:; "
+            "img-src 'self' data: blob:; "
+            "media-src 'self' blob: data:; "
+            "font-src 'self' https://cdn.jsdelivr.net https://fonts.gstatic.com data:; "
+            "worker-src 'self' blob:; "
+            "object-src 'none'; "
+            "base-uri 'self'"
+        )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"

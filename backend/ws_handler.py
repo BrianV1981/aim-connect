@@ -25,6 +25,23 @@ from main import (
 )
 
 _INIT_WS_ALLOWED_IPS = ALLOWED_IPS
+
+
+def _resolve_ws_role_and_prefix(token: str, tokens_store: dict) -> tuple[str, str]:
+    token_data = tokens_store.get(token)
+    if token_data is None:
+        return ("anonymous", "")
+    if isinstance(token_data, (int, float)):
+        return ("admin", "")
+    return (str(token_data.get("role") or "user"), str(token_data.get("prefix") or ""))
+
+
+def _is_ws_session_authorized(session_name: str, role: str, prefix: str) -> bool:
+    if role == "admin":
+        return True
+    if not prefix or not session_name:
+        return False
+    return session_name.startswith(prefix)
 from e2ee import encrypt_bytes, encrypt_message, decrypt_message, derive_session_transport_key
 from harness_transcript import (
     extract_live_agent_text,
@@ -585,6 +602,8 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
 
     # Step 1: Enforce authentication
     authenticated = False
+    ws_role = "admin"
+    ws_prefix = ""
     target_session_override = None
     requested_admin_session = None
     client_instance_id = ""
@@ -621,11 +640,31 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
             
             is_stale_hex_session_token = bool(re.fullmatch(r"[0-9a-f]{64}", token or ""))
             if is_token_valid(token, tokens_store=VALID_API_TOKENS):
-                authenticated = True
-                auth_attempts[client_ip] = (0, None)
+                ws_role, ws_prefix = _resolve_ws_role_and_prefix(token, VALID_API_TOKENS)
                 req_sess = (data.get("session") or "").strip()
                 if req_sess and re.match(r"^[a-zA-Z0-9_.-]+$", req_sess):
                     requested_admin_session = req_sess
+                elif req_sess:
+                    await websocket.close(code=1008, reason="Invalid session name")
+                    return
+                if ws_role != "admin":
+                    if not ws_prefix:
+                        logger.warning("Rejected WS connection for role=%s with empty session prefix", ws_role)
+                        await websocket.close(code=1008, reason="Access denied for this session")
+                        return
+                    if requested_admin_session and not _is_ws_session_authorized(
+                        requested_admin_session, ws_role, ws_prefix
+                    ):
+                        logger.warning(
+                            "Rejected WS session escalation attempt: role=%s prefix=%s requested=%s",
+                            ws_role,
+                            ws_prefix,
+                            requested_admin_session,
+                        )
+                        await websocket.close(code=1008, reason="Access denied for this session")
+                        return
+                authenticated = True
+                auth_attempts[client_ip] = (0, None)
                 raw_cid = str(data.get("client_id") or "").strip()
                 if raw_cid and re.match(r"^[a-zA-Z0-9_.:-]{1,128}$", raw_cid):
                     client_instance_id = raw_cid
@@ -1220,16 +1259,22 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
     # Resolve target_session BEFORE forking so both parent and child processes know the session name (#243)
     target_session = target_session_override or requested_admin_session
     if not target_session:
-        # Find a tmux session that isn't aim-connect-workspace or a tenant agent-* bwrap sandbox
         ls_rc, ls_stdout, _ = await _run_tmux_cmd("ls", "-F", "#{session_name}")
         if ls_rc == 0:
             sessions_found = [s.strip() for s in ls_stdout.splitlines() if s.strip()]
             for line in sessions_found:
-                if line != "aim-connect-workspace" and not line.startswith("agent-"):
+                if ws_role != "admin":
+                    if _is_ws_session_authorized(line, ws_role, ws_prefix):
+                        target_session = line
+                        break
+                elif line != "aim-connect-workspace" and not line.startswith("agent-"):
                     target_session = line
                     break
         if not target_session:
-            target_session = "aim-connect-main"
+            if ws_role != "admin":
+                target_session = f"{ws_prefix}main" if ws_prefix.endswith("-") else f"{ws_prefix}-main"
+            else:
+                target_session = "aim-connect-main"
 
     is_new_session = False
     has_rc, _, _ = await _run_tmux_cmd("has-session", "-t", target_session)
@@ -1342,8 +1387,14 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                         os.write(fd, data["payload"].encode("utf-8"))
                     elif msg_type == "paste":
                         text = data.get("payload", "")
-                        paste_session = data.get("session") or target_session
+                        paste_session = (data.get("session") or target_session or "").strip()
                         submit_after = bool(data.get("submit"))
+                        if not _is_ws_session_authorized(paste_session, ws_role, ws_prefix):
+                            await ws_send_control_json(
+                                websocket,
+                                {"type": "error", "message": "Access denied for this session."},
+                            )
+                            continue
                         if text and paste_session:
                             asyncio.create_task(
                                 execute_bracketed_paste(
@@ -1355,6 +1406,12 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                     elif msg_type == "submit":
                         text = data.get("payload", "")
                         submit_target = (data.get("to") or data.get("session") or target_session or "").strip()
+                        if not _is_ws_session_authorized(submit_target, ws_role, ws_prefix):
+                            await ws_send_control_json(
+                                websocket,
+                                {"type": "error", "message": "Access denied for this session."},
+                            )
+                            continue
                         submit_sender = data.get("from")
                         submit_reply_to = data.get("reply_to")
                         submit_subject = data.get("subject")
@@ -1374,6 +1431,12 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                     elif msg_type == "switch_session":
                         next_sess = (data.get("session") or "").strip()
                         if not next_sess or not re.match(r"^[a-zA-Z0-9_.-]+$", next_sess):
+                            continue
+                        if not _is_ws_session_authorized(next_sess, ws_role, ws_prefix):
+                            await ws_send_control_json(
+                                websocket,
+                                {"type": "error", "message": "Access denied for this session."},
+                            )
                             continue
                         target_session = next_sess
                         # Find the client tty attached to this specific pid asynchronously (#243)

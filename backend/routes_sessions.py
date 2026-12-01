@@ -1200,8 +1200,8 @@ def _get_sessions_sync(x_api_token: str = None, is_local_admin: bool = False) ->
     if result.returncode == 0:
         for line in result.stdout.splitlines():
             if line and not line.startswith("aim-client-"):
-                # Non-admin users only see sessions with their prefix (or all if no prefix)
-                if role == "admin" or not prefix or line.startswith(prefix):
+                # Non-admin users only see sessions matching their explicit non-empty prefix (#350)
+                if role == "admin" or (prefix and line.startswith(prefix)):
                     sessions.append(line)
     sessions.sort(key=lambda s: s.lower())
     try:
@@ -1710,33 +1710,65 @@ def control_tmux_host_boot(req: HostBootControlRequest) -> dict:
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
+PRIMARY_AGENT_HARNESSES = frozenset({
+    "admin-cli",
+    "google-ai",
+    "google-news",
+    "google-web",
+    "opencode",
+    "grok",
+    "chat",
+    "claude",
+    "agy",
+    "codex",
+    "gemini",
+})
+
+
+def resolve_session_workspace_dir(
+    name: str,
+    agent_workspaces_dir: str | None = None,
+    repo_root: str | None = None,
+) -> str | None:
+    """Map validated tmux session name to its exact primary or fleet_sessions workspace (#350)."""
+    if not SESSION_NAME_RE.fullmatch(name or ""):
+        return None
+    agents_base = os.path.realpath(agent_workspaces_dir or AGENT_WORKSPACES_DIR)
+    root_base = os.path.realpath(repo_root or AIM_CONNECT_ROOT)
+
+    if name.startswith("agent-"):
+        parts = name.split("-")
+        if len(parts) >= 2 and parts[1]:
+            user_root_dir = os.path.realpath(os.path.join(agents_base, f"agent-{parts[1]}"))
+            if os.path.commonpath([agents_base, user_root_dir]) != agents_base or user_root_dir == agents_base:
+                return None
+            remainder = "-".join(parts[2:]) if len(parts) > 2 else ""
+            if not remainder or remainder in PRIMARY_AGENT_HARNESSES:
+                return user_root_dir
+            sub_dir = os.path.realpath(os.path.join(user_root_dir, "fleet_sessions", remainder))
+            if os.path.commonpath([user_root_dir, sub_dir]) != user_root_dir or sub_dir == user_root_dir:
+                return None
+            return sub_dir
+
+    ws_root = os.path.realpath(os.path.join(root_base, "workspace"))
+    candidate = os.path.realpath(os.path.join(ws_root, name))
+    if os.path.commonpath([ws_root, candidate]) != ws_root or candidate == ws_root:
+        return None
+    return candidate
+
+
 @router.delete("/api/sessions/{name}", dependencies=[Depends(verify_token), Depends(require_admin)])
 def kill_session(name: str, delete_workspace: bool = False):
-
     import shutil
-    import re
+
+    if not SESSION_NAME_RE.fullmatch(name or ""):
+        raise HTTPException(status_code=400, detail="Invalid session name.")
+
     result = subprocess.run(["tmux", "kill-session", "-t", name], capture_output=True, text=True)
-    
+
     if delete_workspace:
-        # Obliterate the workspace directory for the agent/subagent
-        # Unified model: primary sessions use user_root_dir, fleet sub-agents use fleet_sessions/
-        workspace_dir = None
-        parts = name.split('-')
-        if name.startswith('agent-') and len(parts) >= 2:
-            base_agent = f"agent-{parts[1]}"
-            user_root_dir = f"{AGENT_WORKSPACES_DIR}/{base_agent}"
-            if len(parts) > 3:
-                # Fleet sub-agent: only delete its conversation isolation dir
-                sub_id = '-'.join(parts[2:])
-                workspace_dir = f"{user_root_dir}/fleet_sessions/{sub_id}"
-            else:
-                # Primary session — delete the entire user workspace
-                workspace_dir = user_root_dir
-        else:
-            # Fallback for generic non-agent workspaces
-            workspace_dir = f"{AIM_CONNECT_ROOT}/workspace/{name}"
-            
-        if workspace_dir and os.path.exists(workspace_dir):
+        workspace_dir = resolve_session_workspace_dir(name)
+        if workspace_dir and os.path.exists(workspace_dir) and not os.path.islink(workspace_dir):
             try:
                 shutil.rmtree(workspace_dir)
                 logger.info(f"Obliterated workspace directory: {workspace_dir}")
