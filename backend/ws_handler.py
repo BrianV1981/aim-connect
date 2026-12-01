@@ -17,6 +17,7 @@ import errno
 import select
 import uuid
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+import config as _aim_config
 import main
 from main import (
     AIM_CONNECT_ROOT, BACKEND_DIR, ENABLE_E2EE, E2EE_SECRET, ALLOWED_IPS, 
@@ -25,10 +26,21 @@ from main import (
 )
 
 _INIT_WS_ALLOWED_IPS = ALLOWED_IPS
+_INIT_WS_ENABLE_E2EE = ENABLE_E2EE
+_INIT_WS_E2EE_SECRET = E2EE_SECRET
+
+
+def _get_plane_a_e2ee() -> tuple[bool, str]:
+    """Resolve live Plane A E2EE settings from config while honoring test monkeypatches on ws_handler (#352)."""
+    if ENABLE_E2EE != _INIT_WS_ENABLE_E2EE or E2EE_SECRET != _INIT_WS_E2EE_SECRET:
+        return bool(ENABLE_E2EE), str(E2EE_SECRET or "")
+    return bool(_aim_config.ENABLE_E2EE), str(_aim_config.E2EE_SECRET or "")
 
 
 def _resolve_ws_role_and_prefix(token: str, tokens_store: dict) -> tuple[str, str]:
     token_data = tokens_store.get(token)
+    if token_data is None and tokens_store is not main.VALID_API_TOKENS:
+        token_data = main.VALID_API_TOKENS.get(token)
     if token_data is None:
         return ("anonymous", "")
     if isinstance(token_data, (int, float)):
@@ -209,10 +221,12 @@ async def ws_send_app_text(
     websocket: WebSocket, text: str, e2ee_secret: str | None = None
 ) -> bool:
     """Send application text (optionally E2EE). Returns False if the socket is dead."""
-    active_secret = E2EE_SECRET if e2ee_secret is None else e2ee_secret
+    eff_enable, eff_secret = _get_plane_a_e2ee()
+    active_secret = eff_secret if e2ee_secret is None else e2ee_secret
+    frame_ver = "v2" if e2ee_secret is None else "v1"
     try:
-        if ENABLE_E2EE and active_secret:
-            await websocket.send_bytes(encrypt_bytes(text.encode("utf-8"), active_secret))
+        if eff_enable and active_secret:
+            await websocket.send_bytes(encrypt_bytes(text.encode("utf-8"), active_secret, version=frame_ver))
         else:
             await websocket.send_text(text)
         return True
@@ -224,16 +238,14 @@ async def ws_send_app_text(
 async def ws_send_control_json(
     websocket: WebSocket, payload: dict, e2ee_secret: str | None = None
 ) -> bool:
-    """Send JSON control message (e.g. pong, error) as a text WebSocket frame (#244).
-
-    Uses base64 E2EE text framing (encrypt_message + send_text) when E2EE is enabled so
-    E2EESocketWrapper delivers a string to JSON.parse() rather than raw PTY ArrayBuffer bytes.
-    """
-    active_secret = E2EE_SECRET if e2ee_secret is None else e2ee_secret
+    """Send JSON control message (e.g. pong, error) as a text WebSocket frame (#244, #352)."""
+    eff_enable, eff_secret = _get_plane_a_e2ee()
+    active_secret = eff_secret if e2ee_secret is None else e2ee_secret
+    frame_ver = "v2" if e2ee_secret is None else "v1"
     raw = json.dumps(payload, separators=(",", ":"))
     try:
-        if ENABLE_E2EE and active_secret:
-            await websocket.send_text(encrypt_message(raw, active_secret))
+        if eff_enable and active_secret:
+            await websocket.send_text(encrypt_message(raw, active_secret, version=frame_ver))
         else:
             await websocket.send_text(raw)
         return True
@@ -244,20 +256,15 @@ async def ws_send_control_json(
 async def ws_drain_client_or_sleep(
     websocket: WebSocket, timeout: float = 2.0, e2ee_secret: str | None = None
 ):
-    """Await inbound client frame up to timeout so pings are drained during long waits.
-
-    Returns:
-      None — timeout or drained ping/noise
-      dict — parsed JSON message (caller may ignore mid-wait submits)
-    Raises WebSocketDisconnect if the client closed.
-    """
-    active_secret = E2EE_SECRET if e2ee_secret is None else e2ee_secret
+    """Await inbound client frame up to timeout so pings are drained during long waits."""
+    eff_enable, eff_secret = _get_plane_a_e2ee()
+    active_secret = eff_secret if e2ee_secret is None else e2ee_secret
     try:
         message = await asyncio.wait_for(websocket.receive_text(), timeout=timeout)
     except asyncio.TimeoutError:
         return None
     try:
-        if ENABLE_E2EE and active_secret and not str(message).strip().startswith("{"):
+        if eff_enable and active_secret and not str(message).strip().startswith("{"):
             message = decrypt_message(message, active_secret)
         data = json.loads(message)
         if isinstance(data, dict) and data.get("type") == "ping":
@@ -733,13 +740,16 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
             target_session_override and str(target_session_override).startswith("agent-")
         )
         if not is_public_agent:
-            await websocket.send_text(json.dumps({"type": "auth_success"}))
+            eff_en, eff_sec = _get_plane_a_e2ee()
+            await websocket.send_text(
+                json.dumps({"type": "auth_success", "e2ee_enabled": bool(eff_en and eff_sec)})
+            )
     except Exception as e:
         logger.error(f"Auth failed: {e}")
         await websocket.close(code=1008, reason="Auth Timeout or Error")
         return
 
-    is_admin_connection = token in VALID_API_TOKENS
+    is_admin_connection = (token in VALID_API_TOKENS) or (token in main.VALID_API_TOKENS)
 
     if target_session_override and target_session_override.startswith("agent-"):
         # =====================================================================
@@ -1100,7 +1110,8 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
             while True:
                 try:
                     message = await websocket.receive_text()
-                    if ENABLE_E2EE and public_session_e2ee_secret and not message.strip().startswith("{"):
+                    eff_pub_e2ee, _ = _get_plane_a_e2ee()
+                    if eff_pub_e2ee and public_session_e2ee_secret and not message.strip().startswith("{"):
                         try:
                             message = decrypt_message(message, public_session_e2ee_secret)
                         except Exception as dec_err:
@@ -1205,8 +1216,9 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                         return
                     for ts, clean_output in new_bits:
                         opencode_last_ts = max(opencode_last_ts, ts)
-                        if ENABLE_E2EE and public_session_e2ee_secret:
-                            encrypted = encrypt_bytes(clean_output.encode("utf-8"), public_session_e2ee_secret)
+                        eff_pub_en, _ = _get_plane_a_e2ee()
+                        if eff_pub_en and public_session_e2ee_secret:
+                            encrypted = encrypt_bytes(clean_output.encode("utf-8"), public_session_e2ee_secret, version="v1")
                             logger.info(f"Sending E2EE bytes back to frontend: {clean_output[:100]}...")
                             await websocket.send_bytes(encrypted)
                         else:
@@ -1254,8 +1266,9 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                                 log_data = json.loads(line)
                                 clean_output = extract_live_agent_text(log_data)
                                 if clean_output:
-                                    if ENABLE_E2EE and public_session_e2ee_secret:
-                                        encrypted = encrypt_bytes(clean_output.encode("utf-8"), public_session_e2ee_secret)
+                                    eff_pub_en2, _ = _get_plane_a_e2ee()
+                                    if eff_pub_en2 and public_session_e2ee_secret:
+                                        encrypted = encrypt_bytes(clean_output.encode("utf-8"), public_session_e2ee_secret, version="v1")
                                         logger.info(f"Sending E2EE bytes back to frontend: {clean_output[:100]}...")
                                         await websocket.send_bytes(encrypted)
                                     else:
@@ -1365,8 +1378,9 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                 data = await loop.run_in_executor(None, _read_pty_coalesced, fd)
                 if not data:
                     break
-                if ENABLE_E2EE and E2EE_SECRET:
-                    data = encrypt_bytes(data, E2EE_SECRET)
+                eff_pty_en, eff_pty_sec = _get_plane_a_e2ee()
+                if eff_pty_en and eff_pty_sec:
+                    data = encrypt_bytes(data, eff_pty_sec, version="v2")
                 await websocket.send_bytes(data)
                 last_outbound = time.time()
             except Exception as e:
@@ -1380,9 +1394,10 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
             try:
                 message = await websocket.receive_text()
                 try:
-                    if ENABLE_E2EE and E2EE_SECRET and not message.strip().startswith("{"):
+                    eff_in_en, eff_in_sec = _get_plane_a_e2ee()
+                    if eff_in_en and eff_in_sec and not message.strip().startswith("{"):
                         try:
-                            message = decrypt_message(message, E2EE_SECRET)
+                            message = decrypt_message(message, eff_in_sec)
                         except Exception as dec_err:
                             logger.warning(f"E2EE Decryption failed (Invalid Secret?): {dec_err}")
                             await ws_send_control_json(

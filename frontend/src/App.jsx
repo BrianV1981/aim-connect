@@ -1092,6 +1092,9 @@ function App() {
     authRef.current = false;
     apiTokenRef.current = null;
     localStorage.removeItem('aim-token');
+    localStorage.removeItem('aim-e2ee-secret');
+    sessionStorage.removeItem('aim-e2ee-secret');
+    setE2eeSecretState('');
     if (ws.current) {
       try {
         if (typeof ws.current._dispose === 'function') {
@@ -2214,7 +2217,11 @@ function App() {
     term.current.writeln('\x1b[1;32m    A.I.M. SOVEREIGN NODE - EMERALD MATRIX INTERFACE\x1b[0m');
     term.current.writeln('\x1b[90m    ================================================\x1b[0m');
     term.current.writeln('\x1b[32m    [+] Connection Established\x1b[0m');
-    term.current.writeln('\x1b[32m    [+] E2EE Handshake Verified\x1b[0m');
+    if (e2eeSecret) {
+      term.current.writeln('\x1b[32m    [+] E2EE Handshake Verified (PBKDF2 AES-256-GCM)\x1b[0m');
+    } else {
+      term.current.writeln('\x1b[90m    [i] Transport: TLS / WSS (Optional E2EE Off)\x1b[0m');
+    }
     term.current.writeln('\x1b[32m    [+] Primary Node Initialized\x1b[0m');
     term.current.writeln('');
     term.current.writeln('\x1b[37m    Welcome, Operator. The Sovereign AI is ready.\x1b[0m');

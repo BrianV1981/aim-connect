@@ -1545,39 +1545,72 @@ class E2EESettingsRequest(BaseModel):
 
 @router.post("/api/settings/e2ee", dependencies=[Depends(verify_token), Depends(require_admin)])
 def update_e2ee_settings(req: E2EESettingsRequest):
-    """Updates the backend E2EE_SECRET dynamically and writes it to .env"""
-    global ENABLE_E2EE, E2EE_SECRET
-    
-    env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
-    lines = []
+    """Validate E2EE_SECRET, write .env atomically (0600), and sync config across live modules (#352)."""
+    import tempfile
+    import config as _aim_config
+
+    try:
+        clean_secret = _aim_config.validate_e2ee_secret_value(req.secret)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    env_path = (
+        os.environ.get("AIM_ENV_FILE_PATH", "").strip()
+        or os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
+    )
+    env_path = os.path.abspath(env_path)
+    lines: list[str] = []
     if os.path.exists(env_path):
         with open(env_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
-            
-    new_lines = []
+
+    new_lines: list[str] = []
     found_enable = False
     found_secret = False
-    
+    enable_line = "ENABLE_E2EE=true\n" if clean_secret else "ENABLE_E2EE=false\n"
+    secret_line = f'E2EE_SECRET="{clean_secret}"\n'
+
     for line in lines:
         if line.startswith("ENABLE_E2EE="):
-            new_lines.append("ENABLE_E2EE=true\n" if req.secret else "ENABLE_E2EE=false\n")
+            new_lines.append(enable_line)
             found_enable = True
         elif line.startswith("E2EE_SECRET="):
-            new_lines.append(f'E2EE_SECRET="{req.secret}"\n')
+            new_lines.append(secret_line)
             found_secret = True
         else:
-            new_lines.append(line)
-            
+            new_lines.append(line if line.endswith("\n") else line + "\n")
+
     if not found_enable:
-        new_lines.append("ENABLE_E2EE=true\n" if req.secret else "ENABLE_E2EE=false\n")
+        new_lines.append(enable_line)
     if not found_secret:
-        new_lines.append(f'E2EE_SECRET="{req.secret}"\n')
-        
-    with open(env_path, "w", encoding="utf-8") as f:
-        f.writelines(new_lines)
-        
-    ENABLE_E2EE = bool(req.secret)
-    E2EE_SECRET = req.secret
+        new_lines.append(secret_line)
+
+    parent_dir = os.path.dirname(env_path)
+    os.makedirs(parent_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_env_", dir=parent_dir)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, "".join(new_lines).encode("utf-8"))
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, env_path)
+        try:
+            os.chmod(env_path, 0o600)
+        except OSError:
+            pass
+    finally:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    _aim_config.set_e2ee_runtime(bool(clean_secret), clean_secret)
     return {"status": "success", "message": "E2EE settings updated on backend."}
 
 

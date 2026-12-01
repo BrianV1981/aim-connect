@@ -183,15 +183,18 @@ def test_public_ws_e2ee_per_jwt_transport_key_and_cross_tenant_rejection(tmp_pat
     pasted_prompts: list[str] = []
 
     class _FakeProc:
-        def __init__(self, returncode=0, stdout=b"", stderr=b""):
+        def __init__(self, returncode=0, stdout=b"", stderr=b"", cmd=None):
             self.returncode = returncode
             self._stdout = stdout
             self._stderr = stderr
+            self._cmd = cmd or []
 
         async def wait(self):
             return self.returncode
 
-        async def communicate(self):
+        async def communicate(self, input=None):
+            if input and self._cmd[:2] == ["tmux", "load-buffer"]:
+                pasted_prompts.append(input.decode("utf-8"))
             return self._stdout, self._stderr
 
     async def _noop_kill(*_a, **_k):
@@ -200,10 +203,10 @@ def test_public_ws_e2ee_per_jwt_transport_key_and_cross_tenant_rejection(tmp_pat
     async def _fake_exec(*args, **_kwargs):
         cmd = list(args)
         if cmd[:2] == ["tmux", "has-session"]:
-            return _FakeProc(0)
+            return _FakeProc(0, cmd=cmd)
         if cmd[:2] == ["tmux", "list-panes"]:
-            return _FakeProc(0, stdout=b"opencode\n")
-        return _FakeProc(0)
+            return _FakeProc(0, stdout=b"opencode\n", cmd=cmd)
+        return _FakeProc(0, cmd=cmd)
 
     def _fake_run(args, **_kwargs):
         cmd = list(args)
