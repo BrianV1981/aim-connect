@@ -150,13 +150,21 @@ def test_docs_subdirectory_and_roadmap_changelog_drift_scrubbed():
     assert "AIM_GATEWAY_SIGNING_SECRET" in wiring
     assert "[^a-zA-Z0-9]" in wiring
 
-    # docs/README.md indexes every docs/*.md file and drops internal jargon
+    # docs/README.md indexes every tracked docs/*.md file and drops internal jargon
     docs_readme = (REPO_ROOT / "docs/README.md").read_text(encoding="utf-8")
     assert "Joshua Matrix" not in docs_readme
-    for md_file in sorted((REPO_ROOT / "docs").glob("*.md")):
-        if md_file.name == "README.md":
+    tracked_docs = subprocess.run(
+        ["git", "ls-files", "docs/*.md"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    for rel_doc in sorted(tracked_docs):
+        doc_name = Path(rel_doc).name
+        if doc_name == "README.md":
             continue
-        assert md_file.name in docs_readme, f"docs/README.md does not index {md_file.name}"
+        assert doc_name in docs_readme, f"docs/README.md does not index {doc_name}"
 
     # Historical/archival banners on pre-v2 design docs & article
     for hist_rel in (

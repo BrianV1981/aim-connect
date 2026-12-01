@@ -150,8 +150,9 @@ def webauthn_register_verify(req: WebAuthnVerifyReq, request: Request, x_api_tok
 @router.post("/api/webauthn/authenticate/options")
 def webauthn_auth_options(req: WebAuthnAuthReq, request: Request):
     _enforce_ip_and_lockout(request)
+    active_users = users_db if users_db is not None else None
     user_name = req.username
-    if not users_db:
+    if not active_users:
         user_name = "admin"
 
     rp_id = _resolve_rp_id(request)
@@ -164,8 +165,9 @@ def webauthn_auth_options(req: WebAuthnAuthReq, request: Request):
 @router.post("/api/webauthn/authenticate/verify")
 def webauthn_auth_verify(req: WebAuthnAuthVerifyReq, request: Request):
     client_ip, now = _enforce_ip_and_lockout(request)
+    active_users = users_db if users_db is not None else None
     user_name = req.username
-    if not users_db:
+    if not active_users:
         user_name = "admin"
 
     rp_id = _resolve_rp_id(request)
@@ -178,22 +180,23 @@ def webauthn_auth_verify(req: WebAuthnAuthVerifyReq, request: Request):
 
     main.reset_auth_failures(client_ip)
     new_token = secrets.token_hex(32)
-    eff_max_tokens = MAX_TOKENS if isinstance(MAX_TOKENS, int) and MAX_TOKENS > 0 else main.MAX_TOKENS
-    while len(VALID_API_TOKENS) >= eff_max_tokens and VALID_API_TOKENS:
+    eff_max_tokens = main.MAX_TOKENS if main.MAX_TOKENS != MAX_TOKENS else MAX_TOKENS
+    token_store = main.VALID_API_TOKENS
+    while len(token_store) >= eff_max_tokens and token_store:
         oldest_token = min(
-            VALID_API_TOKENS.keys(),
+            token_store.keys(),
             key=lambda k: (
-                VALID_API_TOKENS[k]
-                if isinstance(VALID_API_TOKENS[k], (int, float))
-                else VALID_API_TOKENS[k].get("expires", 0)
+                token_store[k]
+                if isinstance(token_store[k], (int, float))
+                else token_store[k].get("expires", 0)
             ),
         )
-        del VALID_API_TOKENS[oldest_token]
+        del token_store[oldest_token]
 
-    user_cfg = users_db.get(user_name, {}) if users_db else {}
-    role = "admin" if not users_db else user_cfg.get("role", "user")
+    user_cfg = active_users.get(user_name, {}) if active_users else {}
+    role = "admin" if not active_users else user_cfg.get("role", "user")
     prefix = "" if role == "admin" else (user_cfg.get("prefix") or user_cfg.get("sessions_prefix") or "")
-    VALID_API_TOKENS[new_token] = {
+    token_store[new_token] = {
         "expires": time.time() + TOKEN_TTL,
         "user": user_name,
         "role": role,

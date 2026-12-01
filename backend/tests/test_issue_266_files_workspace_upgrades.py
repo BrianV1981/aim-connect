@@ -55,14 +55,22 @@ def test_raw_media_preview_endpoint_streams_images_and_enforces_secure_path(
     assert resp.headers.get("x-content-type-options") == "nosniff"
     assert resp.content == png_bytes
 
-    # Non-image text/env files must not be served via /api/file/raw
-    sec_file = tmp_path / ".env"
-    sec_file.write_text("SECRET=1\n", encoding="utf-8")
+    # Non-image text files must return 415, and .env* secret files must be denied with 403 (#355)
+    txt_file = tmp_path / "notes.txt"
+    txt_file.write_text("hello\n", encoding="utf-8")
     bad_ext = client.get(
-        f"/api/file/raw?path={sec_file}",
+        f"/api/file/raw?path={txt_file}",
         headers={"x-api-token": admin_token},
     )
     assert bad_ext.status_code == 415
+
+    sec_file = tmp_path / ".env"
+    sec_file.write_text("SECRET=1\n", encoding="utf-8")
+    blocked_env = client.get(
+        f"/api/file/raw?path={sec_file}",
+        headers={"x-api-token": admin_token},
+    )
+    assert blocked_env.status_code == 403
 
     # Traversal outside allowed roots must return 403
     trav = client.get(

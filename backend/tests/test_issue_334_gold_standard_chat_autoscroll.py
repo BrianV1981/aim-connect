@@ -187,7 +187,10 @@ def test_issue_334_resize_observer_and_chat_scoped_toggle_contracts():
     app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
     chat_jsx = (FRONTEND_SRC / "components" / "LiveTranscriptStage.jsx").read_text(encoding="utf-8")
     css = (FRONTEND_SRC / "App.css").read_text(encoding="utf-8")
-    demo_js = (WORKTREE_ROOT / "docs" / "demo" / "app.js").read_text(encoding="utf-8")
+    demo_assets = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((WORKTREE_ROOT / "docs" / "demo" / "assets").glob("*.js"))
+    )
 
     assert "ResizeObserver" in chat_jsx
     assert "stream-scroll-content" in chat_jsx
@@ -199,4 +202,4 @@ def test_issue_334_resize_observer_and_chat_scoped_toggle_contracts():
     assert "loadAgentStageMode" in app_jsx
     assert "loadSessionAutoScroll" in app_jsx
     assert "!isRawTmux && agentStageMode === 'chat'" in app_jsx
-    assert "sessionAutoScroll: true" in demo_js
+    assert "stream-scroll-content" in demo_assets

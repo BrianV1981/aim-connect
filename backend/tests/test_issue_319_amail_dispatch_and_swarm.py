@@ -248,7 +248,11 @@ def test_swarm_dispatch_endpoint_auth_validation_and_amail_execution(tmp_path, m
 def test_frontend_and_demo_keywords_and_labels_migrated_to_amail():
     palette = (FRONTEND_SRC / "components" / "CommandPalette.jsx").read_text(encoding="utf-8")
     forensics = (FRONTEND_SRC / "components" / "ForensicsModal.jsx").read_text(encoding="utf-8")
-    demo = DEMO_APP_JS.read_text(encoding="utf-8")
+    demo_mock = (FRONTEND_SRC / "demo" / "mockBackend.js").read_text(encoding="utf-8")
+    demo_assets = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((WORKTREE_ROOT / "docs" / "demo" / "assets").glob("*.js"))
+    )
 
     for kw in ("a-mail", "amail", "aim-mail"):
         assert kw in palette.lower()
@@ -256,4 +260,5 @@ def test_frontend_and_demo_keywords_and_labels_migrated_to_amail():
     assert "aim-communicate" not in forensics.lower()
     assert "chalkboard" not in forensics.lower()
     assert "/api/swarm/dispatch" in forensics
-    assert "aim-communicate" not in demo.lower()
+    assert "aim-communicate" not in demo_mock.lower()
+    assert "aim-communicate" not in demo_assets.lower()

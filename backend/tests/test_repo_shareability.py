@@ -398,6 +398,7 @@ def test_serve_frontend_rewrites_aim_app_name_title_with_no_store_headers(monkey
         encoding="utf-8",
     )
 
+    monkeypatch.setattr(main, "AUTH_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("AIM_APP_NAME", "Gaming <Node>")
     resp = main._render_frontend_file(str(dist_dir), "")
     assert resp.status_code == 200

@@ -36,6 +36,9 @@ def test_csp_removes_jsdelivr_and_node_info_exposes_hosted_flag(monkeypatch):
 
     monkeypatch.delenv("AIM_ENABLE_HOSTED_MODULES", raising=False)
     monkeypatch.delenv("AIM_ENABLE_ANALYST_MODULES", raising=False)
+    monkeypatch.delenv("AIM_ENABLE_LEADDEED_MODULES", raising=False)
+    monkeypatch.delenv("AIM_GATEWAY_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("LEADDEED_DOWNLOAD_SIGNING_SECRET", raising=False)
     monkeypatch.setenv("ALLOW_HTTP", "true")
 
     client = TestClient(main.app)

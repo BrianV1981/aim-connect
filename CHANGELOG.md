@@ -19,7 +19,7 @@ All notable changes to AIM-Connect are documented in this file.
 ## [v1.8.0] - 2026-08-12
 - Security: Completed Audit #4 Multi-Tenant Security Freeze (B+)
 - Security: Absolute paths bound for secret files to prevent CWD vulnerabilities (Closes #169)
-- Security: Migrated shell=False and patched unsafe CSV integrations (#165 partial; BYOK bwrap env isolation completed in #347)
+- Security: Migrated shell=False and patched unsafe CSV integrations (#165 partial; Operator-gated BYOK bwrap env isolation completed in #347)
 - Security: Hardened CORS configuration natively via CORS_ORIGINS (Closes #164)
 - Security: File API now returns proper HTTP 4xx status codes for authorization failures (Closes #170)
 - Security: Hardened frontend Content-Security-Policy (CSP) and documented residual SPA risk (Closes #173)

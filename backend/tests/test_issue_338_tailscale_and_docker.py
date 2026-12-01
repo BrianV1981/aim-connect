@@ -40,8 +40,11 @@ def test_tailscale_ip_classifier_and_middleware_mode(monkeypatch):
     assert "HTTPS required" in blocked.json()["detail"]
 
 
-def test_webauthn_register_and_auth_origin_respects_x_forwarded_proto():
+def test_webauthn_register_and_auth_origin_respects_x_forwarded_proto(monkeypatch):
     """#338: Passkey registration & verification behind `tailscale serve` (X-Forwarded-Proto: https) resolve https:// origin."""
+    monkeypatch.delenv("WEBAUTHN_RP_ID", raising=False)
+    monkeypatch.setattr(routes_webauthn, "WEBAUTHN_RP_ID", "")
+    monkeypatch.setattr(main, "WEBAUTHN_RP_ID", "")
     client = TestClient(main.app)
     tok = "tok_ts_webauthn_338"
     main.VALID_API_TOKENS[tok] = {

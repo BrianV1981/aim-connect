@@ -260,8 +260,11 @@ def test_frontend_fetch_401_interceptor_triggers_clean_session_expiry():
     """
     repo_root = Path(__file__).resolve().parents[2]
     app_jsx = (repo_root / "frontend" / "src" / "App.jsx").read_text(encoding="utf-8")
+    sec_js = (repo_root / "frontend" / "src" / "clientSecurityUtils.js").read_text(encoding="utf-8")
+    combined_fe = app_jsx + "\n" + sec_js
 
-    assert "res.status === 401" in app_jsx
+    assert "res.status === 401" in combined_fe
+    assert "createApiFetchInterceptor" in app_jsx
     assert "expireSession" in app_jsx
     assert "Session expired" in app_jsx
-    assert "/api/webauthn/authenticate" in app_jsx
+    assert "/api/webauthn/authenticate" in combined_fe
