@@ -308,7 +308,13 @@ export default function BrowserPane({
               const ctx = canvasRef.current.getContext('2d');
               if (ctx) ctx.drawImage(img, 0, 0, dw, dh);
             };
-            img.src = `data:image/jpeg;base64,${msg.data}`;
+            img.src =
+              msg.data.startsWith('data:') ||
+              msg.data.startsWith('./') ||
+              msg.data.startsWith('/') ||
+              msg.data.startsWith('http')
+                ? msg.data
+                : `data:image/jpeg;base64,${msg.data}`;
           }
         } catch {
           /* ignore malformed frame */

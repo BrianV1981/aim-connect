@@ -6,8 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:demo": "vite build --mode demo",
     "lint": "oxlint",
-    "test": "node --test src/*.test.js",
+    "test": "node --test src/*.test.js src/demo/*.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

@@ -1,0 +1,1102 @@
+// Zero-backend interactive showcase adapter for `vite build --mode demo` (#356 / CONN-EGM-012).
+// Runs 100% of the real React frontend (`frontend/src/`) against realistic in-memory state.
+
+const DEMO_TOKEN = 'demo-showcase-token';
+
+const SHOWCASE_NODES = [
+  {
+    name: 'aim-auditor',
+    vessel: 'claude',
+    badge: 'CLAUDE',
+    status: 'THINKING',
+    branch: 'feat/egm-goldfish-swarm',
+    tokens_used: 46_200,
+    tokens_limit: 200_000,
+    has_browser_lease: false,
+    preview: 'Verified 6-wave remediation invariants across backend/main.py & routes_webauthn.py',
+    spoken: 'Claude Code completed the EGM delta check with zero regressions.',
+  },
+  {
+    name: 'aim-calendar',
+    vessel: 'agy',
+    badge: 'AGY',
+    status: 'IDLE',
+    branch: 'master',
+    tokens_used: 88_000,
+    tokens_limit: 1_000_000,
+    has_browser_lease: false,
+    preview: 'Synced Google Calendar webhook listener & daily briefing schedule',
+    spoken: 'Calendar sync daemon is green and idle.',
+  },
+  {
+    name: 'aim-connect',
+    vessel: 'agy',
+    badge: 'AGY',
+    status: 'IDLE',
+    branch: 'master',
+    tokens_used: 184_000,
+    tokens_limit: 1_000_000,
+    has_browser_lease: true,
+    browser_tab_id: 'tab-connect',
+    preview: 'Dual-use fleet cockpit v2.0.1 — Claude Code, Passkeys, Safe-Boot & CDP :9222',
+    spoken: 'AIM Connect cockpit is online with 12 active tmux sessions and Co-Pilot Browser ready.',
+  },
+  {
+    name: 'aim-connect-workspace',
+    vessel: 'service',
+    badge: 'TMUX',
+    status: 'IDLE',
+    branch: 'master',
+    tokens_used: 0,
+    tokens_limit: 200_000,
+    has_browser_lease: false,
+    window_count: 3,
+    pane_count: 3,
+    preview: 'uvicorn main:app --host 0.0.0.0 --port 8000 · mcp :8001 · cloudflared',
+    spoken: '',
+  },
+  {
+    name: 'aim-joshua',
+    vessel: 'grok',
+    badge: 'GROK',
+    status: 'THINKING',
+    branch: 'feat/lance-hybrid-rag',
+    tokens_used: 62_400,
+    tokens_limit: 256_000,
+    has_browser_lease: true,
+    browser_tab_id: 'tab-joshua',
+    preview: 'Indexing 24 architecture pages into LanceDB hybrid vector+BM25 memory',
+    spoken: 'Hybrid RAG index updated across 24 architecture documents.',
+  },
+  {
+    name: 'aim-ld',
+    vessel: 'claude',
+    badge: 'CLAUDE',
+    status: 'WAITING',
+    branch: 'fix/e2ee-v2-compat',
+    tokens_used: 54_000,
+    tokens_limit: 200_000,
+    has_browser_lease: true,
+    browser_tab_id: 'tab-ld',
+    browser_waiting_for_human: {
+      lease: 'aim-ld',
+      targetId: 'tab-ld',
+      reason: 'Human 2FA confirmation requested on preview deployment',
+      requestedAt: 1733076000,
+    },
+    preview: 'GATE: Human 2FA confirmation requested on preview deployment',
+    spoken: 'Paused at preview SSO login gate — tap Take Control in Browser to complete 2FA.',
+  },
+  {
+    name: 'aim-tbsoftwash',
+    vessel: 'opencode',
+    badge: 'OC',
+    status: 'IDLE',
+    branch: 'main',
+    tokens_used: 41_500,
+    tokens_limit: 200_000,
+    has_browser_lease: true,
+    browser_tab_id: 'tab-softwash',
+    preview: 'Core Web Vitals 99/100 verified on Astro static edge build',
+    spoken: 'Edge Lighthouse score verified at ninety-nine.',
+  },
+  {
+    name: 'aim-tbsoftwash-content',
+    vessel: 'codex',
+    badge: 'CDX',
+    status: 'IDLE',
+    branch: 'content/seasonal-guides',
+    tokens_used: 33_800,
+    tokens_limit: 200_000,
+    has_browser_lease: false,
+    preview: 'Generated 4 structured technical maintenance checklists with schema markup',
+    spoken: 'Four technical checklists committed and linted.',
+  },
+  {
+    name: 'aim-youtube',
+    vessel: 'agy',
+    badge: 'AGY',
+    status: 'IDLE',
+    branch: 'master',
+    tokens_used: 129_000,
+    tokens_limit: 1_000_000,
+    has_browser_lease: false,
+    preview: 'Extracted chapter timestamps & code snippets into structured SOP markdown',
+    spoken: 'Video transcript synthesis complete.',
+  },
+  {
+    name: 'leaddeeds-motion-vault',
+    vessel: 'opencode',
+    badge: 'OC',
+    status: 'IDLE',
+    branch: 'feat/remotion-60fps',
+    tokens_used: 71_000,
+    tokens_limit: 200_000,
+    has_browser_lease: false,
+    preview: 'Rendered safe-boot-restore.gif hero loop at crisp 1280x720',
+    spoken: 'Hero animation loop rendered cleanly.',
+  },
+  {
+    name: 'tbsoftwash-academy',
+    vessel: 'grok',
+    badge: 'GROK',
+    status: 'IDLE',
+    branch: 'main',
+    tokens_used: 49_200,
+    tokens_limit: 256_000,
+    has_browser_lease: true,
+    browser_tab_id: 'tab-academy',
+    preview: 'Quiz grading rubric & module progress persistence passing 38/38 Vitest specs',
+    spoken: 'All thirty-eight training portal tests are green.',
+  },
+  {
+    name: 'tbsoftwash-ai-book',
+    vessel: 'codex',
+    badge: 'CDX',
+    status: 'IDLE',
+    branch: 'draft/ch07-automation',
+    tokens_used: 64_100,
+    tokens_limit: 200_000,
+    has_browser_lease: false,
+    preview: 'Compiled Chapter 7 diagrams and cross-referenced citations',
+    spoken: 'Chapter seven manuscript build succeeded.',
+  },
+];
+
+function screenForUrl(url = '') {
+  const u = String(url || '').toLowerCase();
+  if (u.includes('youtube')) return './screens/youtube.webp';
+  if (u.includes('google')) return './screens/google.webp';
+  if (u.includes('joshua')) return './screens/github-joshua.webp';
+  if (u.includes('academy')) return './screens/academy.webp';
+  if (u.includes('softwash')) return './screens/tbsoftwash.webp';
+  if (u.includes('leaddeed') || u.includes('portal')) return './screens/leaddeeds.webp';
+  return './screens/github-connect.webp';
+}
+
+function buildFortyHistoryRecords() {
+  const vessels = ['AGY', 'CLAUDE', 'GROK', 'OC', 'CDX'];
+  const nonService = SHOWCASE_NODES.filter((n) => n.vessel !== 'service');
+  const records = [];
+  for (let i = 0; i < 40; i += 1) {
+    const node = nonService[i % nonService.length];
+    const genIdx = Math.floor(i / nonService.length) + 1;
+    const v = i % 5 === 1 ? 'CLAUDE' : node.badge || vessels[i % vessels.length];
+    const epoch = 1732900000 + i * 3600;
+    records.push({
+      id: `demo-gen-${String(i + 1).padStart(2, '0')}-${node.name}`,
+      session: node.name,
+      vessel: v,
+      gen: `GEN #${String(genIdx).padStart(2, '0')}`,
+      title: `${node.name} — ${node.preview.slice(0, 68)}`,
+      turns: 4 + (i % 7),
+      tokens: v === 'AGY' ? '184k (18.4%)' : '46k (23.0%)',
+      compaction_count: 0,
+      seal: i >= 30 ? 'LIVE WORKSPACE' : 'BLACKBOX SEALED',
+      when: i >= 36 ? 'ACTIVE NOW' : '2026-11-30 18:20',
+      mtime_epoch: epoch,
+      is_current: i >= 29,
+      log_path: `/workspace/${node.name}/session_${i + 1}.jsonl`,
+      workspace_root: `/workspace/${node.name}`,
+    });
+  }
+  return records.reverse();
+}
+
+export function createDemoState() {
+  const turnsBySession = {};
+  SHOWCASE_NODES.forEach((n) => {
+    turnsBySession[n.name] = [
+      {
+        idx: 1,
+        stamp: '14:22:10',
+        user: `Inspect ${n.name} status on branch ${n.branch} and summarize next actions.`,
+        tools: [
+          `Read(/workspace/${n.name}/README.md)`,
+          'Bash(pytest -q && npm run lint)',
+        ],
+        body: `### ${n.name} (${n.badge})\n\n- **Branch:** \`${n.branch}\`\n- **Latest Status:** ${n.preview}\n- **Verification:** All unit & security checks green on \`127.0.0.1:8000\`.`,
+        spoken: n.spoken || `${n.name} is verified and ready for your next directive.`,
+      },
+    ];
+  });
+
+  const tabs = [
+    {
+      id: 'tab-connect',
+      title: 'BrianV1981/aim-connect — GitHub',
+      url: 'https://github.com/BrianV1981/aim-connect',
+      lease: 'aim-connect',
+      history: ['https://github.com/BrianV1981/aim-connect'],
+      histIdx: 0,
+    },
+    {
+      id: 'tab-joshua',
+      title: 'AIM Ecosystem Architecture — GitHub',
+      url: 'https://github.com/BrianV1981/aim-ecosystem',
+      lease: 'aim-joshua',
+      history: ['https://github.com/BrianV1981/aim-ecosystem'],
+      histIdx: 0,
+    },
+    {
+      id: 'tab-ld',
+      title: 'Preview Deployment — 2FA Gate',
+      url: 'https://portal.example.com/login',
+      lease: 'aim-ld',
+      history: ['https://portal.example.com/login'],
+      histIdx: 0,
+    },
+    {
+      id: 'tab-academy',
+      title: 'Training Academy Portal',
+      url: 'https://academy.example.com',
+      lease: 'tbsoftwash-academy',
+      history: ['https://academy.example.com'],
+      histIdx: 0,
+    },
+    {
+      id: 'tab-user-google',
+      title: 'Google Search',
+      url: 'https://www.google.com',
+      lease: '',
+      history: ['https://www.google.com'],
+      histIdx: 0,
+    },
+    {
+      id: 'tab-user-youtube',
+      title: 'YouTube — AI Engineering',
+      url: 'https://www.youtube.com',
+      lease: '',
+      history: ['https://www.youtube.com'],
+      histIdx: 0,
+    },
+  ];
+
+  const filesByPath = {
+    '/workspace/aim-connect/README.md': {
+      content:
+        '# AIM-Connect (Interactive Demo)\n\nDual-use AI fleet cockpit: orchestrate `Claude Code`, `Codex`, `OpenCode`, `Grok`, and `Antigravity` across persistent `tmux` sessions + Co-Pilot Browser (`CDP :9222`).\n',
+      language: 'markdown',
+      mtime: 1733076000,
+    },
+    '/workspace/aim-connect/backend/harness_registry.py': {
+      content:
+        'HARNESS_SPECS = {\n    "agy": "Antigravity",\n    "claude": "Claude Code",\n    "grok": "Grok CLI",\n    "opencode": "OpenCode",\n    "codex": "Codex CLI",\n}\n',
+      language: 'python',
+      mtime: 1733076100,
+    },
+    '/workspace/aim-connect/.env.example': {
+      content:
+        'AIM_HOST=0.0.0.0\nAIM_PORT=8000\nAIM_ENABLE_HOSTED_MODULES=false\nALLOW_HTTP=false\n',
+      language: 'shell',
+      mtime: 1733076200,
+    },
+  };
+
+  return {
+    nodeInfo: {
+      app_name: 'A.I.M. Connect',
+      node_label: 'DEMO SHOWCASE',
+      monogram: 'AC',
+      app_color: '#00FFA3',
+      build_id: 'demo-v2.0.1',
+      hosted_modules_enabled: false,
+      peer_servers: [
+        { label: 'HOME WORKSTATION', url: 'https://198.51.100.42:8443', color: '#00FFA3' },
+        { label: 'CLOUD GATEWAY', url: 'https://203.0.113.88:8443', color: '#00B8FF' },
+      ],
+    },
+    nodes: structuredClone(SHOWCASE_NODES),
+    turnsBySession,
+    historyRecords: buildFortyHistoryRecords(),
+    recentSessions: ['aim-connect', 'aim-auditor', 'aim-ld', 'aim-joshua'],
+    recentLimit: 8,
+    macros: [
+      { id: 'srv-1', label: 'Run Pytest', cmd: 'pytest -q\r', voiceTrigger: 'run tests', isPinned: true },
+      { id: 'srv-2', label: 'Git Status', cmd: 'git status --short\r', voiceTrigger: 'git status', isPinned: true },
+    ],
+    tmuxSettings: {
+      default_agent: 'claude',
+      auto_resume_c: true,
+      skip_permissions: false,
+      auto_restore_on_boot: false,
+      empty_save_guardrail: true,
+      show_sidebar_resurrect_bar: true,
+      search_paths: ['/workspace'],
+    },
+    browser: {
+      running: true,
+      headless: true,
+      has_display: true,
+      tabs,
+      favorites: [
+        {
+          id: 'fav-folder-docs',
+          type: 'folder',
+          title: 'Docs & Repos',
+          items: [
+            { id: 'fav-1', type: 'bookmark', title: 'AIM-Connect GitHub', url: 'https://github.com/BrianV1981/aim-connect' },
+            { id: 'fav-2', type: 'bookmark', title: 'AIM Ecosystem', url: 'https://github.com/BrianV1981/aim-ecosystem' },
+          ],
+        },
+        { id: 'fav-google', type: 'bookmark', title: 'Google', url: 'https://www.google.com' },
+        { id: 'fav-yt', type: 'bookmark', title: 'YouTube', url: 'https://www.youtube.com' },
+      ],
+    },
+    filesByPath,
+    ptyListeners: new Set(),
+    browserWsListeners: new Set(),
+  };
+}
+
+export function handleDemoBrowserWsCommand(state, msg = {}) {
+  const tabs = state.browser.tabs;
+  const targetId = msg.target_id || tabs[0]?.id || '';
+  const tab = tabs.find((t) => t.id === targetId) || tabs[0];
+  if (!tab) return { target_id: '', url: '', frameUrl: './screens/github-connect.webp' };
+
+  if (msg.type === 'navigate' && msg.url) {
+    let cleanUrl = String(msg.url).trim();
+    if (!/^https?:\/\//i.test(cleanUrl)) cleanUrl = `https://${cleanUrl}`;
+    tab.history = tab.history.slice(0, tab.histIdx + 1);
+    tab.history.push(cleanUrl);
+    tab.histIdx = tab.history.length - 1;
+    tab.url = cleanUrl;
+    tab.title = cleanUrl.replace(/^https?:\/\//, '').slice(0, 42);
+  } else if (msg.type === 'back' && tab.histIdx > 0) {
+    tab.histIdx -= 1;
+    tab.url = tab.history[tab.histIdx];
+  } else if (msg.type === 'forward' && tab.histIdx < tab.history.length - 1) {
+    tab.histIdx += 1;
+    tab.url = tab.history[tab.histIdx];
+  }
+
+  return {
+    target_id: tab.id,
+    url: tab.url,
+    frameUrl: screenForUrl(tab.url),
+  };
+}
+
+function buildFleetPayload(state) {
+  const sorted = [...state.nodes].sort((a, b) => a.name.localeCompare(b.name));
+  const fleet = sorted.map((n) => {
+    const pct = n.tokens_limit > 0 ? Number(((n.tokens_used / n.tokens_limit) * 100).toFixed(1)) : 0;
+    return {
+      session_name: n.name,
+      vessel: n.vessel,
+      status: n.status,
+      command: n.vessel === 'service' ? 'uvicorn' : n.vessel,
+      path: `/workspace/${n.name}`,
+      repo_name: n.name,
+      branch: n.branch,
+      is_worktree: n.branch.startsWith('fix/') || n.branch.startsWith('feat/'),
+      tokens_used: n.tokens_used,
+      tokens_limit: n.tokens_limit,
+      context_pct: pct,
+      compaction_count: 0,
+      tier: pct >= 28 ? 'critical' : pct >= 22 ? 'warning' : 'normal',
+      preview: n.preview,
+      spoken_summary: n.spoken || '',
+      turn_digest: `demo-${n.name}`,
+      has_browser_lease: Boolean(n.has_browser_lease),
+      browser_tab_id: n.browser_tab_id || '',
+      browser_waiting_for_human: n.browser_waiting_for_human || null,
+      in_copy_mode: false,
+      window_count: n.window_count || 1,
+      pane_count: n.pane_count || 1,
+      panes: [
+        {
+          session_name: n.name,
+          window_index: 0,
+          window_name: 'main',
+          pane_index: 0,
+          target: `${n.name}:0.0`,
+          command: n.vessel === 'service' ? 'uvicorn' : n.vessel,
+          path: `/workspace/${n.name}`,
+          vessel: n.vessel,
+          status: n.status,
+          preview: n.preview,
+        },
+      ],
+    };
+  });
+  return {
+    sessions: sorted.map((n) => n.name),
+    fleet,
+    panes: fleet.flatMap((f) => f.panes),
+  };
+}
+
+export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyObj = null) {
+  const parsed = new URL(rawUrl, 'https://demo.example.com');
+  const path = parsed.pathname;
+  const m = String(method || 'GET').toUpperCase();
+
+  if (path === '/api/health') {
+    return { status: 200, body: { status: 'ok', service: 'aim-connect', hosted_modules_enabled: false } };
+  }
+  if (path === '/api/node-info') {
+    if (m === 'PUT' && bodyObj) {
+      state.nodeInfo = { ...state.nodeInfo, ...bodyObj };
+    }
+    return { status: 200, body: state.nodeInfo };
+  }
+  if (path === '/api/auth') {
+    return { status: 200, body: { api_token: DEMO_TOKEN, build_id: state.nodeInfo.build_id } };
+  }
+  if (path === '/api/logout') {
+    return { status: 200, body: { message: 'Logged out' } };
+  }
+  if (path === '/api/webauthn/status') {
+    return {
+      status: 200,
+      body: {
+        has_credentials: true,
+        credentials: [{ id: 'demo-passkey-1', name: 'Operator Hardware Passkey', created_at: '2026-11-28' }],
+      },
+    };
+  }
+  if (path === '/api/settings/e2ee') {
+    return { status: 200, body: { enabled: true, configured: true } };
+  }
+  if (path === '/api/sessions' && m === 'GET') {
+    return { status: 200, body: buildFleetPayload(state) };
+  }
+  if (path === '/api/sessions' && m === 'POST') {
+    const name = String(bodyObj?.name || 'new-session').replace(/[^a-zA-Z0-9_-]+/g, '-');
+    const agent = String(bodyObj?.agent || 'claude').toLowerCase();
+    const badgeMap = { agy: 'AGY', claude: 'CLAUDE', grok: 'GROK', opencode: 'OC', codex: 'CDX' };
+    if (!state.nodes.some((n) => n.name === name)) {
+      state.nodes.push({
+        name,
+        vessel: badgeMap[agent] ? agent : 'claude',
+        badge: badgeMap[agent] || 'CLAUDE',
+        status: 'IDLE',
+        branch: 'main',
+        tokens_used: 4_200,
+        tokens_limit: 200_000,
+        has_browser_lease: false,
+        preview: `Spawned ${name} (${agent}) in interactive demo`,
+        spoken: `${name} spawned and ready.`,
+      });
+      state.turnsBySession[name] = [];
+    }
+    return { status: 200, body: { status: 'created', session: name } };
+  }
+  if (path.startsWith('/api/sessions/') && path.endsWith('/live-turns')) {
+    const sess = decodeURIComponent(path.split('/')[3] || 'aim-connect');
+    const node = state.nodes.find((n) => n.name === sess);
+    const turns = state.turnsBySession[sess] || [];
+    return {
+      status: 200,
+      body: {
+        session: sess,
+        vessel: node?.badge || 'AGY',
+        source: `/workspace/${sess}/transcript.jsonl`,
+        turn_count: turns.length,
+        turns,
+      },
+    };
+  }
+  if (path.startsWith('/api/sessions/') && path.endsWith('/slash-commands')) {
+    return {
+      status: 200,
+      body: {
+        commands: [
+          { cmd: '/compact', kind: 'builtin', description: 'Compact conversation context', source: 'claude' },
+          { cmd: '/model', kind: 'builtin', description: 'Switch active AI model', source: 'claude' },
+          { cmd: '/resume', kind: 'builtin', description: 'Resume saved conversation', source: 'claude' },
+          { cmd: '/cost', kind: 'builtin', description: 'Show session token usage', source: 'claude' },
+          { cmd: '/new', kind: 'builtin', description: 'Start a fresh conversation', source: 'agy' },
+        ],
+      },
+    };
+  }
+  if (path.startsWith('/api/sessions/') && path.endsWith('/exit-copy-mode')) {
+    return { status: 200, body: { status: 'ok' } };
+  }
+  if (path.startsWith('/api/sessions/') && m === 'DELETE') {
+    const sess = decodeURIComponent(path.split('/')[3] || '');
+    state.nodes = state.nodes.filter((n) => n.name !== sess);
+    return { status: 200, body: { status: 'success' } };
+  }
+  if (path === '/api/sessions/history') {
+    const filterSess = parsed.searchParams.get('session') || '';
+    const counts = {};
+    state.historyRecords.forEach((r) => {
+      counts[r.session] = (counts[r.session] || 0) + 1;
+    });
+    const records = filterSess
+      ? state.historyRecords.filter((r) => r.session === filterSess)
+      : state.historyRecords;
+    return { status: 200, body: { session: filterSess, total: state.historyRecords.length, counts_by_project: counts, records } };
+  }
+  if (path.startsWith('/api/sessions/history/') && path.endsWith('/turns')) {
+    const recId = decodeURIComponent(path.split('/')[4] || '');
+    const rec = state.historyRecords.find((r) => r.id === recId) || state.historyRecords[0];
+    return {
+      status: 200,
+      body: {
+        record: rec,
+        turn_count: 2,
+        turns: [
+          {
+            idx: 1,
+            stamp: '14:05:00',
+            operator: `Execute TDD verification on ${rec?.session || 'aim-connect'}.`,
+            tool: 'Read(README.md) · Bash(pytest -q)',
+            agent: `Completed full verification for **${rec?.session || 'aim-connect'}** (${rec?.vessel || 'AGY'}).`,
+          },
+          {
+            idx: 2,
+            stamp: '14:12:30',
+            operator: 'Seal handoff checkpoint.',
+            tool: 'Write(HANDOFF.md)',
+            agent: 'Updated tactical state and sealed generation record cleanly.',
+          },
+        ],
+      },
+    };
+  }
+  if (path === '/api/recent-sessions') {
+    if (m === 'POST' && bodyObj?.session) {
+      state.recentSessions = [
+        bodyObj.session,
+        ...state.recentSessions.filter((s) => s !== bodyObj.session),
+      ].slice(0, 30);
+    }
+    return {
+      status: 200,
+      body: {
+        limit: state.recentLimit,
+        sessions: state.recentSessions.slice(0, state.recentLimit),
+      },
+    };
+  }
+  if (path === '/api/recent-sessions/settings') {
+    state.recentLimit = Math.max(3, Math.min(30, Number(bodyObj?.limit) || 8));
+    return {
+      status: 200,
+      body: { limit: state.recentLimit, sessions: state.recentSessions.slice(0, state.recentLimit) },
+    };
+  }
+  if (path === '/api/macros') {
+    if (m === 'POST' && Array.isArray(bodyObj?.macros)) {
+      state.macros = bodyObj.macros;
+      return { status: 200, body: { status: 'success' } };
+    }
+    return { status: 200, body: state.macros };
+  }
+  if (path === '/api/tmux/settings') {
+    if (m === 'PUT' && bodyObj) {
+      state.tmuxSettings = { ...state.tmuxSettings, ...bodyObj };
+    }
+    return {
+      status: 200,
+      body: {
+        settings: state.tmuxSettings,
+        resurrect: {
+          installed: true,
+          active_session_count: state.nodes.length,
+          saved_session_count: 6,
+          last_saved_at: 1733072400,
+          should_warn: false,
+          warning_message: '',
+        },
+        host_status: {
+          is_wsl: true,
+          wsl_idle_timeout_configured: true,
+          windows_startup_installed: true,
+          windows_onstart_task_installed: true,
+          windows_onstart_task_name: 'AIM-Connect-WSL-Boot',
+          wsl_keepalive_running: true,
+          wsl_always_on_enabled: true,
+          systemd_boot_unit_installed: true,
+          systemd_supervised_installed: true,
+          cli_enable_cmd: './scripts/wsl-keepalive.sh on',
+          cli_onstart_cmd: './scripts/wsl-keepalive.sh on --onstart',
+          cli_disable_cmd: './scripts/wsl-keepalive.sh off',
+        },
+      },
+    };
+  }
+  if (path === '/api/tmux/resurrect/snapshot') {
+    return {
+      status: 200,
+      body: {
+        installed: true,
+        has_snapshot: true,
+        last_saved_at: 1733072400,
+        supervised_systemd: true,
+        active_session_count: state.nodes.length,
+        saved_session_count: 5,
+        agent_pane_count: 5,
+        exact_pane_count: 5,
+        sessions: [
+          { session_name: 'aim-connect', active: true, window_count: 1, pane_count: 1, cwd: '/workspace/aim-connect', agents: ['agy'], agent_pane_count: 1, exact_pane_count: 1 },
+          { session_name: 'aim-auditor', active: true, window_count: 1, pane_count: 1, cwd: '/workspace/aim-auditor', agents: ['claude'], agent_pane_count: 1, exact_pane_count: 1 },
+          { session_name: 'aim-ld', active: true, window_count: 1, pane_count: 1, cwd: '/workspace/aim-ld', agents: ['claude'], agent_pane_count: 1, exact_pane_count: 1 },
+          { session_name: 'aim-joshua', active: false, window_count: 1, pane_count: 1, cwd: '/workspace/aim-joshua', agents: ['grok'], agent_pane_count: 1, exact_pane_count: 1 },
+          { session_name: 'aim-tbsoftwash', active: false, window_count: 1, pane_count: 1, cwd: '/workspace/aim-tbsoftwash', agents: ['opencode'], agent_pane_count: 1, exact_pane_count: 1 },
+        ],
+      },
+    };
+  }
+  if (path === '/api/tmux/resurrect/save') {
+    return {
+      status: 200,
+      body: {
+        status: 'saved',
+        active_session_count: state.nodes.length,
+        saved_session_count: state.nodes.length,
+        agent_pane_count: 11,
+        exact_pane_count: 11,
+      },
+    };
+  }
+  if (path === '/api/tmux/resurrect/restore' || path === '/api/tmux/resurrect/restore-selected') {
+    const sel = Array.isArray(bodyObj?.sessions) ? bodyObj.sessions : [];
+    return {
+      status: 200,
+      body: {
+        status: 'restoring',
+        bootstrapped_daemon: false,
+        restored_sessions: sel,
+        restored_session_count: sel.length || 5,
+        agent_pane_count: sel.length || 5,
+        exact_pane_count: sel.length || 5,
+      },
+    };
+  }
+  if (path === '/api/projects/repos') {
+    return {
+      status: 200,
+      body: {
+        repos: state.nodes
+          .filter((n) => n.vessel !== 'service')
+          .map((n) => ({
+            name: n.name,
+            session_name: n.name,
+            path: `/workspace/${n.name}`,
+            short_path: `~/repos/${n.name}`,
+            active: true,
+          })),
+      },
+    };
+  }
+  if (path === '/api/browser/status') {
+    return {
+      status: 200,
+      body: {
+        running: state.browser.running,
+        headless: state.browser.headless,
+        has_display: state.browser.has_display,
+        clean_signin: { active: false, pid: 0, url: '' },
+        tabs: state.browser.tabs.map(({ history, histIdx, ...rest }) => rest),
+        favorites: state.browser.favorites,
+        hud: null,
+      },
+    };
+  }
+  if (path === '/api/browser/start') {
+    state.browser.running = true;
+    return { status: 200, body: { status: 'started', running: true, tabs: state.browser.tabs } };
+  }
+  if (path === '/api/browser/stop') {
+    state.browser.running = false;
+    return { status: 200, body: { status: 'stopped', running: false } };
+  }
+  if (path === '/api/browser/tabs' && m === 'POST') {
+    const url = bodyObj?.url || 'https://www.google.com';
+    const id = `tab-${Date.now().toString(36)}`;
+    const newTab = { id, title: url.replace(/^https?:\/\//, ''), url, lease: '', history: [url], histIdx: 0 };
+    state.browser.tabs.push(newTab);
+    return { status: 200, body: { tab: newTab, tabs: state.browser.tabs } };
+  }
+  if (path.startsWith('/api/browser/tabs/') && m === 'DELETE') {
+    const tid = decodeURIComponent(path.split('/')[4] || '');
+    state.browser.tabs = state.browser.tabs.filter((t) => t.id !== tid);
+    return { status: 200, body: { tabs: state.browser.tabs } };
+  }
+  if (path === '/api/browser/favorites' && m === 'POST') {
+    const fav = {
+      id: `fav-${Date.now().toString(36)}`,
+      type: 'bookmark',
+      title: bodyObj?.title || 'Bookmark',
+      url: bodyObj?.url || 'https://example.com',
+    };
+    if (bodyObj?.folder_id) {
+      const folder = state.browser.favorites.find((f) => f.id === bodyObj.folder_id && f.type === 'folder');
+      if (folder) folder.items.push(fav);
+      else state.browser.favorites.push(fav);
+    } else {
+      state.browser.favorites.push(fav);
+    }
+    return { status: 200, body: { favorites: state.browser.favorites } };
+  }
+  if (path === '/api/browser/favorites/folders' && m === 'POST') {
+    state.browser.favorites.push({
+      id: `folder-${Date.now().toString(36)}`,
+      type: 'folder',
+      title: bodyObj?.title || 'New Folder',
+      items: [],
+    });
+    return { status: 200, body: { favorites: state.browser.favorites } };
+  }
+  if (path.startsWith('/api/browser/leases/') && path.endsWith('/clear-human')) {
+    const node = state.nodes.find((n) => n.name === 'aim-ld');
+    if (node) {
+      node.browser_waiting_for_human = null;
+      node.status = 'IDLE';
+    }
+    return { status: 200, body: { status: 'cleared' } };
+  }
+  if (path === '/api/browser/downloads') {
+    return { status: 200, body: { downloads: [] } };
+  }
+  if (path === '/api/browser/screenshot' || path === '/api/browser/screenshot/save') {
+    return {
+      status: 200,
+      body: {
+        filename: 'demo-capture.webp',
+        path: '/workspace/aim-connect/demo-capture.webp',
+        dims: '1280x800',
+        url: 'https://github.com/BrianV1981/aim-connect',
+        full_page: false,
+      },
+    };
+  }
+  if (path === '/api/workspace/context') {
+    const sess = parsed.searchParams.get('session') || 'aim-connect';
+    const root = `/workspace/${sess}`;
+    if (!state.filesByPath[`${root}/README.md`]) {
+      state.filesByPath[`${root}/README.md`] = {
+        content: `# ${sess}\n\nInteractive showcase workspace for **${sess}**.\n`,
+        language: 'markdown',
+        mtime: 1733076000,
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        session: sess,
+        pane_path: root,
+        repo_root: root,
+        main_repo_root: root,
+        brain_files: [{ label: 'README.md', path: `${root}/README.md` }],
+      },
+    };
+  }
+  if (path === '/api/files') {
+    const dir = parsed.searchParams.get('path') || '/workspace/aim-connect';
+    const entries = Object.keys(state.filesByPath)
+      .filter((k) => k.startsWith(`${dir}/`))
+      .map((k) => {
+        const rest = k.slice(dir.length + 1);
+        const first = rest.split('/')[0];
+        const isDir = rest.includes('/');
+        return {
+          name: first,
+          path: `${dir}/${first}`,
+          is_dir: isDir,
+          size: isDir ? 0 : state.filesByPath[k].content.length,
+        };
+      });
+    const dedup = Array.from(new Map(entries.map((e) => [e.path, e])).values());
+    return { status: 200, body: { current_path: dir, parent_path: '/workspace', items: dedup } };
+  }
+  if (path === '/api/file' && m === 'GET') {
+    const fpath = parsed.searchParams.get('path') || '/workspace/aim-connect/README.md';
+    const entry = state.filesByPath[fpath] || {
+      content: `# ${fpath.split('/').pop()}\n`,
+      language: 'markdown',
+      mtime: 1733076000,
+    };
+    return { status: 200, body: { path: fpath, ...entry } };
+  }
+  if (path === '/api/file' && m === 'PUT') {
+    const fpath = bodyObj?.path || '/workspace/aim-connect/README.md';
+    const mtime = Date.now() / 1000;
+    state.filesByPath[fpath] = {
+      content: String(bodyObj?.content ?? ''),
+      language: state.filesByPath[fpath]?.language || 'plaintext',
+      mtime,
+    };
+    return { status: 200, body: { status: 'saved', mtime } };
+  }
+  if (path === '/api/git/status') {
+    return {
+      status: 200,
+      body: {
+        branch: 'master',
+        repo_path: '/workspace/aim-connect',
+        files: [{ status: 'M', path: '/workspace/aim-connect/backend/harness_registry.py', rel_path: 'backend/harness_registry.py' }],
+      },
+    };
+  }
+  if (path === '/api/git/diff') {
+    const fpath = parsed.searchParams.get('path') || '/workspace/aim-connect/backend/harness_registry.py';
+    return {
+      status: 200,
+      body: {
+        path: fpath,
+        rel_path: 'backend/harness_registry.py',
+        language: 'python',
+        original: 'HARNESS_SPECS = {\n    "agy": "Antigravity",\n}\n',
+        modified: state.filesByPath['/workspace/aim-connect/backend/harness_registry.py'].content,
+      },
+    };
+  }
+  if (path === '/api/forensics/search') {
+    const q = (parsed.searchParams.get('q') || '').trim();
+    return {
+      status: 200,
+      body: {
+        query: q,
+        results: q
+          ? [
+              {
+                session_name: 'aim-auditor',
+                source_path: '/workspace/aim-auditor/session_2.jsonl',
+                role: 'assistant',
+                tool_names: 'Read, Bash',
+                created_at: '2026-12-01T14:22:00Z',
+                snippet: `Matched [${q}] in Claude Code verification transcript …`,
+              },
+            ]
+          : [],
+      },
+    };
+  }
+  if (path.startsWith('/api/forensics/')) {
+    const sess = decodeURIComponent(path.split('/')[3] || 'aim-connect');
+    return {
+      status: 200,
+      body: {
+        session: sess,
+        pane_path: `/workspace/${sess}`,
+        source: `/workspace/${sess}/transcript.jsonl`,
+        tool_call_count: 2,
+        turns: [
+          {
+            step_index: 1,
+            role: 'assistant',
+            created_at: '2026-12-01T14:22:10Z',
+            content: `Completed verification for ${sess}.`,
+            thinking: 'Checked transport trust, WebAuthn origins, and Claude Code transcript tailing.',
+            tool_calls: [{ id: 'tc-1', name: 'Bash', args: '{"command":"pytest -q"}', output: '518 passed in 8.4s', status: 'DONE' }],
+          },
+        ],
+      },
+    };
+  }
+  if (path === '/api/swarm/activity') {
+    return {
+      status: 200,
+      body: {
+        dispatches: [
+          {
+            id: 'amail-demo-01',
+            sender: 'aim-connect',
+            recipient: 'aim-auditor',
+            reply_to: 'aim-connect',
+            state: 'done',
+            priority: 'normal',
+            subject: 'Wave 6 Delta Verification',
+            preview: 'Wave 6 Delta Verification — Confirm zero unescaped innerHTML sinks.',
+            content: 'ID: amail-demo-01 [DONE]\nFrom: aim-connect -> To: aim-auditor\n\nConfirm zero unescaped innerHTML sinks.',
+            mtime: 1733076000,
+          },
+        ],
+      },
+    };
+  }
+  if (path === '/api/swarm/dispatch') {
+    return { status: 200, body: { status: 'dispatched', to: bodyObj?.to || 'aim-auditor' } };
+  }
+  if (path.startsWith('/api/scrollback/')) {
+    const sess = decodeURIComponent(path.split('/')[3] || 'aim-connect');
+    const raw = `\x1b[1;32m[${sess}]\x1b[0m Connected to interactive demo tmux pane\n$ pytest -q\n\x1b[32m518 passed in 8.42s\x1b[0m\n`;
+    return { status: 200, body: { scrollback: raw, tokens: [], spoken_summary: 'All tests passed in demo scrollback.' } };
+  }
+  if (path === '/api/tts/voices') {
+    return {
+      status: 200,
+      body: {
+        voices: [
+          { id: 'piper:en_GB-alan-medium', engine: 'piper', voice: 'en_GB-alan-medium', label: 'Offline Piper — Alan (UK J.O.S.H.U.A.)', offline: true, installed: true },
+          { id: 'browser:default', engine: 'browser', voice: 'default', label: 'Browser Native Speech API', offline: true, installed: true },
+        ],
+      },
+    };
+  }
+
+  return { status: 200, body: {} };
+}
+
+export function installDemoBackend() {
+  if (typeof window === 'undefined' || window.__AIM_DEMO_INSTALLED__) return;
+  window.__AIM_DEMO_INSTALLED__ = true;
+
+  const state = createDemoState();
+  if (!localStorage.getItem('aim-token')) {
+    localStorage.setItem('aim-token', DEMO_TOKEN);
+  }
+  if (!localStorage.getItem('aim-active-session')) {
+    localStorage.setItem('aim-active-session', 'aim-connect');
+  }
+
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = async (resource, init = {}) => {
+    const rawUrl = typeof resource === 'string' || resource instanceof URL ? String(resource) : resource?.url || '';
+    let parsed;
+    try {
+      parsed = new URL(rawUrl, window.location.origin);
+    } catch {
+      return nativeFetch(resource, init);
+    }
+    if (parsed.origin !== window.location.origin || !parsed.pathname.startsWith('/api/')) {
+      return nativeFetch(resource, init);
+    }
+    let bodyObj = null;
+    if (init?.body && typeof init.body === 'string') {
+      try {
+        bodyObj = JSON.parse(init.body);
+      } catch {
+        bodyObj = null;
+      }
+    }
+    const result = await handleDemoApiRequest(state, `${parsed.pathname}${parsed.search}`, init?.method || 'GET', bodyObj);
+    return new Response(JSON.stringify(result.body), {
+      status: result.status,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-AIM-Build': state.nodeInfo.build_id,
+      },
+    });
+  };
+
+  class DemoWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+
+    constructor(url) {
+      this.url = String(url || '');
+      this.readyState = DemoWebSocket.CONNECTING;
+      this.binaryType = 'arraybuffer';
+      this.onopen = null;
+      this.onmessage = null;
+      this.onclose = null;
+      this.onerror = null;
+      this._activeSession = 'aim-connect';
+      this._isBrowser = this.url.includes('/ws/browser');
+
+      setTimeout(() => {
+        if (this.readyState !== DemoWebSocket.CONNECTING) return;
+        this.readyState = DemoWebSocket.OPEN;
+        this.onopen?.({ type: 'open' });
+      }, 25);
+    }
+
+    _emitJson(payload) {
+      if (this.readyState !== DemoWebSocket.OPEN) return;
+      this.onmessage?.({ data: JSON.stringify(payload) });
+    }
+
+    _emitPtyText(text) {
+      if (this.readyState !== DemoWebSocket.OPEN) return;
+      const enc = new TextEncoder().encode(text);
+      this.onmessage?.({ data: enc.buffer });
+    }
+
+    send(data) {
+      if (this.readyState !== DemoWebSocket.OPEN) return;
+      if (typeof data === 'string') {
+        try {
+          const msg = JSON.parse(data);
+          if (this._isBrowser) {
+            if (msg.type === 'auth' || msg.type === 'switch_target') {
+              const res = handleDemoBrowserWsCommand(state, { type: 'reload', target_id: msg.target_id });
+              this._emitJson({ type: 'ready', target_id: res.target_id, url: res.url });
+              this._emitJson({
+                type: 'frame',
+                target_id: res.target_id,
+                data: res.frameUrl,
+                metadata: { deviceWidth: 1280, deviceHeight: 800 },
+              });
+              return;
+            }
+            if (msg.type === 'navigate' || msg.type === 'back' || msg.type === 'forward' || msg.type === 'reload') {
+              const res = handleDemoBrowserWsCommand(state, msg);
+              this._emitJson({ type: 'navigated', target_id: res.target_id, url: res.url });
+              this._emitJson({
+                type: 'frame',
+                target_id: res.target_id,
+                data: res.frameUrl,
+                metadata: { deviceWidth: 1280, deviceHeight: 800 },
+              });
+              return;
+            }
+            if (msg.type === 'inspect_element') {
+              this._emitJson({
+                type: 'element_inspected',
+                filename: 'picked-element.webp',
+                path: '/workspace/aim-connect/picked-element.webp',
+                element: { selector: 'button.neon-cta-btn', url: 'https://github.com/BrianV1981/aim-connect' },
+              });
+              return;
+            }
+            return;
+          }
+
+          if (msg.type === 'auth') {
+            this._activeSession = msg.session || 'aim-connect';
+            this._emitJson({ type: 'auth_success', role: 'admin', session: this._activeSession });
+            this._emitPtyText(`\r\n\x1b[1;32m[${this._activeSession}]\x1b[0m Attached to interactive demo session (type or use Chat View).\r\n$ `);
+            return;
+          }
+          if (msg.type === 'ping') {
+            this._emitJson({ type: 'pong', ts: msg.ts });
+            return;
+          }
+          if (msg.type === 'switch_session' && msg.session) {
+            this._activeSession = msg.session;
+            this._emitPtyText(`\r\n\x1b[1;36m[switched -> ${this._activeSession}]\x1b[0m\r\n$ `);
+            return;
+          }
+          if (msg.type === 'paste' && msg.data) {
+            const promptText = String(msg.data).trim();
+            if (promptText && msg.submit) {
+              const sess = this._activeSession || 'aim-connect';
+              const list = state.turnsBySession[sess] || (state.turnsBySession[sess] = []);
+              const nowStr = new Date().toTimeString().slice(0, 8);
+              list.push({
+                idx: list.length + 1,
+                stamp: nowStr,
+                user: promptText,
+                tools: [`Bash(echo "Executed in ${sess}")`],
+                body: `Executed interactive demo directive on **${sess}**:\n\n> ${promptText}\n\nDeploy AIM-Connect locally with \`./scripts/quickstart.sh\` to connect live \`tmux\` agents!`,
+                spoken: `Demo directive processed on ${sess}.`,
+              });
+              this._emitPtyText(`${promptText}\r\n\x1b[32m✓ Demo directive processed on ${sess}\x1b[0m\r\n$ `);
+            }
+            return;
+          }
+        } catch {
+          this._emitPtyText(data === '\r' ? '\r\n$ ' : data);
+        }
+      }
+    }
+
+    close() {
+      if (this.readyState === DemoWebSocket.CLOSED) return;
+      this.readyState = DemoWebSocket.CLOSED;
+      this.onclose?.({ code: 1000, reason: 'Demo closed' });
+    }
+  }
+
+  window.WebSocket = DemoWebSocket;
+}

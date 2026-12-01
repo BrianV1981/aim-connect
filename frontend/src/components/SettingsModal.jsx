@@ -656,7 +656,7 @@ export default function SettingsModal({
                       type="text"
                       className="ld-text-input"
                       style={{ flex: '2 1 150px', height: '32px' }}
-                      placeholder="This Server Name (e.g. 9800X3D)"
+                      placeholder="This Server Name (e.g. HOME-PC)"
                       value={nodeLabelInput}
                       onChange={(e) => setNodeLabelInput(e.target.value)}
                     />

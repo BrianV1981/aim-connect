@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="aimGradFav" x1="96" y1="256" x2="436" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00B8FF" />
+      <stop offset="50%" stop-color="#00E5CC" />
+      <stop offset="100%" stop-color="#00FFA3" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="108" fill="#050505" />
+  <g fill="none" stroke="url(#aimGradFav)" stroke-linecap="round" stroke-linejoin="round">
+    <line x1="313.5" y1="155.7" x2="382.5" y2="232.3" stroke-width="24" />
+    <line x1="313.5" y1="356.3" x2="382.5" y2="279.7" stroke-width="24" />
+    <path d="M 176 206 C 232 212, 292 204, 292 164" stroke-width="24" />
+    <path d="M 182 300 C 236 256, 304 256, 372 256" stroke-width="24" />
+    <path d="M 244 266 C 282 276, 292 308, 292 348" stroke-width="22" />
+    <polyline points="116 146 226 256 116 366" stroke="#00B8FF" stroke-width="28" />
+    <circle cx="292" cy="132" r="32" fill="#050505" stroke-width="24" />
+    <circle cx="404" cy="256" r="32" fill="#050505" stroke="#00FFA3" stroke-width="24" />
+    <circle cx="292" cy="380" r="32" fill="#050505" stroke-width="24" />
+  </g>
+</svg>

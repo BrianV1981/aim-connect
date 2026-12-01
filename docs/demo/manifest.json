@@ -1,8 +1,9 @@
 {
-  "name": "AIM CONNECT // Sovereign Fleet Node",
+  "name": "AIM Connect — Interactive Showcase",
   "short_name": "AIM Connect",
-  "description": "Day-Zero Sovereign Agent Cockpit & Co-Pilot Browser",
+  "description": "Interactive AI Fleet Cockpit & Co-Pilot Browser Showcase",
   "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "display_override": [
     "window-controls-overlay",
