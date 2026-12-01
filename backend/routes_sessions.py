@@ -2170,9 +2170,8 @@ class TTSRequest(BaseModel):
     voice: str = "piper:en_GB-alan-medium"
 
 
-@router.get("/api/tts/voices", dependencies=[Depends(verify_token)])
-def list_tts_voices() -> dict:
-    """Return available Piper (offline), Edge (cloud neural), and Browser TTS voices (#223)."""
+def list_installed_tts_voices() -> list[dict]:
+    """Return available Piper (offline), Edge (cloud neural), and Browser TTS voices (#223, #357)."""
     v_dir = _get_piper_voices_dir()
     enriched = []
     for item in TTS_VOICE_CATALOG:
@@ -2182,22 +2181,22 @@ def list_tts_voices() -> dict:
         else:
             entry["installed"] = True
         enriched.append(entry)
-    return {"voices": enriched}
+    return enriched
 
 
-@router.post("/api/tts", dependencies=[Depends(verify_token)])
-async def synthesize_tts(req: TTSRequest) -> Response:
-    """Synthesize spoken summary audio via offline Piper ONNX or Edge Neural TTS with automatic offline fallback (#223, #224)."""
-    raw_text = SPOKEN_PREFIX_RE.sub("", (req.text or "").strip()).strip()
-    cleaned_text = _clean_spoken_text(raw_text)[:4000]
+async def synthesize_speech_response(
+    raw_input_text: str,
+    voice_spec: str = "piper:en_GB-alan-medium",
+    max_chars: int = 4000,
+) -> Response:
+    """Shared Piper ONNX + Edge Neural TTS synthesis with automatic offline fallback (#223, #357)."""
+    raw_text = SPOKEN_PREFIX_RE.sub("", (raw_input_text or "").strip()).strip()
+    cleaned_text = _clean_spoken_text(raw_text)[:max_chars]
     if not cleaned_text:
         raise HTTPException(status_code=400, detail="Text is required for TTS synthesis.")
 
-    spec = (req.voice or "piper:en_GB-alan-medium").strip()
-    if ":" in spec:
-        engine, voice_name = spec.split(":", 1)
-    else:
-        engine, voice_name = ("piper", spec)
+    spec = (voice_spec or "piper:en_GB-alan-medium").strip()
+    engine, voice_name = spec.split(":", 1) if ":" in spec else ("piper", spec)
     engine = engine.lower().strip()
     voice_name = voice_name.strip()
 
@@ -2234,6 +2233,18 @@ async def synthesize_tts(req: TTSRequest) -> Response:
             raise HTTPException(status_code=500, detail=f"Piper synthesis failed: {e}")
 
     raise HTTPException(status_code=400, detail=f"Unsupported backend TTS engine: {engine}")
+
+
+@router.get("/api/tts/voices", dependencies=[Depends(verify_token)])
+def list_tts_voices() -> dict:
+    """Return available Piper (offline), Edge (cloud neural), and Browser TTS voices (#223)."""
+    return {"voices": list_installed_tts_voices()}
+
+
+@router.post("/api/tts", dependencies=[Depends(verify_token)])
+async def synthesize_tts(req: TTSRequest) -> Response:
+    """Synthesize spoken summary audio via offline Piper ONNX or Edge Neural TTS with automatic offline fallback (#223, #224)."""
+    return await synthesize_speech_response(req.text, req.voice, max_chars=4000)
 
 
 

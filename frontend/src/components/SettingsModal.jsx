@@ -224,16 +224,23 @@ export default function SettingsModal({
     }
   };
 
-  // Integrations Vault state (consolidating IntegrationsModal)
+  // Integrations Vault state (consolidating IntegrationsModal) — Mode B hosted agent-* seats only (#357)
   const targetVaultSession = activeSession || 'aim-connect';
+  const showIntegrationsVault =
+    Boolean(nodeInfo?.hosted_modules_enabled) &&
+    String(targetVaultSession || '').startsWith('agent-');
   const [vaultEmail, setVaultEmail] = useState('');
   const [vaultAppPass, setVaultAppPass] = useState('');
   const [hasVaultPassword, setHasVaultPassword] = useState(false);
   const [vaultStatus, setVaultStatus] = useState('');
 
   useEffect(() => {
-    if (initialTab) setActiveTab(initialTab);
-  }, [initialTab]);
+    if (initialTab === 'integrations' && !showIntegrationsVault) {
+      setActiveTab('appearance');
+    } else if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab, showIntegrationsVault]);
 
   useEffect(() => {
     if (activeTab !== 'tmux') return;
@@ -312,7 +319,7 @@ export default function SettingsModal({
   };
 
   useEffect(() => {
-    if (activeTab !== 'integrations' || !targetVaultSession) return;
+    if (activeTab !== 'integrations' || !showIntegrationsVault || !targetVaultSession) return;
     fetch(`/api/integrations/${encodeURIComponent(targetVaultSession)}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
@@ -436,7 +443,7 @@ export default function SettingsModal({
             ['tmux', 'TMUX & BOOT'],
             ['keyboard', 'KEYBOARD & ALERTS'],
             ['voice', 'VOICE & NEURAL TTS'],
-            ['integrations', 'INTEGRATIONS VAULT'],
+            ...(showIntegrationsVault ? [['integrations', 'INTEGRATIONS VAULT']] : []),
             ['security', 'SECURITY & 3FA'],
           ].map(([id, label]) => (
             <button

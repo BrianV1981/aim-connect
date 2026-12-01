@@ -67,6 +67,8 @@ export default function LiveTranscriptStage({
   const contentRef = useRef(null);
   const activeSessionRef = useRef(activeSession);
   const onSnapshotMetaRef = useRef(onSnapshotMeta);
+  const onReconcileOptimisticRef = useRef(onReconcileOptimistic);
+  const fleetVesselRef = useRef(fleetItem?.vessel);
   const autoScrollRef = useRef(autoScroll);
   const prevAutoScrollRef = useRef(autoScroll);
   const needsBottomAnchorRef = useRef(true);
@@ -81,6 +83,8 @@ export default function LiveTranscriptStage({
 
   activeSessionRef.current = activeSession;
   onSnapshotMetaRef.current = onSnapshotMeta;
+  onReconcileOptimisticRef.current = onReconcileOptimistic;
+  fleetVesselRef.current = fleetItem?.vessel;
   autoScrollRef.current = autoScroll;
 
   const scrollToBottomInstant = useCallback(() => {
@@ -204,7 +208,7 @@ export default function LiveTranscriptStage({
         const rewound = !isInitial && nextTurns.length < prevTurnCountRef.current;
         prevTurnCountRef.current = nextTurns.length;
         setTurnsData({
-          vessel: data.vessel || (fleetItem?.vessel || 'AGY').toUpperCase(),
+          vessel: data.vessel || (fleetVesselRef.current || 'AGY').toUpperCase(),
           source: data.source || '',
           turns: nextTurns,
           loadedFor: targetSession,
@@ -213,7 +217,7 @@ export default function LiveTranscriptStage({
           source: data.source || '',
           sig: computeTurnsSignature(nextTurns),
         });
-        onReconcileOptimistic?.(targetSession, nextTurns, { rewound });
+        onReconcileOptimisticRef.current?.(targetSession, nextTurns, { rewound });
       }
     } catch {
       // Keep last known turns on transient failure
@@ -222,7 +226,7 @@ export default function LiveTranscriptStage({
         setLoading(false);
       }
     }
-  }, [activeSession, fleetItem?.vessel, onReconcileOptimistic]);
+  }, [activeSession]);
 
   useEffect(() => {
     needsBottomAnchorRef.current = true;
@@ -237,7 +241,7 @@ export default function LiveTranscriptStage({
       prev.loadedFor === activeSession
         ? prev
         : {
-            vessel: (fleetItem?.vessel || 'AGY').toUpperCase(),
+            vessel: (fleetVesselRef.current || 'AGY').toUpperCase(),
             source: '',
             turns: [],
             loadedFor: '',

@@ -372,12 +372,12 @@ async def add_security_headers(request: Request, call_next):
     if "Content-Security-Policy" not in response.headers:
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
-            "script-src 'self' https://cdn.jsdelivr.net blob:; "
-            "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
+            "script-src 'self' blob:; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
             "connect-src 'self' wss: ws:; "
             "img-src 'self' data: blob:; "
             "media-src 'self' blob: data:; "
-            "font-src 'self' https://cdn.jsdelivr.net https://fonts.gstatic.com data:; "
+            "font-src 'self' https://fonts.gstatic.com data:; "
             "worker-src 'self' blob:; "
             "object-src 'none'; "
             "base-uri 'self'"
@@ -871,16 +871,17 @@ class NodeIdentityPatchRequest(BaseModel):
 
 @app.get("/api/node-info")
 def get_node_info(request: Request) -> dict:
-    """Return safe public server identity & peer fleet directory for the 3FA login gate (#306)."""
+    """Return safe public server identity & peer fleet directory for the 3FA login gate (#306, #357)."""
     host_hdr = request.headers.get("host") or (request.url.netloc if request.url else "")
     info = load_node_identity(AUTH_STATE_DIR, request_host=host_hdr)
     info["build_id"] = get_frontend_build_id()
+    info["hosted_modules_enabled"] = is_hosted_modules_enabled()
     return info
 
 
 @app.put("/api/node-info", dependencies=[Depends(verify_token), Depends(require_admin)])
 def update_node_info(req: NodeIdentityPatchRequest, request: Request) -> dict:
-    """Update this server's display label, icon monogram/color, and peer server list (#306)."""
+    """Update this server's display label, icon monogram/color, and peer server list (#306, #357)."""
     patch = req.model_dump(exclude_none=True)
     try:
         save_node_identity(AUTH_STATE_DIR, patch)
@@ -889,6 +890,7 @@ def update_node_info(req: NodeIdentityPatchRequest, request: Request) -> dict:
     host_hdr = request.headers.get("host") or (request.url.netloc if request.url else "")
     info = load_node_identity(AUTH_STATE_DIR, request_host=host_hdr)
     info["build_id"] = get_frontend_build_id()
+    info["hosted_modules_enabled"] = is_hosted_modules_enabled()
     return info
 
 

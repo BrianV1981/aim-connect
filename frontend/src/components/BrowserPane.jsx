@@ -11,6 +11,7 @@ import {
   popRecentlyClosedTab,
   pushRecentlyClosedTab,
 } from '../browserTabHistoryUtils';
+import { computeBrowserWsReconnectDelay } from '../asyncSessionGuards';
 import Icon from './Icons';
 
 export default function BrowserPane({
@@ -168,19 +169,29 @@ export default function BrowserPane({
     }
   }, [showHud]);
 
+  const isOpenRef = useRef(isOpen);
+  isOpenRef.current = isOpen;
+  const wsReconnectTimerRef = useRef(null);
+  const wsReconnectAttemptRef = useRef(0);
+
   const connectScreencast = useCallback(
     (targetIdToAttach = '') => {
       const token =
         apiToken ||
         localStorage.getItem('aim-token') ||
-        localStorage.getItem('aim-api-token') ||
         '';
       if (!token) return;
+      if (wsReconnectTimerRef.current) {
+        clearTimeout(wsReconnectTimerRef.current);
+        wsReconnectTimerRef.current = null;
+      }
       if (wsRef.current) {
-        try {
-          wsRef.current.close();
-        } catch {}
+        const prev = wsRef.current;
         wsRef.current = null;
+        try {
+          prev._disposed = true;
+          prev.close();
+        } catch {}
       }
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -188,6 +199,7 @@ export default function BrowserPane({
       wsRef.current = socket;
 
       socket.onopen = () => {
+        wsReconnectAttemptRef.current = 0;
         const dims = measureStageSize();
         socket.send(
           JSON.stringify({
@@ -257,13 +269,17 @@ export default function BrowserPane({
             }
           } else if (msg.type === 'element_inspected') {
             if (msg.path) {
-              onAttachToComposer?.({
-                id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                filename: msg.filename,
-                path: msg.path,
-                dims: msg.element?.selector || msg.size || 'DOM',
-                url: msg.element?.url || 'dom-inspector',
-              });
+              const originSession = activeSessionPropRef.current || '';
+              onAttachToComposer?.(
+                {
+                  id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  filename: msg.filename,
+                  path: msg.path,
+                  dims: msg.element?.selector || msg.size || 'DOM',
+                  url: msg.element?.url || 'dom-inspector',
+                },
+                originSession
+              );
               setPickFlash(true);
               setTimeout(() => setPickFlash(false), 1500);
               setStatusMsg(`Picked ${msg.element?.selector || 'element'} -> Composer`);
@@ -299,9 +315,23 @@ export default function BrowserPane({
         }
       };
 
-      socket.onclose = () => {
+      socket.onclose = (ev) => {
         if (wsRef.current === socket) {
           wsRef.current = null;
+        }
+        if (socket._disposed || !isOpenRef.current || ev?.code === 1008 || ev?.code === 4003) {
+          return;
+        }
+        const nextAttempt = wsReconnectAttemptRef.current + 1;
+        const delayMs = computeBrowserWsReconnectDelay(nextAttempt);
+        if (delayMs !== null) {
+          wsReconnectAttemptRef.current = nextAttempt;
+          wsReconnectTimerRef.current = setTimeout(() => {
+            wsReconnectTimerRef.current = null;
+            if (isOpenRef.current) {
+              connectScreencast(activeTargetRef.current || '');
+            }
+          }, delayMs);
         }
       };
     },
@@ -366,11 +396,18 @@ export default function BrowserPane({
   useEffect(() => {
     if (!isOpen) {
       lastAutoSyncedSessionRef.current = '';
+      wsReconnectAttemptRef.current = 0;
+      if (wsReconnectTimerRef.current) {
+        clearTimeout(wsReconnectTimerRef.current);
+        wsReconnectTimerRef.current = null;
+      }
       if (wsRef.current) {
-        try {
-          wsRef.current.close();
-        } catch {}
+        const prev = wsRef.current;
         wsRef.current = null;
+        try {
+          prev._disposed = true;
+          prev.close();
+        } catch {}
       }
       return undefined;
     }
@@ -411,11 +448,17 @@ export default function BrowserPane({
       cancelled = true;
       clearInterval(poll);
       if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
+      if (wsReconnectTimerRef.current) {
+        clearTimeout(wsReconnectTimerRef.current);
+        wsReconnectTimerRef.current = null;
+      }
       if (wsRef.current) {
-        try {
-          wsRef.current.close();
-        } catch {}
+        const prev = wsRef.current;
         wsRef.current = null;
+        try {
+          prev._disposed = true;
+          prev.close();
+        } catch {}
       }
     };
   }, [isOpen, connectScreencast, refreshStatus]);
@@ -1281,13 +1324,14 @@ export default function BrowserPane({
 
   const handleScreenshotToChat = async (ev) => {
     const captureFull = Boolean(shotFullPage || ev?.shiftKey);
+    const originSession = activeSessionPropRef.current || activeSession || '';
     try {
       const res = await fetch('/api/browser/screenshot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           target_id: activeTargetId || '',
-          session: activeSession || '',
+          session: originSession,
           full_page: captureFull,
         }),
       });
@@ -1296,14 +1340,17 @@ export default function BrowserPane({
         setStatusMsg(data.detail || 'Screenshot capture failed');
         return;
       }
-      onAttachToComposer?.({
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        filename: data.filename,
-        path: data.path,
-        dims: data.dims,
-        url: data.url,
-        fullPage: Boolean(data.full_page),
-      });
+      onAttachToComposer?.(
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          filename: data.filename,
+          path: data.path,
+          dims: data.dims,
+          url: data.url,
+          fullPage: Boolean(data.full_page),
+        },
+        originSession
+      );
       setShotFlash(true);
       setTimeout(() => setShotFlash(false), 1500);
     } catch (err) {

@@ -943,6 +943,7 @@ function App() {
   const terminalRef = useRef(null);
   const term = useRef(null);
   const ws = useRef(null);
+  const fitIntervalRef = useRef(null);
   const wsCoordinatorRef = useRef(null);
   if (!wsCoordinatorRef.current) {
     wsCoordinatorRef.current = createWsConnectionCoordinator();
@@ -1091,6 +1092,38 @@ function App() {
     localStorage.removeItem('aim-e2ee-secret');
     sessionStorage.removeItem('aim-e2ee-secret');
     setE2eeSecretState('');
+    if (fitIntervalRef.current) {
+      clearInterval(fitIntervalRef.current);
+      fitIntervalRef.current = null;
+    }
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onend = null;
+        recognitionRef.current.stop();
+      } catch {}
+      recognitionRef.current = null;
+    }
+    setIsListening(false);
+    setVoiceInterimText('');
+    if (ttsAbortRef.current) {
+      try {
+        ttsAbortRef.current.abort();
+      } catch {}
+      ttsAbortRef.current = null;
+    }
+    if (ttsAudioRef.current) {
+      try {
+        ttsAudioRef.current.pause();
+      } catch {}
+      ttsAudioRef.current = null;
+    }
+    if (ttsAudioCtxRef.current) {
+      try {
+        ttsAudioCtxRef.current.close();
+      } catch {}
+      ttsAudioCtxRef.current = null;
+    }
+    setIsSpeaking(false);
     wsCoordinatorRef.current?.disposeAll();
     if (ws.current) {
       try {
@@ -2146,7 +2179,10 @@ function App() {
       term.current.open(terminalRef.current);
 
       let fitAttempts = 0;
-      const fitInterval = setInterval(() => {
+      if (fitIntervalRef.current) {
+        clearInterval(fitIntervalRef.current);
+      }
+      fitIntervalRef.current = setInterval(() => {
         if (fitAddon.current && terminalRef.current) {
           fitAddon.current.fit();
           const dims = fitAddon.current.proposeDimensions();
@@ -2155,7 +2191,10 @@ function App() {
           }
         }
         fitAttempts++;
-        if (fitAttempts >= 10) clearInterval(fitInterval);
+        if (fitAttempts >= 10) {
+          clearInterval(fitIntervalRef.current);
+          fitIntervalRef.current = null;
+        }
       }, 150);
 
       if (typeof document !== 'undefined' && document.fonts?.ready) {
@@ -2368,6 +2407,10 @@ function App() {
     }
 
     return () => {
+      if (fitIntervalRef.current) {
+        clearInterval(fitIntervalRef.current);
+        fitIntervalRef.current = null;
+      }
       if (touchFlushTimer) clearTimeout(touchFlushTimer);
       resizeObserver.disconnect();
       window.removeEventListener('keydown', handleGlobalKeyDown);
@@ -2805,9 +2848,9 @@ function App() {
     }
   };
 
-  const attachToActiveComposer = useCallback((attachment) => {
+  const attachToActiveComposer = useCallback((attachment, explicitSession = '') => {
     if (!attachment) return;
-    const target = activeSessionRef.current || activeSession || 'default';
+    const target = explicitSession || activeSessionRef.current || activeSession || 'default';
     setStagedAttachments((prev) => ({
       ...prev,
       [target]: [...(prev[target] || []), attachment],
@@ -2863,6 +2906,7 @@ function App() {
     const file = imgItem.getAsFile();
     if (!file) return;
     ev.preventDefault();
+    const originSession = activeSessionRef.current || activeSession || 'default';
     try {
       const bitmapUrl = URL.createObjectURL(file);
       const img = new Image();
@@ -2881,13 +2925,16 @@ function App() {
           });
           const data = await res.json();
           if (res.ok && data?.path) {
-            attachToActiveComposer({
-              id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              filename: data.filename,
-              path: data.path,
-              dims: data.dims,
-              url: 'clipboard',
-            });
+            attachToActiveComposer(
+              {
+                id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                filename: data.filename,
+                path: data.path,
+                dims: data.dims,
+                url: 'clipboard',
+              },
+              originSession
+            );
           }
         } finally {
           URL.revokeObjectURL(bitmapUrl);
@@ -4126,13 +4173,8 @@ function App() {
                           ? `Listening on mic — speak directive for ${activeSession}...`
                           : `Transmit directive to ${activeSession}... (Enter send · Shift+Enter newline · / commands · Ctrl+V image)`
                       }
-                      value={
-                        isListening && agentStageMode === 'chat'
-                          ? buildComposerDisplayValue(composerText, voiceInterimText)
-                          : composerText
-                      }
+                      value={composerText}
                       onChange={(e) => {
-                        if (voiceInterimText) setVoiceInterimText('');
                         setSlashDismissed(false);
                         setSlashActiveIdx(0);
                         setComposerText(e.target.value);
@@ -4141,6 +4183,21 @@ function App() {
                       onPaste={handleComposerPaste}
                       autoComplete="off"
                     />
+                    {isListening && voiceInterimText && (
+                      <div
+                        className="composer-interim-preview"
+                        aria-live="polite"
+                        style={{
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: '11px',
+                          color: 'var(--accent)',
+                          padding: '2px 8px',
+                          opacity: 0.85,
+                        }}
+                      >
+                        🎙 {voiceInterimText}
+                      </div>
+                    )}
                     <div className="composer-actions-group" data-actions-layout={composerActionsLayout}>
                       <button
                         type="button"

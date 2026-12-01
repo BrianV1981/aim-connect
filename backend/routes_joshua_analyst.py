@@ -334,55 +334,17 @@ def verify_analyst_jwt(
     token: str = "",
     authorization: str | None = None,
 ) -> tuple[str, str]:
-    """Verify HMAC-SHA256 analyst/gateway token and return (normalized_email, raw_token)."""
-    raw_tok = ""
-    if authorization and authorization.lower().startswith("bearer "):
-        raw_tok = authorization[7:].strip()
-    elif token:
-        raw_tok = token.strip()
+    """Verify HMAC-SHA256 analyst/gateway token via shared dashboard_jwt helper (#357)."""
+    from dashboard_jwt import verify_gateway_jwt
 
-    if not raw_tok or "." not in raw_tok:
-        raise HTTPException(status_code=401, detail="Missing or invalid analyst token")
-
-    secret = get_gateway_signing_secret()
-    if not secret:
-        raise HTTPException(status_code=500, detail="Missing gateway signing secret")
-
-    parts = raw_tok.split(".")
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise HTTPException(status_code=401, detail="Malformed analyst token")
-
-    body_b64, sig_b64 = parts
-    expected_mac = hmac.new(
-        secret.encode("utf-8"),
-        body_b64.encode("utf-8"),
-        hashlib.sha256,
-    ).digest()
-    expected_sig = base64.urlsafe_b64encode(expected_mac).decode("ascii").rstrip("=")
-    if not hmac.compare_digest(sig_b64.rstrip("="), expected_sig):
-        raise HTTPException(status_code=401, detail="Invalid token signature")
-
-    try:
-        payload = json.loads(
-            base64.urlsafe_b64decode(_pad_b64(body_b64)).decode("utf-8")
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=401, detail="Invalid token payload") from exc
-
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=401, detail="Invalid token payload")
-
-    purpose = str(payload.get("p") or "").strip()
-    if purpose and purpose not in ALLOWED_TOKEN_PURPOSES:
-        raise HTTPException(status_code=401, detail="Invalid token purpose")
-
+    payload, raw_tok = verify_gateway_jwt(
+        token=token,
+        authorization=authorization,
+        allowed_purposes=ALLOWED_TOKEN_PURPOSES,
+    )
     email = str(payload.get("e") or "").strip().lower()
-    exp = payload.get("exp")
-    if not email or "@" not in email or exp is None:
+    if not email or "@" not in email:
         raise HTTPException(status_code=401, detail="Token missing email or expiry")
-    if time.time() > float(exp):
-        raise HTTPException(status_code=401, detail="Token expired")
-
     return email, raw_tok
 
 
@@ -4239,17 +4201,10 @@ async def list_joshua_tts_voices(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
+    from routes_sessions import list_installed_tts_voices
+
     _resolve_seat_context(token=token, authorization=authorization)
-    v_dir = _get_piper_voices_dir()
-    voices = []
-    for item in TTS_VOICE_CATALOG:
-        entry = dict(item)
-        if item["engine"] == "piper":
-            entry["installed"] = os.path.isfile(os.path.join(v_dir, f"{item['voice']}.onnx"))
-        else:
-            entry["installed"] = True
-        voices.append(entry)
-    return {"voices": voices}
+    return {"voices": list_installed_tts_voices()}
 
 
 @router.post("/api/joshua/tts")
@@ -4258,43 +4213,11 @@ async def synthesize_joshua_tts(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> Response:
-    """Subscriber JWT-authenticated Neural TTS (Piper offline ONNX + Edge Neural fallback)."""
+    """Subscriber JWT-authenticated Neural TTS delegating to shared routes_sessions helper (#357)."""
+    from routes_sessions import synthesize_speech_response
+
     _resolve_seat_context(token=token, authorization=authorization)
-    raw_text = SPOKEN_PREFIX_RE.sub("", (req.text or "").strip()).strip()
-    cleaned_text = _clean_spoken_text(raw_text)[:3000]
-    if not cleaned_text:
-        raise HTTPException(status_code=400, detail="Text is required for TTS synthesis.")
-
-    spec = (req.voice or "piper:en_GB-alan-medium").strip()
-    engine, voice_name = spec.split(":", 1) if ":" in spec else ("piper", spec)
-    engine = engine.lower().strip()
-    voice_name = voice_name.strip()
-
-    if engine == "edge":
-        try:
-            mp3_bytes = await _synthesize_edge_mp3(cleaned_text, voice_name)
-            return Response(
-                content=mp3_bytes,
-                media_type="audio/mpeg",
-                headers={"X-TTS-Engine": f"edge:{voice_name}"},
-            )
-        except Exception:
-            wav_bytes = await asyncio.to_thread(_synthesize_piper_wav, cleaned_text, "en_GB-alan-medium")
-            return Response(
-                content=wav_bytes,
-                media_type="audio/wav",
-                headers={"X-TTS-Engine": "piper:en_GB-alan-medium"},
-            )
-
-    if engine == "piper":
-        wav_bytes = await asyncio.to_thread(_synthesize_piper_wav, cleaned_text, voice_name)
-        return Response(
-            content=wav_bytes,
-            media_type="audio/wav",
-            headers={"X-TTS-Engine": f"piper:{voice_name}"},
-        )
-
-    raise HTTPException(status_code=400, detail="Unsupported TTS voice engine")
+    return await synthesize_speech_response(req.text, req.voice, max_chars=3000)
 
 
 def _sse_pack(event: str, payload: dict[str, Any]) -> str:

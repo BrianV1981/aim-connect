@@ -18,6 +18,10 @@ import {
   pickPreferredWorkspaceFile,
   sanitizeFilesSnapshot,
 } from '../sessionLayoutUtils';
+import {
+  appendTabWithLimitAndRevoke,
+  createAsyncRequestGate,
+} from '../asyncSessionGuards';
 
 const MAX_TABS = 20;
 
@@ -196,9 +200,31 @@ export default function FileExplorer({
   const lastOpenDocLabelRef = useRef('');
   const workspaceLoadSeqRef = useRef(0);
   const suppressSnapshotEmitRef = useRef(false);
+  const requestGateRef = useRef(null);
+  if (!requestGateRef.current) {
+    requestGateRef.current = createAsyncRequestGate();
+  }
+  const [monacoReady, setMonacoReady] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen || monacoReady) return;
+    let alive = true;
+    import('../monacoSetup')
+      .then((mod) => {
+        mod?.ensureLocalMonacoConfigured?.();
+        if (alive) setMonacoReady(true);
+      })
+      .catch(() => {
+        if (alive) setMonacoReady(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isOpen, monacoReady]);
 
   useEffect(() => {
     return () => {
+      requestGateRef.current?.abortAll();
       if (editorRef) editorRef.current = null;
     };
   }, [editorRef]);
@@ -501,23 +527,15 @@ export default function FileExplorer({
   };
 
   const pushOrFocusTab = (newTab, targetPath) => {
-    setTabs((prev) => {
-      const prevMatch = prev.find((t) => t.id === newTab.id);
-      if (prevMatch?.blobUrl && prevMatch.blobUrl !== newTab.blobUrl) {
-        try {
-          URL.revokeObjectURL(prevMatch.blobUrl);
-        } catch {}
-        blobUrlsRef.current.delete(prevMatch.blobUrl);
-      }
-      const existingIdx = prev.findIndex((t) => t.id === newTab.id);
-      if (existingIdx >= 0) {
-        const copy = [...prev];
-        copy[existingIdx] = newTab;
-        return copy;
-      }
-      const next = [...prev, newTab];
-      return next.length > MAX_TABS ? next.slice(next.length - MAX_TABS) : next;
-    });
+    setTabs((prev) =>
+      appendTabWithLimitAndRevoke(
+        prev,
+        newTab,
+        MAX_TABS,
+        (u) => URL.revokeObjectURL(u),
+        blobUrlsRef.current
+      )
+    );
     setActiveTabId(newTab.id);
     if (typeof window !== 'undefined' && window.innerWidth <= 768) {
       setShowMobileTree(false);
@@ -570,9 +588,17 @@ export default function FileExplorer({
           ? 'video'
           : null;
 
+    const originSession = activeSessionPropRef.current || activeSession || '';
+    const reqTicket = requestGateRef.current.begin('openFile', originSession);
+
     if (mediaType) {
       try {
-        const res = await fetch(`/api/file/raw?path=${encodeURIComponent(path)}`);
+        const res = await fetch(`/api/file/raw?path=${encodeURIComponent(path)}`, {
+          signal: reqTicket.signal,
+        });
+        if (!requestGateRef.current.isCurrent('openFile', reqTicket.seq, activeSessionPropRef.current || activeSession || '')) {
+          return;
+        }
         if (!res.ok) {
           let errMsg = `Inline media preview unavailable (HTTP ${res.status}).`;
           try {
@@ -597,6 +623,9 @@ export default function FileExplorer({
           return;
         }
         const blob = await res.blob();
+        if (!requestGateRef.current.isCurrent('openFile', reqTicket.seq, activeSessionPropRef.current || activeSession || '')) {
+          return;
+        }
         const blobUrl = URL.createObjectURL(blob);
         blobUrlsRef.current.add(blobUrl);
         const existingStub = tabs.find((t) => t.id === `file:${path}`);
@@ -625,14 +654,21 @@ export default function FileExplorer({
         }
         pushOrFocusTab(newTab, path);
       } catch (e) {
-        console.error(`Failed to open ${mediaType} preview`, e);
+        if (e?.name !== 'AbortError') {
+          console.error(`Failed to open ${mediaType} preview`, e);
+        }
       }
       return;
     }
 
     try {
-      const res = await fetch(`/api/file?path=${encodeURIComponent(path)}`);
+      const res = await fetch(`/api/file?path=${encodeURIComponent(path)}`, {
+        signal: reqTicket.signal,
+      });
       const data = await res.json();
+      if (!requestGateRef.current.isCurrent('openFile', reqTicket.seq, activeSessionPropRef.current || activeSession || '')) {
+        return;
+      }
       if (res.status === 415 || res.status === 413 || data?.is_binary) {
         const resolvedPath = data?.path || path;
         pushOrFocusTab(
@@ -701,7 +737,9 @@ export default function FileExplorer({
         pushOrFocusTab(newTab, resolvedPath);
       }
     } catch (e) {
-      console.error('Failed to open file tab', e);
+      if (e?.name !== 'AbortError') {
+        console.error('Failed to open file tab', e);
+      }
     }
   };
 
@@ -850,6 +888,7 @@ export default function FileExplorer({
     const prevSess = lastRenderedSessionRef.current;
     if (!isOpen) {
       workspaceLoadSeqRef.current += 1;
+      requestGateRef.current?.abortAll();
       if (prevSess) {
         onFilesStateChangeRef.current?.(prevSess, buildCurrentSnapshotRef.current());
       }
@@ -861,6 +900,7 @@ export default function FileExplorer({
     }
 
     if (prevSess && prevSess !== activeSession) {
+      requestGateRef.current?.abortAll();
       onFilesStateChangeRef.current?.(prevSess, buildCurrentSnapshotRef.current());
       lastOpenDocLabelRef.current = activeTab?.label || '';
       suppressSnapshotEmitRef.current = true;
@@ -911,9 +951,16 @@ export default function FileExplorer({
 
   const openDiffTab = async (path, relPath = '') => {
     const tabId = `diff:${path}`;
+    const originSession = activeSessionPropRef.current || activeSession || '';
+    const reqTicket = requestGateRef.current.begin('openDiff', originSession);
     try {
-      const res = await fetch(`/api/git/diff?path=${encodeURIComponent(path)}`);
+      const res = await fetch(`/api/git/diff?path=${encodeURIComponent(path)}`, {
+        signal: reqTicket.signal,
+      });
       const data = await res.json();
+      if (!requestGateRef.current.isCurrent('openDiff', reqTicket.seq, activeSessionPropRef.current || activeSession || '')) {
+        return;
+      }
       if (data && data.modified !== undefined) {
         const newTab = {
           id: tabId,
@@ -926,18 +973,24 @@ export default function FileExplorer({
           language: data.language || 'plaintext',
           conflict: null,
         };
-        setTabs((prev) => {
-          const filtered = prev.filter((t) => t.id !== tabId);
-          const next = [...filtered, newTab];
-          return next.length > MAX_TABS ? next.slice(next.length - MAX_TABS) : next;
-        });
+        setTabs((prev) =>
+          appendTabWithLimitAndRevoke(
+            prev,
+            newTab,
+            MAX_TABS,
+            (u) => URL.revokeObjectURL(u),
+            blobUrlsRef.current
+          )
+        );
         setActiveTabId(tabId);
         if (typeof window !== 'undefined' && window.innerWidth <= 768) {
           setShowMobileTree(false);
         }
       }
     } catch (e) {
-      console.error('Failed to open git diff tab', e);
+      if (e?.name !== 'AbortError') {
+        console.error('Failed to open git diff tab', e);
+      }
     }
   };
 
@@ -2199,6 +2252,7 @@ export default function FileExplorer({
               </div>
             ) : activeTab.type === 'diff' ? (
               <div style={{ flex: 1, height: '100%', width: '100%', position: 'relative' }}>
+                {monacoReady ? (
                 <DiffEditor
                   height="100%"
                   theme={uiTheme === 'light' ? 'vs' : 'vs-dark'}
@@ -2214,9 +2268,11 @@ export default function FileExplorer({
                     wordWrap: editorWordWrap ? 'on' : 'off',
                   }}
                 />
+                ) : null}
               </div>
             ) : (
               <div style={{ flex: 1, height: '100%', width: '100%', position: 'relative' }}>
+                {monacoReady ? (
                 <Editor
                   height="100%"
                   path={activeTab.path}
@@ -2245,6 +2301,7 @@ export default function FileExplorer({
                     fontSize: editorFontSize,
                   }}
                 />
+                ) : null}
               </div>
             )}
           </div>
