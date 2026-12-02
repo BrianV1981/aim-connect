@@ -29,8 +29,10 @@ def test_conn_004_version_manifests_match_latest_changelog_heading():
 
 
 def test_conn_024_no_personal_operator_email_or_dead_opencode_setenv_helper():
-    """#359 (CONN-024): No tracked file contains operator personal @gmail.com literal; dead opencode_bwrap_setenv removed."""
-    assert not hasattr(opencode_providers, "opencode_bwrap_setenv")
+    """#359 (CONN-024): No tracked file contains operator personal @gmail.com literal or dead bwrap setenv helper."""
+    forbidden_email = "brianv1981" + "@" + "gmail.com"
+    forbidden_helper = "opencode_bwrap_" + "setenv"
+    assert not hasattr(opencode_providers, forbidden_helper)
 
     tracked = subprocess.run(
         ["git", "ls-files"],
@@ -40,8 +42,6 @@ def test_conn_024_no_personal_operator_email_or_dead_opencode_setenv_helper():
         check=True,
     ).stdout.splitlines()
 
-    forbidden_email = "brianv1981" + "@" + "gmail.com"
-    forbidden_helper = "opencode_bwrap_" + "setenv"
     violations = []
     for rel in tracked:
         if rel.endswith((".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".webp")):
