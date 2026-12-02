@@ -73,7 +73,6 @@ from feature_flags import is_hosted_modules_enabled
 from opencode_providers import (
     _SAFE_CLI_MODEL_RE,
     map_opencode_cli_model,
-    opencode_bwrap_setenv,
     opencode_env_pairs,
     resolve_opencode_auth,
     write_opencode_auth_json,

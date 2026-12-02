@@ -5,7 +5,6 @@ from opencode_providers import (
     map_opencode_cli_model,
     normalize_opencode_variant,
     opencode_auth_json,
-    opencode_bwrap_setenv,
     opencode_env_pairs,
     opencode_user_config,
     resolve_opencode_auth,
@@ -75,14 +74,13 @@ class TestEnvPairs:
     def test_deepseek_only_deepseek_env(self):
         pairs = opencode_env_pairs("deepseek", "sk-ds")
         assert pairs == [("DEEPSEEK_API_KEY", "sk-ds")]
-        flags = opencode_bwrap_setenv("deepseek", "sk-ds")
-        assert "DEEPSEEK_API_KEY" in flags
-        assert "GEMINI_API_KEY" not in flags
-        assert "GOOGLE_GENERATIVE_AI_API_KEY" not in flags
+        names = [n for n, _ in pairs]
+        assert "GEMINI_API_KEY" not in names
+        assert "GOOGLE_GENERATIVE_AI_API_KEY" not in names
 
     def test_empty_key_emits_nothing(self):
         assert opencode_env_pairs("google", "") == []
-        assert opencode_bwrap_setenv("deepseek", "") == ""
+        assert opencode_env_pairs("deepseek", "") == []
 
 
 class TestResolveAuth:

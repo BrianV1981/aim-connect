@@ -95,13 +95,6 @@ def opencode_env_pairs(provider: str, api_key: str) -> list[tuple[str, str]]:
     return [(name, api_key) for name in spec["env"]]
 
 
-def opencode_bwrap_setenv(provider: str, api_key: str) -> str:
-    flags = []
-    for name, value in opencode_env_pairs(provider, api_key):
-        flags.append(f"--setenv {name} '{value}' ")
-    return "".join(flags)
-
-
 def normalize_opencode_variant(cli_model: str, variant: str | None) -> str | None:
     """Return a real variant id, or None for default / unsupported."""
     raw = (variant or "").strip().lower()

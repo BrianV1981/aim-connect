@@ -175,7 +175,7 @@ from tests.headless_cdp_helper import find_working_chromium_binary, launch_headl
 
 
 def test_live_headless_chromium_email_typing_and_midword_period_edit():
-    """#278: End-to-end empirical proof against real headless Chromium typing brianv1981@gmail.com and mid-word '.'."""
+    """#278: End-to-end empirical proof against real headless Chromium typing operator1981@example.com and mid-word '.'."""
     if not find_working_chromium_binary():
         pytest.skip("Chromium binary not installed on test runner")
 
@@ -203,8 +203,8 @@ function eventForChar(ch) {{
   return {{ key: ch, code, shiftKey }};
 }}
 
-const fullSample = `brianv1981@gmail.com !@#$%^&*()-_=+[]{{}}\\\\|;:'",.<>/?~`;
-const typoEmail = 'brianv1981@gmailcom';
+const fullSample = `operator1981@example.com !@#$%^&*()-_=+[]{{}}\\\\|;:'",.<>/?~`;
+const typoEmail = 'operator1981@examplecom';
 
 console.log(JSON.stringify({{
   fullSample,
@@ -263,7 +263,7 @@ console.log(JSON.stringify({{
                     },
                 )
 
-                # 1. Type "brianv1981@gmailcom", arrow left 3 times, type "." -> must become "brianv1981@gmail.com"
+                # 1. Type "operator1981@examplecom", arrow left 3 times, type "." -> must become "operator1981@example.com"
                 for act in generated["typoActions"]:
                     await dispatch_action(act)
                 for _ in range(3):
@@ -274,7 +274,7 @@ console.log(JSON.stringify({{
                     "Runtime.evaluate",
                     {"expression": 'document.getElementById("em").value', "returnByValue": True},
                 )
-                assert em_val["result"]["value"] == "brianv1981@gmail.com"
+                assert em_val["result"]["value"] == "operator1981@example.com"
 
                 # Verify real Delete key still forward-deletes 'c' when explicitly pressed
                 await dispatch_action(generated["deleteAction"])
@@ -282,7 +282,7 @@ console.log(JSON.stringify({{
                     "Runtime.evaluate",
                     {"expression": 'document.getElementById("em").value', "returnByValue": True},
                 )
-                assert em_after_del["result"]["value"] == "brianv1981@gmail.om"
+                assert em_after_del["result"]["value"] == "operator1981@example.om"
 
                 # 2. Type full email + every punctuation symbol sequentially
                 await cdp("Runtime.evaluate", {"expression": 'document.getElementById("full").focus();'})
