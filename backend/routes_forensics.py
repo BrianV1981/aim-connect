@@ -1729,6 +1729,7 @@ def get_history_record_turns(record_id: str):
                 f"{tc['name']}({str(tc.get('args') or '')[:80]})" for tc in tools[:4]
             )
             if pending_op is not None:
+                step_content = (step.get("content") or "").strip()
                 paired_turns.append(
                     {
                         "idx": len(paired_turns) + 1,
@@ -1736,27 +1737,40 @@ def get_history_record_turns(record_id: str):
                         or f"STEP {step['step_index']}",
                         "operator": pending_op.get("content") or "",
                         "tool": tool_summary,
-                        "agent": step.get("content") or step.get("thinking") or "(Tool step executed)",
+                        "agent": step_content or step.get("thinking") or "(Tool step executed)",
+                        "_has_real_content": bool(step_content),
                     }
                 )
                 pending_op = None
             elif paired_turns:
-                # Merge consecutive multi-step planner tool turns onto active exchange
+                # Merge consecutive multi-step planner tool/follow-up turns onto active exchange without erasing prior replies (#360)
                 prev = paired_turns[-1]
                 if tool_summary:
                     prev["tool"] = f"{prev['tool']} · {tool_summary}".strip(" ·")
-                if step.get("content"):
-                    prev["agent"] = step["content"]
+                step_content = (step.get("content") or "").strip()
+                if step_content:
+                    if prev.get("_has_real_content"):
+                        prev["agent"] = _merge_consecutive_assistant_text(
+                            prev["agent"], step_content, separator="\n\n---\n\n"
+                        )
+                    else:
+                        prev["agent"] = step_content[:MAX_TRANSCRIPT_TURN_CHARS]
+                        prev["_has_real_content"] = True
             else:
+                step_content = (step.get("content") or "").strip()
                 paired_turns.append(
                     {
                         "idx": 1,
                         "stamp": str(step.get("created_at") or "")[11:19] or "INIT",
                         "operator": "(Session attach)",
                         "tool": tool_summary,
-                        "agent": step.get("content") or "(Initialized)",
+                        "agent": step_content or "(Initialized)",
+                        "_has_real_content": bool(step_content),
                     }
                 )
+
+    for pt in paired_turns:
+        pt.pop("_has_real_content", None)
 
     if pending_op is not None:
         paired_turns.append(
@@ -1800,6 +1814,27 @@ def _clean_user_prompt_for_chat(raw_text: str) -> str:
         return ""
     cleaned = re.sub(r"</?[A-Z_]{3,}>", "", cleaned).strip()
     return cleaned
+
+
+def _merge_consecutive_assistant_text(
+    prev_text: str,
+    new_text: str,
+    *,
+    separator: str = "\n\n",
+    max_chars: int = MAX_TRANSCRIPT_TURN_CHARS,
+) -> str:
+    """Append distinct consecutive assistant replies while deduplicating exact & prefix repeats (#360)."""
+    p = str(prev_text or "").strip()
+    n = str(new_text or "").strip()
+    if not n:
+        return p
+    if not p:
+        return n[:max_chars]
+    if n == p or n in p:
+        return p
+    if p in n:
+        return n[:max_chars]
+    return f"{p}{separator}{n}"[:max_chars]
 
 
 def _split_agent_body_and_spoken(raw_content: str) -> tuple[str, str]:
@@ -1971,12 +2006,14 @@ def get_session_live_turns(session_name: str, limit: int = Query(24)):
                             if len(prev["tools"]) > 16:
                                 prev["tools"] = prev["tools"][-16:]
                     if body:
-                        if vessel in ("GROK", "OC", "CLAUDE") and prev["body"] and body not in prev["body"]:
-                            prev["body"] = f"{prev['body']}\n\n{body}"[:MAX_TRANSCRIPT_TURN_CHARS]
-                        else:
-                            prev["body"] = body
+                        sep = "\n\n---\n\n" if prev["spoken"] else "\n\n"
+                        prev["body"] = _merge_consecutive_assistant_text(
+                            prev["body"], body, separator=sep
+                        )
                     if spoken:
-                        prev["spoken"] = spoken
+                        prev["spoken"] = _merge_consecutive_assistant_text(
+                            prev["spoken"], spoken, separator="\n\n"
+                        )
                 elif body or spoken or tools:
                     paired.append(
                         {
