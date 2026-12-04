@@ -73,6 +73,7 @@ import {
   SESSION_LAYOUT_MODE_KEY,
   loadSessionLayoutMap,
   normalizeLayoutMode,
+  renameSessionLayout,
   resolveSessionLayoutOnSwitch,
   saveSessionLayoutMap,
   upsertSessionLayout,
@@ -1660,6 +1661,68 @@ function App() {
       }, 100);
     } catch (e) {
       console.error(e);
+    }
+  };
+
+  const renameSession = async (oldName, newName) => {
+    const src = typeof oldName === 'string' ? oldName.trim() : '';
+    const dst = typeof newName === 'string' ? newName.trim() : '';
+    if (!src || !dst) {
+      return { ok: false, error: 'Session name cannot be empty.' };
+    }
+    if (src === dst) {
+      return { ok: true };
+    }
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(src)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ new_name: dst }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, error: data.detail || data.error || `Rename failed (${res.status})` };
+      }
+
+      // Migrate per-session layout, digests, badges, and lists seamlessly without dropping the WS
+      sessionLayoutMapRef.current = saveSessionLayoutMap(
+        renameSessionLayout(sessionLayoutMapRef.current, src, dst)
+      );
+      if (Object.prototype.hasOwnProperty.call(lastChimedDigestRef.current, src)) {
+        lastChimedDigestRef.current[dst] = lastChimedDigestRef.current[src];
+        delete lastChimedDigestRef.current[src];
+      }
+      setUnreadSessions((prev) => prev.map((s) => (s === src ? dst : s)));
+      setRecentSessions((prev) => {
+        const mapped = prev.map((s) => (s === src ? dst : s));
+        return [...new Set(mapped)];
+      });
+      setHistoryCounts((prev) => {
+        if (!Object.prototype.hasOwnProperty.call(prev, src)) return prev;
+        const next = { ...prev, [dst]: prev[src] };
+        delete next[src];
+        return next;
+      });
+      setSessions((prev) => prev.map((s) => (s === src ? dst : s)));
+      setFleet((prev) =>
+        prev.map((item) => (item && item.session_name === src ? { ...item, session_name: dst } : item))
+      );
+
+      if (activeSessionRef.current === src || activeSession === src) {
+        activeSessionRef.current = dst;
+        setActiveSession(dst);
+        if (ws.current && ws.current.readyState === WebSocket.OPEN) {
+          ws.current.send(JSON.stringify({ type: 'switch_session', session: dst }));
+        }
+      }
+
+      showWorkspaceToast(`Renamed ${src} → ${dst}`);
+      setTimeout(() => {
+        refreshFleetSessions();
+      }, 150);
+      return { ok: true, data };
+    } catch {
+      return { ok: false, error: 'Network error renaming session.' };
     }
   };
 
@@ -3387,6 +3450,7 @@ function App() {
           showSidebarResurrectBar={tmuxBootSettings.show_sidebar_resurrect_bar !== false}
           resurrectGate={resurrectGate(resurrectStatus)}
           onKillSession={killSession}
+          onRenameSession={renameSession}
           onSendSessionCommand={sendSessionCommand}
         />
 

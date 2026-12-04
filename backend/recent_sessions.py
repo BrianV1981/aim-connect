@@ -113,3 +113,39 @@ def set_limit(key: str, limit) -> dict:
         entry["limit"] = _clamp_limit(limit)
         _save(data)
         return _view(entry)
+
+
+def rename_session(old_name: str, new_name: str) -> int:
+    """Rename ``old_name`` to ``new_name`` across every stored user MRU list (#363).
+
+    Returns the number of user lists modified. Preserves ordering and deduplicates
+    if ``new_name`` was already present.
+    """
+    if not old_name or not new_name or old_name == new_name:
+        return 0
+    with _LOCK:
+        data = _load()
+        users = data.get("users")
+        if not isinstance(users, dict) or not users:
+            return 0
+        updated_users = 0
+        for key in list(users.keys()):
+            entry = _entry(data, key)
+            changed = False
+            merged: list[dict] = []
+            seen: set[str] = set()
+            for item in entry["sessions"]:
+                name = item["name"]
+                if name == old_name:
+                    name = new_name
+                    changed = True
+                if name in seen:
+                    continue
+                seen.add(name)
+                merged.append({"name": name, "ts": item.get("ts", 0)})
+            if changed:
+                entry["sessions"] = merged[:MAX_LIMIT]
+                updated_users += 1
+        if updated_users:
+            _save(data)
+        return updated_users

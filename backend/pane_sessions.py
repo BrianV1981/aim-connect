@@ -397,6 +397,37 @@ def summarize_manifest(manifest: dict) -> dict:
     return {"agent_pane_count": len(panes), "exact_pane_count": exact}
 
 
+def rename_session_in_manifest(old_name: str, new_name: str, home: str | None = None) -> int:
+    """Re-key ``old_name:window.pane`` entries to ``new_name:window.pane`` (#363).
+
+    Returns the count of migrated pane entries. No-op when the manifest does not exist
+    or contains no keys matching ``old_name:``.
+    """
+    if not old_name or not new_name or old_name == new_name:
+        return 0
+    path = manifest_path(home)
+    if not path.is_file():
+        return 0
+    manifest = read_manifest(home)
+    panes = manifest.get("panes")
+    if not isinstance(panes, dict) or not panes:
+        return 0
+    prefix = f"{old_name}:"
+    migrated = 0
+    new_panes: dict[str, dict] = {}
+    for key, val in panes.items():
+        if isinstance(key, str) and key.startswith(prefix):
+            new_key = f"{new_name}:{key[len(prefix):]}"
+            new_panes[new_key] = val
+            migrated += 1
+        else:
+            new_panes[key] = val
+    if migrated:
+        manifest["panes"] = new_panes
+        write_manifest(manifest, home)
+    return migrated
+
+
 # ---------------------------------------------------------------------------
 # Restore
 # ---------------------------------------------------------------------------

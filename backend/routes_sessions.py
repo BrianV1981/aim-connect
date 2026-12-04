@@ -1926,6 +1926,129 @@ def resolve_session_workspace_dir(
     return candidate
 
 
+PROTECTED_RENAME_SESSIONS = frozenset({"aim-connect-workspace"})
+
+
+class RenameSessionRequest(BaseModel):
+    new_name: str
+
+
+def _migrate_browser_leases_on_rename(old_name: str, new_name: str) -> int:
+    """Update leases.json entries referencing ``old_name`` to ``new_name`` under lock (#363)."""
+    if not old_name or not new_name or old_name == new_name:
+        return 0
+    leases_path = _get_browser_leases_path()
+    if not os.path.isfile(leases_path):
+        return 0
+    migrated = 0
+    try:
+        import routes_browser as _rb
+
+        def _mutator(current: dict[str, dict]) -> tuple[dict[str, dict], bool]:
+            nonlocal migrated
+            if not isinstance(current, dict) or not current:
+                return current, False
+            updated: dict[str, dict] = {}
+            changed = False
+            for lease_key, meta in current.items():
+                if not isinstance(meta, dict):
+                    updated[lease_key] = meta
+                    continue
+                entry_changed = False
+                new_meta = dict(meta)
+                if new_meta.get("session") == old_name:
+                    new_meta["session"] = new_name
+                    entry_changed = True
+                if new_meta.get("actor") == old_name:
+                    new_meta["actor"] = new_name
+                    entry_changed = True
+                target_key = lease_key
+                if lease_key == old_name and new_name not in current and new_name not in updated:
+                    target_key = new_name
+                    entry_changed = True
+                if entry_changed:
+                    migrated += 1
+                    changed = True
+                updated[target_key] = new_meta
+            return updated, changed
+
+        _rb._mutate_leases(_mutator)
+    except Exception as exc:
+        logger.warning(f"Failed migrating browser leases on rename {old_name} -> {new_name}: {exc}")
+    return migrated
+
+
+@router.patch("/api/sessions/{session_name}", dependencies=[Depends(verify_token), Depends(require_admin)])
+def rename_session(session_name: str, req: RenameSessionRequest) -> dict:
+    """Rename a running tmux session and migrate recent/pane/browser-lease metadata (#363)."""
+    old_name = (session_name or "").strip()
+    new_name = (req.new_name or "").strip()
+
+    if not SESSION_NAME_RE.fullmatch(old_name) or not SESSION_NAME_RE.fullmatch(new_name):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid session name. Use only letters, numbers, hyphens, underscores (max 64 chars).",
+        )
+    if old_name in PROTECTED_RENAME_SESSIONS or new_name in PROTECTED_RENAME_SESSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot rename protected system session 'aim-connect-workspace'.",
+        )
+
+    ls_res = subprocess.run(
+        ["tmux", "list-sessions", "-F", "#{session_name}"],
+        capture_output=True,
+        text=True,
+    )
+    if ls_res.returncode != 0:
+        raise HTTPException(status_code=404, detail=f"Session '{old_name}' not found.")
+
+    existing_sessions = {line.strip() for line in (ls_res.stdout or "").splitlines() if line.strip()}
+    if old_name not in existing_sessions:
+        raise HTTPException(status_code=404, detail=f"Session '{old_name}' not found.")
+
+    if old_name == new_name:
+        return {
+            "status": "success",
+            "old_name": old_name,
+            "new_name": new_name,
+            "renamed": False,
+            "migrated": {"recent_sessions": 0, "pane_sessions": 0, "browser_leases": 0},
+        }
+
+    if new_name in existing_sessions:
+        raise HTTPException(status_code=409, detail=f"Session '{new_name}' already exists.")
+
+    rename_res = subprocess.run(
+        ["tmux", "rename-session", "-t", f"={old_name}", new_name],
+        capture_output=True,
+        text=True,
+    )
+    if rename_res.returncode != 0:
+        err_msg = (rename_res.stderr or "").strip()
+        if "duplicate session" in err_msg.lower():
+            raise HTTPException(status_code=409, detail=f"Session '{new_name}' already exists.")
+        if "can't find session" in err_msg.lower():
+            raise HTTPException(status_code=404, detail=f"Session '{old_name}' not found.")
+        raise HTTPException(status_code=500, detail=err_msg or "Failed to rename tmux session.")
+
+    migrated_recent = recent_store.rename_session(old_name, new_name)
+    migrated_panes = pane_sessions.rename_session_in_manifest(old_name, new_name)
+    migrated_leases = _migrate_browser_leases_on_rename(old_name, new_name)
+
+    return {
+        "status": "success",
+        "old_name": old_name,
+        "new_name": new_name,
+        "renamed": True,
+        "migrated": {
+            "recent_sessions": migrated_recent,
+            "pane_sessions": migrated_panes,
+            "browser_leases": migrated_leases,
+        },
+    }
+
+
 @router.delete("/api/sessions/{name}", dependencies=[Depends(verify_token), Depends(require_admin)])
 def kill_session(name: str, delete_workspace: bool = False):
     import shutil

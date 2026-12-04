@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { parseMacroImportText } from '../clientSecurityUtils.js';
+import { renameSessionLayout, upsertSessionLayout } from '../sessionLayoutUtils.js';
 import { createDemoState, handleDemoApiRequest, handleDemoBrowserWsCommand } from './mockBackend.js';
 
 test('demo mockBackend serves 12 showcase nodes including Claude Code and 40 history generations with zero PII', async () => {
@@ -80,4 +81,29 @@ test('demo Macro JSON import accepts { version, macros } envelope and neutralize
   assert.equal(saveRes.status, 200);
   const getRes = await handleDemoApiRequest(state, '/api/macros', 'GET');
   assert.equal(getRes.body[0].label, xssLabel);
+});
+
+test('demo PATCH /api/sessions/{name} and renameSessionLayout migrate session state cleanly (#363)', async () => {
+  const state = createDemoState();
+  const originalName = state.nodes[0].name;
+  const secondName = state.nodes[1].name;
+
+  // Reject invalid names and collisions
+  const badRes = await handleDemoApiRequest(state, `/api/sessions/${originalName}`, 'PATCH', { new_name: 'bad name!' });
+  assert.equal(badRes.status, 400);
+  const conflictRes = await handleDemoApiRequest(state, `/api/sessions/${originalName}`, 'PATCH', { new_name: secondName });
+  assert.equal(conflictRes.status, 409);
+
+  // Rename succeeds and migrates turns
+  const okRes = await handleDemoApiRequest(state, `/api/sessions/${originalName}`, 'PATCH', { new_name: 'renamed-demo-node' });
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.body.renamed, true);
+  assert.equal(state.nodes.some((n) => n.name === 'renamed-demo-node'), true);
+  assert.equal(state.nodes.some((n) => n.name === originalName), false);
+
+  // Layout map helper migrates key cleanly
+  const map0 = upsertSessionLayout({}, originalName, { pane: 'browser', splitMode: true });
+  const map1 = renameSessionLayout(map0, originalName, 'renamed-demo-node');
+  assert.equal(map1[originalName], undefined);
+  assert.equal(map1['renamed-demo-node']?.pane, 'browser');
 });

@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getAgentColor } from '../agentColors';
 import {
   computeFleetFilterCounts,
@@ -34,6 +34,9 @@ const VESSEL_LABELS = {
   service: 'TMUX',
   shell: 'TMUX',
 };
+
+const SESSION_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+const PROTECTED_RENAME_SESSIONS = new Set(['aim-connect-workspace']);
 
 function deriveTaskChip(item, isRawTmux, effectiveTier, isCompacted, histCount) {
   if (isRawTmux) {
@@ -84,12 +87,20 @@ export default function FleetSidebar({
   showSidebarResurrectBar = true,
   resurrectGate = { disabled: false, title: '' },
   onKillSession,
+  onRenameSession,
   onSendSessionCommand,
   recentSessions = [],
 }) {
   const [filterText, setFilterText] = useState('');
   const [statusFilter, setStatusFilter] = useState('all'); // all | thinking | new | recent | tmux | high_ctx | waiting
   const [commandFeedback, setCommandFeedback] = useState({});
+  const [menuSession, setMenuSession] = useState('');
+  const [menuFlipUp, setMenuFlipUp] = useState(false);
+  const [renamingSession, setRenamingSession] = useState('');
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renameError, setRenameError] = useState('');
+  const [isRenaming, setIsRenaming] = useState(false);
+  const renameInputRef = useRef(null);
 
   // Merge raw session names with enriched fleet metadata in strict alphabetical order (#257)
   const items = useMemo(() => {
@@ -198,6 +209,103 @@ export default function FleetSidebar({
     if (el.scrollTop !== before) ignoreNextScrollRef.current = true;
     if (Math.abs(el.scrollTop - target) <= 1) pendingRestoreRef.current = 0;
   }, [isOpen, filteredItems.length]);
+
+  useEffect(() => {
+    if (!menuSession) return undefined;
+    const handlePointerDown = (e) => {
+      if (e.target && typeof e.target.closest === 'function' && e.target.closest('.fleet-card-menu-wrap')) {
+        return;
+      }
+      setMenuSession('');
+    };
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setMenuSession('');
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [menuSession]);
+
+  useEffect(() => {
+    if (!renamingSession) return;
+    const el = renameInputRef.current;
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  }, [renamingSession]);
+
+  const toggleCardMenu = (e, sessionName, idx, total) => {
+    e.stopPropagation();
+    if (menuSession === sessionName) {
+      setMenuSession('');
+      return;
+    }
+    const btnRect = e.currentTarget?.getBoundingClientRect?.();
+    const listRect = listRef.current?.getBoundingClientRect?.();
+    let shouldFlipUp = total > 1 && idx >= total - 1;
+    if (btnRect && listRect && listRect.bottom > listRect.top) {
+      shouldFlipUp = btnRect.bottom + 96 > listRect.bottom;
+    }
+    setMenuFlipUp(shouldFlipUp);
+    setMenuSession(sessionName);
+  };
+
+  const startInlineRename = (sessionName) => {
+    setMenuSession('');
+    setRenamingSession(sessionName);
+    setRenameDraft(sessionName);
+    setRenameError('');
+    setIsRenaming(false);
+  };
+
+  const cancelInlineRename = () => {
+    setRenamingSession('');
+    setRenameDraft('');
+    setRenameError('');
+    setIsRenaming(false);
+  };
+
+  const submitInlineRename = async (e, oldName) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const trimmed = renameDraft.trim();
+    if (!trimmed || trimmed === oldName) {
+      cancelInlineRename();
+      return;
+    }
+    if (!SESSION_NAME_PATTERN.test(trimmed)) {
+      setRenameError('Use letters, numbers, hyphens, underscores (max 64)');
+      return;
+    }
+    if (PROTECTED_RENAME_SESSIONS.has(trimmed)) {
+      setRenameError('Protected system session name');
+      return;
+    }
+    if (!onRenameSession) {
+      cancelInlineRename();
+      return;
+    }
+    setIsRenaming(true);
+    setRenameError('');
+    try {
+      const result = await onRenameSession(oldName, trimmed);
+      if (result && result.ok) {
+        cancelInlineRename();
+      } else {
+        setIsRenaming(false);
+        setRenameError(result?.error || 'Rename failed');
+      }
+    } catch {
+      setIsRenaming(false);
+      setRenameError('Rename request failed');
+    }
+  };
 
   if (!isOpen) return null;
 
@@ -334,7 +442,7 @@ export default function FleetSidebar({
                 : 'No matching sessions'}
           </div>
         ) : (
-          filteredItems.map((item) => {
+          filteredItems.map((item, idx) => {
             const isActive = item.session_name === activeSession;
             const isUnread = unreadSessions.includes(item.session_name) && item.status !== 'THINKING';
             const compactionCount = Number(item.compaction_count || 0);
@@ -354,11 +462,14 @@ export default function FleetSidebar({
               (isRawTmux
                 ? `${item.window_count || 1} windows · ${item.pane_count || 1}p`
                 : 'workspace');
+            const isMenuOpen = menuSession === item.session_name;
+            const isRenamingThis = renamingSession === item.session_name;
+            const isProtectedRename = PROTECTED_RENAME_SESSIONS.has(item.session_name);
 
             return (
               <div
                 key={item.session_name}
-                className={`fleet-session-card spotlight-card ${isActive ? 'active' : ''} tier-${effectiveTier}`}
+                className={`fleet-session-card spotlight-card ${isActive ? 'active' : ''} tier-${effectiveTier} ${isMenuOpen ? 'menu-open' : ''}`}
                 style={{ '--agent-color': agentColor.hex, '--agent-rgb': agentColor.rgb }}
                 onPointerMove={(e) => {
                   const rect = e.currentTarget.getBoundingClientRect();
@@ -366,6 +477,11 @@ export default function FleetSidebar({
                   e.currentTarget.style.setProperty('--spot-y', `${e.clientY - rect.top}px`);
                 }}
                 onClick={() => {
+                  if (isRenamingThis) return;
+                  if (isMenuOpen) {
+                    setMenuSession('');
+                    return;
+                  }
                   onSelectSession(item.session_name);
                   if (window.innerWidth < 768 && onClose) {
                     onClose();
@@ -378,17 +494,70 @@ export default function FleetSidebar({
                       className={`fleet-status-dot ${(item.status || 'IDLE').toLowerCase()}`}
                       title={`Status: ${item.status || 'IDLE'}`}
                     />
-                    <span
-                      className="fleet-session-name fleet-agent-name-pill"
-                      style={{ '--agent-color': agentColor.hex, '--agent-rgb': agentColor.rgb }}
-                      title={`${item.session_name} · Node color: ${agentColor.name} (${agentColor.hex})`}
-                    >
-                      {item.session_name}
-                    </span>
-                    {isUnread && (
-                      <span className="fleet-unread-badge" title="Completed turn while in background">
-                        NEW
-                      </span>
+                    {isRenamingThis ? (
+                      <form
+                        className="fleet-rename-form"
+                        onSubmit={(e) => submitInlineRename(e, item.session_name)}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          ref={renameInputRef}
+                          type="text"
+                          className="fleet-rename-input"
+                          value={renameDraft}
+                          disabled={isRenaming}
+                          maxLength={64}
+                          aria-label={`New name for session ${item.session_name}`}
+                          onChange={(e) => {
+                            setRenameDraft(e.target.value);
+                            if (renameError) setRenameError('');
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              cancelInlineRename();
+                            }
+                          }}
+                        />
+                        <button
+                          type="submit"
+                          className="fleet-rename-action-btn confirm"
+                          disabled={isRenaming}
+                          title="Save session name (Enter)"
+                          aria-label="Save session name"
+                        >
+                          <Icon name="check" size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="fleet-rename-action-btn cancel"
+                          disabled={isRenaming}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            cancelInlineRename();
+                          }}
+                          title="Cancel rename (Escape)"
+                          aria-label="Cancel rename"
+                        >
+                          <Icon name="close" size={11} />
+                        </button>
+                      </form>
+                    ) : (
+                      <>
+                        <span
+                          className="fleet-session-name fleet-agent-name-pill"
+                          style={{ '--agent-color': agentColor.hex, '--agent-rgb': agentColor.rgb }}
+                          title={`${item.session_name} · Node color: ${agentColor.name} (${agentColor.hex})`}
+                        >
+                          {item.session_name}
+                        </span>
+                        {isUnread && (
+                          <span className="fleet-unread-badge" title="Completed turn while in background">
+                            NEW
+                          </span>
+                        )}
+                      </>
                     )}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
@@ -410,20 +579,67 @@ export default function FleetSidebar({
                     <span className={`fleet-vessel-badge vessel-${item.vessel || 'shell'}`}>
                       {vesselCode}
                     </span>
-                    <button
-                      type="button"
-                      className="fleet-delete-btn"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onKillSession?.(item.session_name);
-                      }}
-                      title={`Terminate session ${item.session_name}`}
-                      aria-label={`Terminate session ${item.session_name}`}
-                    >
-                      <Icon name="trash" size={12} />
-                    </button>
+                    <div className="fleet-card-menu-wrap" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className={`fleet-menu-btn ${isMenuOpen ? 'active' : ''}`}
+                        onClick={(e) => toggleCardMenu(e, item.session_name, idx, filteredItems.length)}
+                        title={`Session actions for ${item.session_name}`}
+                        aria-label={`Session actions for ${item.session_name}`}
+                        aria-haspopup="menu"
+                        aria-expanded={isMenuOpen}
+                      >
+                        <Icon name="moreVertical" size={13} />
+                      </button>
+                      {isMenuOpen && (
+                        <div
+                          className={`fleet-card-menu ${menuFlipUp ? 'flip-up' : ''}`}
+                          role="menu"
+                          aria-label={`Actions for ${item.session_name}`}
+                        >
+                          <button
+                            type="button"
+                            className="fleet-card-menu-item"
+                            role="menuitem"
+                            disabled={isProtectedRename}
+                            title={
+                              isProtectedRename
+                                ? 'System workspace session cannot be renamed'
+                                : `Rename ${item.session_name}`
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (!isProtectedRename) startInlineRename(item.session_name);
+                            }}
+                          >
+                            <Icon name="edit" size={12} />
+                            <span>Rename</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="fleet-card-menu-item danger"
+                            role="menuitem"
+                            title={`Delete ${item.session_name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMenuSession('');
+                              onKillSession?.(item.session_name);
+                            }}
+                          >
+                            <Icon name="trash" size={12} />
+                            <span>Delete</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
+
+                {isRenamingThis && renameError && (
+                  <div className="fleet-rename-error" role="alert" onClick={(e) => e.stopPropagation()}>
+                    {renameError}
+                  </div>
+                )}
 
                 <div className="card-branch-row">
                   <span

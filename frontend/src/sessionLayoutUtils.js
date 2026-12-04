@@ -162,6 +162,20 @@ export function upsertSessionLayout(map, sessionName, patch = {}) {
   });
 }
 
+export function renameSessionLayout(map, oldName, newName) {
+  const src = typeof oldName === 'string' ? oldName.trim() : '';
+  const dst = typeof newName === 'string' ? newName.trim() : '';
+  const prevMap = map && typeof map === 'object' ? map : {};
+  if (!src || !dst || src === dst || !prevMap[src]) return prevMap;
+  const next = { ...prevMap };
+  next[dst] = {
+    ...next[src],
+    updatedAt: Date.now(),
+  };
+  delete next[src];
+  return pruneSessionLayoutMap(next);
+}
+
 export function resolveSessionLayoutOnSwitch({
   layoutMode = 'per-session',
   layoutMap = {},

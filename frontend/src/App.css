@@ -1910,6 +1910,11 @@ svg.lucide {
   box-shadow: 0 0 22px rgba(var(--accent-rgb), 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
+.fleet-session-card.menu-open {
+  overflow: visible;
+  z-index: 30;
+}
+
 .fleet-session-card.tier-critical {
   border-left: 3px solid #ef4444;
 }
@@ -2063,6 +2068,152 @@ svg.lucide {
   background: rgba(239, 68, 68, 0.16);
   border-color: rgba(239, 68, 68, 0.45);
   color: #f87171;
+}
+
+.fleet-card-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.fleet-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.fleet-menu-btn:hover,
+.fleet-menu-btn.active {
+  background: var(--bg-subtle);
+  border-color: var(--border-hairline);
+  color: var(--text-primary);
+}
+
+.fleet-card-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 124px;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--bg-elevated, #101414);
+  border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.fleet-card-menu.flip-up {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
+.fleet-card-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.fleet-card-menu-item:hover:not(:disabled) {
+  background: rgba(var(--accent-rgb), 0.12);
+  color: var(--accent);
+}
+
+.fleet-card-menu-item.danger {
+  color: #f87171;
+}
+
+.fleet-card-menu-item.danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+}
+
+.fleet-card-menu-item:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.fleet-rename-form {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.fleet-rename-input {
+  min-width: 0;
+  flex: 1;
+  height: 22px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(var(--accent-rgb), 0.65);
+  background: rgba(0, 0, 0, 0.45);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  outline: none;
+}
+
+.fleet-rename-input:focus {
+  box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.22);
+}
+
+.fleet-rename-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.fleet-rename-action-btn.confirm:hover:not(:disabled) {
+  border-color: rgba(var(--accent-rgb), 0.6);
+  color: var(--accent);
+}
+
+.fleet-rename-action-btn.cancel:hover:not(:disabled) {
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #f87171;
+}
+
+.fleet-rename-error {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #f87171;
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  border-radius: 6px;
+  padding: 3px 7px;
 }
 
 .fleet-card-meta {

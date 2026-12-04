@@ -249,6 +249,14 @@ export function Icon({ name, size, style }) {
           <polyline points="20 6 9 17 4 12" />
         </svg>
       );
+    case 'moreVertical':
+      return (
+        <svg className="lucide" style={s || { width: '13px', height: '13px' }} viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="5" r="1.5" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="19" r="1.5" fill="currentColor" stroke="none" />
+        </svg>
+      );
     case 'download':
       return (
         <svg className="lucide" style={s} viewBox="0 0 24 24" aria-hidden="true">

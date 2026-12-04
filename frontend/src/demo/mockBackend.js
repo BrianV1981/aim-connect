@@ -516,6 +516,57 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
   if (path.startsWith('/api/sessions/') && path.endsWith('/exit-copy-mode')) {
     return { status: 200, body: { status: 'ok' } };
   }
+  if (path.startsWith('/api/sessions/') && m === 'PATCH') {
+    const oldName = decodeURIComponent(path.split('/')[3] || '').trim();
+    const newName = String(bodyObj?.new_name || '').trim();
+    const validRe = /^[a-zA-Z0-9_-]{1,64}$/;
+    if (!validRe.test(oldName) || !validRe.test(newName)) {
+      return {
+        status: 400,
+        body: { detail: 'Invalid session name. Use only letters, numbers, hyphens, underscores (max 64 chars).' },
+      };
+    }
+    if (oldName === 'aim-connect-workspace' || newName === 'aim-connect-workspace') {
+      return {
+        status: 400,
+        body: { detail: "Cannot rename protected system session 'aim-connect-workspace'." },
+      };
+    }
+    const targetNode = state.nodes.find((n) => n.name === oldName);
+    if (!targetNode) {
+      return { status: 404, body: { detail: `Session '${oldName}' not found.` } };
+    }
+    if (oldName === newName) {
+      return {
+        status: 200,
+        body: {
+          status: 'success',
+          old_name: oldName,
+          new_name: newName,
+          renamed: false,
+          migrated: { recent_sessions: 0, pane_sessions: 0, browser_leases: 0 },
+        },
+      };
+    }
+    if (state.nodes.some((n) => n.name === newName)) {
+      return { status: 409, body: { detail: `Session '${newName}' already exists.` } };
+    }
+    targetNode.name = newName;
+    if (Object.prototype.hasOwnProperty.call(state.turnsBySession, oldName)) {
+      state.turnsBySession[newName] = state.turnsBySession[oldName];
+      delete state.turnsBySession[oldName];
+    }
+    return {
+      status: 200,
+      body: {
+        status: 'success',
+        old_name: oldName,
+        new_name: newName,
+        renamed: true,
+        migrated: { recent_sessions: 0, pane_sessions: 0, browser_leases: 0 },
+      },
+    };
+  }
   if (path.startsWith('/api/sessions/') && m === 'DELETE') {
     const sess = decodeURIComponent(path.split('/')[3] || '');
     state.nodes = state.nodes.filter((n) => n.name !== sess);
