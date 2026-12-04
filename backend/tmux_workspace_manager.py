@@ -950,36 +950,76 @@ def wrap_tmux_command_for_isolated_cgroup(
     return [resolved_bin, "--user", "--scope", "--quiet", "--collect", "--", *tmux_argv]
 
 
+DEFAULT_RESTORE_TIMEOUT_S = 45
+
+
+def _resolve_restore_timeout_seconds(override: int | None = None) -> int:
+    if override is not None:
+        return max(1, int(override))
+    raw = (os.environ.get("AIM_RESURRECT_RESTORE_TIMEOUT_S") or "").strip()
+    if raw.isdigit():
+        return max(1, int(raw))
+    return DEFAULT_RESTORE_TIMEOUT_S
+
+
 def _build_staged_restore_shell_cmd(
     restore_script: Path,
-    stage_dir: Path,
+    stage_dir: Path | None,
     bootstrap_dead_server: bool,
     wait_seconds: int,
+    timeout_seconds: int | None = None,
 ) -> str:
+    """Build a deadlock-free, timeout-guarded restore script with unconditional EXIT cleanup (#322, #364)."""
     q_restore = shlex.quote(str(restore_script))
-    q_stage = shlex.quote(str(stage_dir))
+    q_stage = shlex.quote(str(stage_dir)) if stage_dir is not None else ""
     wait_s = max(0, int(wait_seconds))
-    parts: list[str] = []
+    timeout_s = _resolve_restore_timeout_seconds(timeout_seconds)
+
+    lines: list[str] = []
     if bootstrap_dead_server:
         boot_argv = wrap_tmux_command_for_isolated_cgroup(["tmux", "new-session", "-d", "-s", "aim_restore_tmp"])
-        parts.append(" ".join(shlex.quote(tok) for tok in boot_argv))
-        parts.append("tmux set-option -g mouse on")
-    parts.append('prev_res_dir="$(tmux show-option -gqv @resurrect-dir 2>/dev/null || true)"')
-    parts.append(f"tmux set-option -g @resurrect-dir {q_stage}")
-    parts.append(f"tmux run-shell {q_restore}")
-    parts.append(
-        'if [ -n "$prev_res_dir" ]; then tmux set-option -g @resurrect-dir "$prev_res_dir"; '
-        "else tmux set-option -gu @resurrect-dir 2>/dev/null || true; fi"
-    )
-    parts.append(f"sleep {wait_s}")
+        lines.append(" ".join(shlex.quote(tok) for tok in boot_argv))
+        lines.append("tmux set-option -g mouse on 2>/dev/null || true")
+
+    if stage_dir is not None:
+        lines.append('prev_res_dir="$(tmux show-option -gqv @resurrect-dir 2>/dev/null || true)"')
+
+    cleanup_body: list[str] = []
+    if stage_dir is not None:
+        cleanup_body.append(
+            'if [ -n "$prev_res_dir" ]; then tmux set-option -g @resurrect-dir "$prev_res_dir" 2>/dev/null || true; '
+            "else tmux set-option -gu @resurrect-dir 2>/dev/null || true; fi"
+        )
+        cleanup_body.append(f"rm -rf {q_stage}")
     if bootstrap_dead_server:
-        parts.append("tmux kill-session -t aim_restore_tmp 2>/dev/null || true")
-    parts.append(f"rm -rf {q_stage}")
-    return " && ".join(parts)
+        cleanup_body.append("tmux kill-session -t aim_restore_tmp 2>/dev/null || true")
+    if cleanup_body:
+        lines.append("cleanup_restore() { " + "; ".join(cleanup_body) + "; }")
+        lines.append("trap cleanup_restore EXIT")
+
+    if stage_dir is not None:
+        lines.append(f"tmux set-option -g @resurrect-dir {q_stage}")
+
+    # Run restore.sh directly outside synchronous `tmux run-shell` under a process-group `timeout`
+    # so stalled `tmux send-keys` cannot deadlock the tmux server or orphan `tmux_spinner.sh` (#364).
+    lines.append('sock="$(tmux display-message -p "#{socket_path}" 2>/dev/null || true)"')
+    lines.append('if [ -n "$sock" ]; then export TMUX="${sock},0,0"; fi')
+    lines.append(
+        f'rc=0; if command -v timeout >/dev/null 2>&1; then timeout -k 5 {timeout_s} bash {q_restore} || rc=$?; '
+        f'else bash {q_restore} || rc=$?; fi'
+    )
+    lines.append(
+        f'if [ "$rc" -ne 0 ]; then tmux display-message -d 1500 '
+        f'"Tmux restore finished (timed out after {timeout_s}s)." 2>/dev/null || true; fi'
+    )
+    if bootstrap_dead_server and wait_s > 0:
+        lines.append(f"sleep {wait_s}")
+
+    return "\n".join(lines)
 
 
 def restore_tmux_workspace(home_dir: str | None = None, wait_seconds: int = 5) -> dict:
-    """Trigger tmux-resurrect restore.sh with cold-boot dead-daemon bootstrap (#37, #313, #322)."""
+    """Trigger tmux-resurrect restore.sh with cold-boot dead-daemon bootstrap and timeout guard (#37, #313, #322, #364)."""
     _, restore_script, last_file = get_resurrect_paths(home_dir=home_dir)
     if not restore_script.is_file():
         raise FileNotFoundError(RESURRECT_INSTALL_HINT)
@@ -988,7 +1028,6 @@ def restore_tmux_workspace(home_dir: str | None = None, wait_seconds: int = 5) -
     saved_count, last_saved_at = get_saved_resurrect_session_count(home_dir=home_dir)
     server_check = subprocess.run(["tmux", "has-session"], capture_output=True)
     bootstrapped = server_check.returncode != 0
-    quoted_restore = shlex.quote(str(restore_script))
 
     supervised = is_supervised_systemd_installed(home_dir=home_dir)
     raw_text = last_file.read_text(encoding="utf-8", errors="ignore") if (last_file and last_file.is_file()) else ""
@@ -1005,24 +1044,13 @@ def restore_tmux_workspace(home_dir: str | None = None, wait_seconds: int = 5) -
                     has_daemon_panes = True
                     break
 
+    stage_dir: Path | None = None
     if has_daemon_panes and last_file is not None:
         filtered_tsv, _ = filter_resurrect_snapshot_text(raw_text, selected_sessions=None, exclude_daemons=True)
         stage_dir = _stage_filtered_snapshot_dir(last_file, filtered_tsv)
-        cmd = _build_staged_restore_shell_cmd(restore_script, stage_dir, bootstrapped, wait_seconds)
-        subprocess.Popen(["bash", "-c", cmd])
-    elif bootstrapped:
-        boot_argv = wrap_tmux_command_for_isolated_cgroup(["tmux", "new-session", "-d", "-s", "aim_restore_tmp"])
-        boot_cmd = " ".join(shlex.quote(tok) for tok in boot_argv)
-        cmd = (
-            f"{boot_cmd} && "
-            f"tmux set-option -g mouse on && "
-            f"tmux run-shell {quoted_restore} && "
-            f"sleep {max(0, int(wait_seconds))} && "
-            f"tmux kill-session -t aim_restore_tmp"
-        )
-        subprocess.Popen(["bash", "-c", cmd])
-    else:
-        subprocess.Popen(["tmux", "run-shell", str(restore_script)])
+
+    cmd = _build_staged_restore_shell_cmd(restore_script, stage_dir, bootstrapped, wait_seconds)
+    subprocess.Popen(["bash", "-c", cmd])
 
     return {
         "status": "restoring",

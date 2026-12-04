@@ -22,6 +22,7 @@ RESURRECT_LAST_PRIMARY="${AIM_RESURRECT_LAST_FILE:-$HOME/.local/share/tmux/resur
 RESURRECT_LAST_FALLBACK="$HOME/.tmux/resurrect/last"
 TMUX_SETTINGS_FILE="${AIM_TMUX_SETTINGS_FILE:-$HOME/.aim_tmux_settings.json}"
 BOOT_RESTORE_WAIT_SECONDS="${AIM_BOOT_RESTORE_WAIT_SECONDS:-5}"
+RESTORE_TIMEOUT_SECONDS="${AIM_RESURRECT_RESTORE_TIMEOUT_S:-45}"
 STARTUP_SCRIPT="${AIM_STARTUP_SCRIPT:-$REPO_ROOT/startup.sh}"
 KEEPALIVE_SCRIPT="${AIM_KEEPALIVE_SCRIPT:-$SCRIPT_DIR/wsl-keepalive.sh}"
 USER_SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -86,17 +87,29 @@ if archive.is_file():
             tmux new-session -d -s aim_restore_tmp
         fi
         tmux set-option -g mouse on 2>/dev/null || true
+        RESTORE_RC=0
         if [ -n "$STAGE_DIR" ] && [ -f "$STAGE_DIR/last" ]; then
             PREV_RES_DIR="$(tmux show-option -gqv @resurrect-dir 2>/dev/null || true)"
             tmux set-option -g @resurrect-dir "$STAGE_DIR"
-            tmux run-shell "$RESURRECT_RESTORE_SCRIPT"
+            if command -v timeout >/dev/null 2>&1; then
+                timeout -k 5 "$RESTORE_TIMEOUT_SECONDS" tmux run-shell "$RESURRECT_RESTORE_SCRIPT" || RESTORE_RC=$?
+            else
+                tmux run-shell "$RESURRECT_RESTORE_SCRIPT" || RESTORE_RC=$?
+            fi
             if [ -n "$PREV_RES_DIR" ]; then
                 tmux set-option -g @resurrect-dir "$PREV_RES_DIR"
             else
                 tmux set-option -gu @resurrect-dir 2>/dev/null || true
             fi
         else
-            tmux run-shell "$RESURRECT_RESTORE_SCRIPT"
+            if command -v timeout >/dev/null 2>&1; then
+                timeout -k 5 "$RESTORE_TIMEOUT_SECONDS" tmux run-shell "$RESURRECT_RESTORE_SCRIPT" || RESTORE_RC=$?
+            else
+                tmux run-shell "$RESURRECT_RESTORE_SCRIPT" || RESTORE_RC=$?
+            fi
+        fi
+        if [ "$RESTORE_RC" -ne 0 ]; then
+            tmux display-message -d 1500 "Tmux restore finished (timed out after ${RESTORE_TIMEOUT_SECONDS}s)." 2>/dev/null || true
         fi
         sleep "$BOOT_RESTORE_WAIT_SECONDS"
         tmux kill-session -t aim_restore_tmp 2>/dev/null || true
