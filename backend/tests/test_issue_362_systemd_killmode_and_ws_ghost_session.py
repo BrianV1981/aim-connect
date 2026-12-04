@@ -27,7 +27,7 @@ def test_systemd_units_enforce_killmode_process_to_protect_tmux_fleet():
 
 def test_isolated_tmux_spawn_wraps_bootstrap_in_systemd_user_scope(monkeypatch):
     """#362: First tmux server bootstrap wraps in systemd-run --user --scope when systemd user units are active."""
-    base_cmd = ["tmux", "new-session", "-d", "-s", "aim-ld", "-c", "/home/kingb/aim-ld"]
+    base_cmd = ["tmux", "new-session", "-d", "-s", "demo-app", "-c", "/workspace/demo-repo"]
 
     # When systemd-run scope isolation is explicitly requested, wrap in detached user scope
     wrapped = twm.wrap_tmux_command_for_isolated_cgroup(
