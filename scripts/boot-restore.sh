@@ -80,7 +80,11 @@ if archive.is_file():
 ' "$LAST_SNAP" "$STAGE_DIR" 2>/dev/null || { rm -rf "$STAGE_DIR"; STAGE_DIR=""; }
         fi
 
-        tmux new-session -d -s aim_restore_tmp
+        if is_supervised_systemd_installed && [ "${AIM_SKIP_SYSTEMCTL:-0}" != "1" ] && command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+            systemd-run --user --scope --quiet --collect -- tmux new-session -d -s aim_restore_tmp || tmux new-session -d -s aim_restore_tmp
+        else
+            tmux new-session -d -s aim_restore_tmp
+        fi
         tmux set-option -g mouse on 2>/dev/null || true
         if [ -n "$STAGE_DIR" ] && [ -f "$STAGE_DIR/last" ]; then
             PREV_RES_DIR="$(tmux show-option -gqv @resurrect-dir 2>/dev/null || true)"

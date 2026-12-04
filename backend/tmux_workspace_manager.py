@@ -906,6 +906,50 @@ def _stage_filtered_snapshot_dir(last_file: Path, filtered_tsv: str) -> Path:
     return stage_dir
 
 
+def _should_isolate_tmux_server_cgroup() -> bool:
+    """Return True when launching the first tmux server under supervised systemd so it lives outside aim-connect.service (#362)."""
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("AIM_CONNECT_TEST") == "1":
+        return os.environ.get("AIM_TEST_FORCE_SYSTEMD_RUN") == "1"
+    if not is_supervised_systemd_installed():
+        return False
+    if not shutil.which("systemd-run"):
+        return False
+    try:
+        probe = subprocess.run(["tmux", "has-session"], capture_output=True, timeout=2)
+        if probe.returncode == 0:
+            # A tmux server is already running; new-session is just an IPC call to it.
+            return False
+    except Exception:
+        pass
+    try:
+        sd_probe = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            capture_output=True,
+            timeout=2,
+        )
+        return sd_probe.returncode == 0
+    except Exception:
+        return False
+
+
+def wrap_tmux_command_for_isolated_cgroup(
+    tmux_argv: list[str],
+    *,
+    use_systemd_scope: bool | None = None,
+    systemd_run_bin: str | None = ...,  # type: ignore[assignment]
+) -> list[str]:
+    """Wrap a tmux bootstrap command in `systemd-run --user --scope` so the global tmux daemon never inherits aim-connect.service's cgroup (#362)."""
+    if not tmux_argv:
+        return []
+    should_wrap = _should_isolate_tmux_server_cgroup() if use_systemd_scope is None else bool(use_systemd_scope)
+    if not should_wrap:
+        return list(tmux_argv)
+    resolved_bin = shutil.which("systemd-run") if systemd_run_bin is ... else systemd_run_bin
+    if not resolved_bin:
+        return list(tmux_argv)
+    return [resolved_bin, "--user", "--scope", "--quiet", "--collect", "--", *tmux_argv]
+
+
 def _build_staged_restore_shell_cmd(
     restore_script: Path,
     stage_dir: Path,
@@ -917,7 +961,8 @@ def _build_staged_restore_shell_cmd(
     wait_s = max(0, int(wait_seconds))
     parts: list[str] = []
     if bootstrap_dead_server:
-        parts.append("tmux new-session -d -s aim_restore_tmp")
+        boot_argv = wrap_tmux_command_for_isolated_cgroup(["tmux", "new-session", "-d", "-s", "aim_restore_tmp"])
+        parts.append(" ".join(shlex.quote(tok) for tok in boot_argv))
         parts.append("tmux set-option -g mouse on")
     parts.append('prev_res_dir="$(tmux show-option -gqv @resurrect-dir 2>/dev/null || true)"')
     parts.append(f"tmux set-option -g @resurrect-dir {q_stage}")
@@ -966,8 +1011,10 @@ def restore_tmux_workspace(home_dir: str | None = None, wait_seconds: int = 5) -
         cmd = _build_staged_restore_shell_cmd(restore_script, stage_dir, bootstrapped, wait_seconds)
         subprocess.Popen(["bash", "-c", cmd])
     elif bootstrapped:
+        boot_argv = wrap_tmux_command_for_isolated_cgroup(["tmux", "new-session", "-d", "-s", "aim_restore_tmp"])
+        boot_cmd = " ".join(shlex.quote(tok) for tok in boot_argv)
         cmd = (
-            f"tmux new-session -d -s aim_restore_tmp && "
+            f"{boot_cmd} && "
             f"tmux set-option -g mouse on && "
             f"tmux run-shell {quoted_restore} && "
             f"sleep {max(0, int(wait_seconds))} && "

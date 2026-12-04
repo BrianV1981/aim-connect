@@ -1500,9 +1500,12 @@ function App() {
     setSessions(sorted);
     if (Array.isArray(data.fleet)) setFleet(data.fleet);
     setShowHistory(false);
+    activeSessionRef.current = targetName;
     setActiveSession(targetName);
     if (ws.current && ws.current.readyState === WebSocket.OPEN) {
       ws.current.send(JSON.stringify({ type: 'switch_session', session: targetName }));
+    } else if (apiTokenRef.current) {
+      authenticate(null, null);
     }
     if (createData.launched) {
       showWorkspaceToast(`Spawned ${targetName} · ${createData.launched}`);
@@ -1738,6 +1741,9 @@ function App() {
           }
         }, 100);
       }
+    } else if (apiTokenRef.current && newSession) {
+      activeSessionRef.current = newSession;
+      authenticate(null, null);
     }
   };
 
@@ -2001,6 +2007,15 @@ function App() {
             setPin('');
             socket.close();
             return;
+          } else if (msg.type === 'session_missing') {
+            if (term.current) {
+              term.current.writeln('\x1b[33m[!] ' + (msg.message || 'Session is not running.') + '\x1b[0m');
+            }
+            activeSessionRef.current = '';
+            setActiveSession('');
+            setConnState('disconnected');
+            refreshFleetSessions();
+            return;
           } else if (msg.type === 'error') {
             if (authRef.current && term.current) {
               term.current.writeln('\x1b[31m[!] ' + (msg.message || 'Error') + '\x1b[0m');
@@ -2047,6 +2062,10 @@ function App() {
         if (term.current)
           term.current.writeln('\x1b[31m\n[Session expired. Please log in again.]\x1b[0m');
         expireSession('Session expired — please sign in again');
+        return;
+      }
+      if (event.code === 4004) {
+        setConnState('disconnected');
         return;
       }
 

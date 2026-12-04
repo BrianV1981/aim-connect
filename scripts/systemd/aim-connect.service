@@ -10,6 +10,7 @@ Environment="PATH=__HOME__/.local/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart=/bin/bash __REPO_ROOT__/startup.sh --foreground
 Restart=always
 RestartSec=2
+KillMode=process
 OOMPolicy=continue
 OOMScoreAdjust=-300
 

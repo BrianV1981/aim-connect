@@ -1764,7 +1764,8 @@ def create_session(req: SessionRequest) -> dict:
     if resolved_cwd:
         tmux_cmd.extend(["-c", resolved_cwd])
 
-    result = subprocess.run(tmux_cmd, capture_output=True, text=True)
+    spawn_cmd = twm.wrap_tmux_command_for_isolated_cgroup(tmux_cmd)
+    result = subprocess.run(spawn_cmd, capture_output=True, text=True)
     if result.returncode == 0:
         subprocess.run(["tmux", "set-option", "-g", "mouse", "on"])
         if launch_cmd:
