@@ -898,7 +898,26 @@ def _search_seat_history_fts(
         conn.close()
 
 
-def get_seat_usage(ws_dir: Path, operator_id: str, seat_email: str) -> dict[str, Any]:
+def _extract_signed_quota_limit(raw_token: str) -> int | None:
+    """Extract optional signed `ql` (monthly JOSHUA quota limit) from an already-verified gateway JWT."""
+    if not raw_token or "." not in raw_token:
+        return None
+    try:
+        body = raw_token.split(".", 1)[0]
+        payload = json.loads(base64.urlsafe_b64decode(_pad_b64(body)).decode("utf-8"))
+        ql = int(payload.get("ql") or 0)
+        return ql if ql > 0 else None
+    except Exception:
+        return None
+
+
+def get_seat_usage(
+    ws_dir: Path,
+    operator_id: str,
+    seat_email: str,
+    *,
+    signed_quota_limit: int | None = None,
+) -> dict[str, Any]:
     month = _current_billing_month()
     base_limit = _get_monthly_limit()
     conn = _open_conversations_db(ws_dir)
@@ -913,11 +932,12 @@ def get_seat_usage(ws_dir: Path, operator_id: str, seat_email: str) -> dict[str,
         ).fetchone()
         if not row:
             used = 0
-            limit = base_limit
+            limit = max(base_limit, int(signed_quota_limit or 0))
             byok_used = 0
         else:
             used = int(row["query_count"] or 0)
-            limit = base_limit + max(0, int(row["power_pack_extra"] or 0))
+            local_limit = base_limit + max(0, int(row["power_pack_extra"] or 0))
+            limit = max(local_limit, int(signed_quota_limit or 0))
             byok_used = int(row["byok_query_count"] or 0)
         return {
             "operator_id": operator_id,
@@ -941,6 +961,7 @@ def reserve_or_increment_turn(
     tokens_in: int = 0,
     tokens_out: int = 0,
     check_only: bool = False,
+    signed_quota_limit: int | None = None,
 ) -> dict[str, Any]:
     month = _current_billing_month()
     base_limit = _get_monthly_limit()
@@ -966,7 +987,8 @@ def reserve_or_increment_turn(
             (operator_id, seat_email, month),
         ).fetchone()
         used = int(row["query_count"] or 0)
-        limit = base_limit + max(0, int(row["power_pack_extra"] or 0))
+        local_limit = base_limit + max(0, int(row["power_pack_extra"] or 0))
+        limit = max(local_limit, int(signed_quota_limit or 0))
 
         if not is_byok and used >= limit:
             conn.commit()
@@ -1006,7 +1028,12 @@ def reserve_or_increment_turn(
         conn.commit()
     finally:
         conn.close()
-    return get_seat_usage(ws_dir, operator_id, seat_email)
+    return get_seat_usage(
+        ws_dir,
+        operator_id,
+        seat_email,
+        signed_quota_limit=signed_quota_limit,
+    )
 
 
 # ── Read-Only SAFE_MASTER_COLUMNS SQLite Engine ────────────────────────────
@@ -3891,9 +3918,10 @@ async def joshua_bootstrap(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """<50ms zero-tmux subscriber bootstrap returning workspace edition, quota, profile & 5-gen stream."""
-    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    signed_quota_limit = _extract_signed_quota_limit(raw_token)
     pipeline_type = _detect_workspace_pipeline(ws_dir)
-    usage = get_seat_usage(ws_dir, operator_id, seat_email)
+    usage = get_seat_usage(ws_dir, operator_id, seat_email, signed_quota_limit=signed_quota_limit)
     profile = read_rep_profile_data(ws_dir)
     stream_data = _get_stream_payload(ws_dir, operator_id, seat_email, limit_generations=5)
     threads = _list_threads_for_seat(ws_dir, operator_id, seat_email)
@@ -4233,6 +4261,7 @@ async def joshua_chat_turn(
 ):
     """Execute a native zero-tmux JOSHUA analyst turn (SSE streaming or JSON)."""
     seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    signed_quota_limit = _extract_signed_quota_limit(raw_token)
     user_text = (req.message or "").strip()
     if not user_text:
         raise HTTPException(status_code=400, detail="Message cannot be empty")
@@ -4255,13 +4284,14 @@ async def joshua_chat_turn(
         else:
             active_model = req.model
 
-    # Pre-check monthly quota before starting turn (raises 429 cleanly if 250/250 reached without BYOK)
+    # Pre-check monthly quota before starting turn (raises 429 cleanly if cap reached without BYOK)
     reserve_or_increment_turn(
         ws_dir,
         operator_id,
         seat_email,
         is_byok=is_byok,
         check_only=True,
+        signed_quota_limit=signed_quota_limit,
     )
 
     # Single-Stream Baton Relay: always bind turns to the seat's single ACTIVE generation
@@ -4529,6 +4559,7 @@ async def joshua_chat_turn(
             tokens_in=tokens_in,
             tokens_out=tokens_out,
             check_only=False,
+            signed_quota_limit=signed_quota_limit,
         )
 
         asst_msg_id = "msg_" + uuid.uuid4().hex[:16]
