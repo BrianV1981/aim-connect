@@ -197,11 +197,24 @@ export default function LiveTranscriptStage({
     return () => observer.disconnect();
   }, [activeSession, scrollToBottomInstant]);
 
+  const inFlightRef = useRef(false);
+  const abortControllerRef = useRef(null);
+
   const fetchLiveTurns = useCallback(async (isInitial = false, targetSession = activeSession) => {
     if (!targetSession) return;
-    if (isInitial) setLoading(true);
+    if (!isInitial && inFlightRef.current) return;
+    if (isInitial) {
+      abortControllerRef.current?.abort();
+      setLoading(true);
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    abortControllerRef.current = controller;
+    inFlightRef.current = true;
     try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(targetSession)}/live-turns?limit=30`);
+      const res = await fetch(
+        `/api/sessions/${encodeURIComponent(targetSession)}/live-turns?limit=30`,
+        controller ? { signal: controller.signal } : undefined
+      );
       if (res.ok && activeSessionRef.current === targetSession) {
         const data = await res.json();
         const nextTurns = Array.isArray(data.turns) ? data.turns : [];
@@ -220,10 +233,13 @@ export default function LiveTranscriptStage({
         onReconcileOptimisticRef.current?.(targetSession, nextTurns, { rewound });
       }
     } catch {
-      // Keep last known turns on transient failure
+      // Keep last known turns on transient failure or abort
     } finally {
-      if (isInitial && activeSessionRef.current === targetSession) {
-        setLoading(false);
+      if (abortControllerRef.current === controller) {
+        inFlightRef.current = false;
+        if (isInitial && activeSessionRef.current === targetSession) {
+          setLoading(false);
+        }
       }
     }
   }, [activeSession]);
@@ -253,7 +269,12 @@ export default function LiveTranscriptStage({
         fetchLiveTurns(false, activeSession);
       }
     }, 2800);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      inFlightRef.current = false;
+    };
   }, [activeSession, fetchLiveTurns]);
 
   // Gold-standard stick-to-bottom controller (#261, #277, #334):

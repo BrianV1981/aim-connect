@@ -1,3 +1,4 @@
+import copy
 import glob
 import json
 import logging
@@ -5,8 +6,10 @@ import os
 import re
 import sqlite3
 import subprocess
+import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -43,6 +46,76 @@ logger = logging.getLogger("aim-connect")
 
 COLLAPSED_TOOL_RE = re.compile(r"^[●•]\s*([A-Za-z0-9_.-]+)\((.*)\)(?:\s*\(([^)]*)\))?$")
 FTS_SAFE_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
+
+# ---------------------------------------------------------------------------
+# Bounded mtime/size-keyed forensics caches & single-flight history index (#365)
+# ---------------------------------------------------------------------------
+_FORENSICS_CACHE_LOCK = threading.Lock()
+_HISTORY_INDEX_LOCK = threading.Lock()
+_TURN_COUNT_CACHE: OrderedDict[str, tuple[tuple, tuple[int, str]]] = OrderedDict()
+_TELEMETRY_CACHE: OrderedDict[str, tuple[tuple | None, tuple[int, int]]] = OrderedDict()
+_CLAUDE_SUMMARY_CACHE: OrderedDict[str, tuple[tuple | None, dict | None]] = OrderedDict()
+_OPENCODE_DB_CACHE: OrderedDict[tuple[str, str], tuple[tuple, list[dict]]] = OrderedDict()
+_TRANSCRIPT_PARSE_CACHE: OrderedDict[tuple[str, int], tuple[tuple, list[dict]]] = OrderedDict()
+_HISTORY_RECORDS_CACHE: dict[str, object] = {"sig": None, "expires": 0.0, "records": None}
+
+_MAX_FILE_CACHE_ENTRIES = 2048
+_MAX_PARSE_CACHE_ENTRIES = 32
+_MAX_OPENCODE_DB_CACHE_ENTRIES = 64
+
+
+def _file_stat_sig(path: str | None) -> tuple[int, int] | None:
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _sqlite_stat_sig(db_path: str | None) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    if not db_path:
+        return (None, None)
+    return (_file_stat_sig(db_path), _file_stat_sig(f"{db_path}-wal"))
+
+
+def _agy_conv_db_path_for_transcript(transcript_path: str) -> str | None:
+    if not transcript_path:
+        return None
+    norm = os.path.abspath(transcript_path)
+    logs_dir = os.path.dirname(norm)
+    sys_gen_dir = os.path.dirname(logs_dir)
+    cid_dir = os.path.dirname(sys_gen_dir)
+    brain_dir = os.path.dirname(cid_dir)
+    if os.path.basename(logs_dir) != "logs" or os.path.basename(brain_dir) != "brain":
+        return None
+    cid = os.path.basename(cid_dir)
+    if not cid:
+        return None
+    agy_root = os.path.dirname(brain_dir)
+    return os.path.join(agy_root, "conversations", f"{cid}.db")
+
+
+def _lru_put(cache: OrderedDict, key, value, max_entries: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_entries:
+        cache.popitem(last=False)
+
+
+def clear_history_caches() -> None:
+    """Clear all forensics transcript and history index caches (#365)."""
+    with _FORENSICS_CACHE_LOCK:
+        _TURN_COUNT_CACHE.clear()
+        _TELEMETRY_CACHE.clear()
+        _CLAUDE_SUMMARY_CACHE.clear()
+        _OPENCODE_DB_CACHE.clear()
+        _TRANSCRIPT_PARSE_CACHE.clear()
+    with _HISTORY_INDEX_LOCK:
+        _HISTORY_RECORDS_CACHE["sig"] = None
+        _HISTORY_RECORDS_CACHE["expires"] = 0.0
+        _HISTORY_RECORDS_CACHE["records"] = None
 
 
 def _get_forensics_db_path() -> str:
@@ -105,20 +178,8 @@ def _get_agy_active_max_step_index(transcript_path: str) -> int | None:
     rewound rows from `steps`. Returning -1 when `steps` is empty or MAX(idx) when populated
     erases rewound turns immediately—even before the Operator submits a new prompt.
     """
-    if not transcript_path:
-        return None
-    norm = os.path.abspath(transcript_path)
-    # Expected layout: <agy_root>/brain/<cid>/.system_generated/logs/transcript.jsonl
-    logs_dir = os.path.dirname(norm)
-    sys_gen_dir = os.path.dirname(logs_dir)
-    cid_dir = os.path.dirname(sys_gen_dir)
-    brain_dir = os.path.dirname(cid_dir)
-    if os.path.basename(logs_dir) != "logs" or os.path.basename(brain_dir) != "brain":
-        return None
-    cid = os.path.basename(cid_dir)
-    agy_root = os.path.dirname(brain_dir)
-    conv_db = os.path.join(agy_root, "conversations", f"{cid}.db")
-    if not cid or not os.path.isfile(conv_db):
+    conv_db = _agy_conv_db_path_for_transcript(transcript_path)
+    if not conv_db or not os.path.isfile(conv_db):
         return None
     try:
         conn = sqlite3.connect(f"file:{conv_db}?mode=ro", uri=True, timeout=1.5)
@@ -584,7 +645,7 @@ def parse_opencode_db_session(db_path: str, session_id: str, max_turns: int = 80
 
 
 def parse_transcript_source(source_spec: str, max_turns: int = 80) -> list[dict]:
-    """Unified transcript parser supporting JSONL files and OpenCode SQLite URIs (#303)."""
+    """Unified transcript parser supporting JSONL files and OpenCode SQLite URIs (#303, #365)."""
     if not source_spec:
         return []
     if source_spec.startswith(OPENCODE_URI_PREFIX):
@@ -593,7 +654,25 @@ def parse_transcript_source(source_spec: str, max_turns: int = 80) -> list[dict]
             return []
         db_path, session_id = rest.split("#", 1)
         return parse_opencode_db_session(db_path, session_id, max_turns=max_turns)
-    return parse_jsonl_transcript(source_spec, max_turns=max_turns)
+
+    abs_path = os.path.abspath(source_spec)
+    file_sig = _file_stat_sig(abs_path)
+    if file_sig is None:
+        return []
+    full_path = os.path.join(os.path.dirname(abs_path), "transcript_full.jsonl") if os.path.basename(abs_path) == "transcript.jsonl" else None
+    conv_db = _agy_conv_db_path_for_transcript(abs_path)
+    cache_sig = (file_sig, _file_stat_sig(full_path), _sqlite_stat_sig(conv_db))
+    cache_key = (abs_path, int(max_turns))
+    with _FORENSICS_CACHE_LOCK:
+        cached = _TRANSCRIPT_PARSE_CACHE.get(cache_key)
+        if cached and cached[0] == cache_sig:
+            _TRANSCRIPT_PARSE_CACHE.move_to_end(cache_key)
+            return copy.deepcopy(cached[1])
+
+    parsed = parse_jsonl_transcript(source_spec, max_turns=max_turns)
+    with _FORENSICS_CACHE_LOCK:
+        _lru_put(_TRANSCRIPT_PARSE_CACHE, cache_key, (cache_sig, copy.deepcopy(parsed)), _MAX_PARSE_CACHE_ENTRIES)
+    return parsed
 
 
 def parse_scrollback_tool_blocks(scrollback_text: str) -> list[dict]:
@@ -1110,9 +1189,18 @@ def _infer_session_from_vault_file(fpath: str) -> str:
 
 
 def _count_jsonl_user_turns(fpath: str) -> tuple[int, str]:
-    """Return (user_turn_count, first_user_title_fallback) for a JSONL transcript with /rewind rollback (#261, #348)."""
-    if not os.path.isfile(fpath):
+    """Return (user_turn_count, first_user_title_fallback) for a JSONL transcript with /rewind rollback (#261, #348, #365)."""
+    abs_path = os.path.abspath(fpath) if fpath else ""
+    file_sig = _file_stat_sig(abs_path)
+    if file_sig is None:
         return 0, ""
+    conv_db = _agy_conv_db_path_for_transcript(abs_path)
+    cache_sig = (file_sig, _sqlite_stat_sig(conv_db))
+    with _FORENSICS_CACHE_LOCK:
+        cached = _TURN_COUNT_CACHE.get(abs_path)
+        if cached and cached[0] == cache_sig:
+            _TURN_COUNT_CACHE.move_to_end(abs_path)
+            return cached[1]
     user_entries: list[tuple[int | None, str]] = []
     try:
         with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
@@ -1167,7 +1255,105 @@ def _count_jsonl_user_turns(fpath: str) -> tuple[int, str]:
         ]
 
     first_prompt = next((prompt for _, prompt in user_entries if prompt), "")
-    return len(user_entries), first_prompt
+    result = (len(user_entries), first_prompt)
+    with _FORENSICS_CACHE_LOCK:
+        _lru_put(_TURN_COUNT_CACHE, abs_path, (cache_sig, result), _MAX_FILE_CACHE_ENTRIES)
+    return result
+
+
+def _cached_transcript_telemetry(tx_path: str) -> tuple[int, int]:
+    abs_path = os.path.abspath(tx_path) if tx_path else ""
+    sig = _file_stat_sig(abs_path)
+    if sig is None:
+        return 0, 0
+    with _FORENSICS_CACHE_LOCK:
+        cached = _TELEMETRY_CACHE.get(abs_path)
+        if cached and cached[0] == sig:
+            _TELEMETRY_CACHE.move_to_end(abs_path)
+            return cached[1]
+    val = _read_transcript_telemetry(tx_path)
+    with _FORENSICS_CACHE_LOCK:
+        _lru_put(_TELEMETRY_CACHE, abs_path, (sig, val), _MAX_FILE_CACHE_ENTRIES)
+    return val
+
+
+def _parse_claude_session_summary(abs_tx: str) -> dict | None:
+    sig = _file_stat_sig(abs_tx)
+    if sig is None:
+        return None
+    with _FORENSICS_CACHE_LOCK:
+        cached = _CLAUDE_SUMMARY_CACHE.get(abs_tx)
+        if cached and cached[0] == sig:
+            _CLAUDE_SUMMARY_CACHE.move_to_end(abs_tx)
+            return dict(cached[1]) if cached[1] is not None else None
+
+    sess_uuid = os.path.splitext(os.path.basename(abs_tx))[0]
+    raw_cwd = ""
+    approx_ctx = 0
+    turn_cnt = 0
+    first_prompt = ""
+    mtime = sig[0] / 1e9
+
+    try:
+        with open(abs_tx, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_ln in fh:
+                raw_s = raw_ln.strip()
+                if not raw_s:
+                    continue
+                try:
+                    obj = json.loads(raw_s)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("isSidechain") is True:
+                    continue
+                if not raw_cwd and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+                    raw_cwd = obj["cwd"].strip()
+                if isinstance(obj.get("sessionId"), str) and obj["sessionId"].strip():
+                    sess_uuid = obj["sessionId"].strip()
+                msg = obj.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                m_role = str(msg.get("role") or obj.get("type") or "").lower()
+                if m_role == "user" and obj.get("isMeta") is not True:
+                    text_u, _, _, _ = _extract_claude_message_parts(msg.get("content"))
+                    if text_u.strip() and not _is_synthetic_system_user_turn(obj, text_u):
+                        turn_cnt += 1
+                        if not first_prompt:
+                            cleaned = re.sub(r"<[^>]+>", "", text_u).strip()
+                            first_prompt = next(
+                                (ln.strip("#> ") for ln in cleaned.splitlines() if ln.strip()),
+                                "",
+                            )[:96]
+                elif m_role == "assistant":
+                    usage = msg.get("usage")
+                    if isinstance(usage, dict):
+                        cand_tok = (
+                            int(usage.get("input_tokens") or 0)
+                            + int(usage.get("cache_creation_input_tokens") or 0)
+                            + int(usage.get("cache_read_input_tokens") or 0)
+                        )
+                        if cand_tok > 0:
+                            approx_ctx = cand_tok
+    except OSError:
+        return None
+
+    summary = (
+        {
+            "sess_uuid": sess_uuid,
+            "raw_cwd": raw_cwd,
+            "approx_ctx": approx_ctx,
+            "turn_cnt": turn_cnt,
+            "first_prompt": first_prompt,
+            "mtime": mtime,
+        }
+        if turn_cnt > 0
+        else None
+    )
+    with _FORENSICS_CACHE_LOCK:
+        _lru_put(_CLAUDE_SUMMARY_CACHE, abs_tx, (sig, summary), _MAX_FILE_CACHE_ENTRIES)
+    return dict(summary) if summary is not None else None
 
 
 def _scan_claude_session_records(seen_paths: set[str]) -> list[dict]:
@@ -1204,60 +1390,16 @@ def _scan_claude_session_records(seen_paths: set[str]) -> list[dict]:
                 continue
             seen_paths.add(abs_tx)
 
-            sess_uuid = os.path.splitext(os.path.basename(abs_tx))[0]
-            raw_cwd = ""
-            approx_ctx = 0
-            turn_cnt = 0
-            first_prompt = ""
-
-            try:
-                mtime = os.path.getmtime(abs_tx)
-                with open(abs_tx, "r", encoding="utf-8", errors="replace") as fh:
-                    for raw_ln in fh:
-                        raw_s = raw_ln.strip()
-                        if not raw_s:
-                            continue
-                        try:
-                            obj = json.loads(raw_s)
-                        except Exception:
-                            continue
-                        if not isinstance(obj, dict):
-                            continue
-                        if obj.get("isSidechain") is True:
-                            continue
-                        if not raw_cwd and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
-                            raw_cwd = obj["cwd"].strip()
-                        if isinstance(obj.get("sessionId"), str) and obj["sessionId"].strip():
-                            sess_uuid = obj["sessionId"].strip()
-                        msg = obj.get("message")
-                        if not isinstance(msg, dict):
-                            continue
-                        m_role = str(msg.get("role") or obj.get("type") or "").lower()
-                        if m_role == "user" and obj.get("isMeta") is not True:
-                            text_u, _, _, _ = _extract_claude_message_parts(msg.get("content"))
-                            if text_u.strip() and not _is_synthetic_system_user_turn(obj, text_u):
-                                turn_cnt += 1
-                                if not first_prompt:
-                                    cleaned = re.sub(r"<[^>]+>", "", text_u).strip()
-                                    first_prompt = next(
-                                        (ln.strip("#> ") for ln in cleaned.splitlines() if ln.strip()),
-                                        "",
-                                    )[:96]
-                        elif m_role == "assistant":
-                            usage = msg.get("usage")
-                            if isinstance(usage, dict):
-                                cand_tok = (
-                                    int(usage.get("input_tokens") or 0)
-                                    + int(usage.get("cache_creation_input_tokens") or 0)
-                                    + int(usage.get("cache_read_input_tokens") or 0)
-                                )
-                                if cand_tok > 0:
-                                    approx_ctx = cand_tok
-            except OSError:
+            summary = _parse_claude_session_summary(abs_tx)
+            if not summary:
                 continue
 
-            if turn_cnt <= 0:
-                continue
+            sess_uuid = summary["sess_uuid"]
+            raw_cwd = summary["raw_cwd"]
+            approx_ctx = summary["approx_ctx"]
+            turn_cnt = summary["turn_cnt"]
+            first_prompt = summary["first_prompt"]
+            mtime = summary["mtime"]
 
             norm_root = _normalize_workspace_root(raw_cwd) if raw_cwd else ""
             if tenant_session:
@@ -1439,6 +1581,16 @@ def _scan_opencode_session_records() -> list[dict]:
                 oc_dbs.append((os.path.abspath(tenant_db), entry))
 
     for abs_db, tenant_session in oc_dbs:
+        db_sig = _sqlite_stat_sig(abs_db)
+        cache_key = (abs_db, tenant_session or "")
+        with _FORENSICS_CACHE_LOCK:
+            cached_db = _OPENCODE_DB_CACHE.get(cache_key)
+            if cached_db and cached_db[0] == db_sig:
+                _OPENCODE_DB_CACHE.move_to_end(cache_key)
+                records.extend(dict(r) for r in cached_db[1])
+                continue
+
+        db_records: list[dict] = []
         try:
             conn = sqlite3.connect(f"file:{abs_db}?mode=ro", uri=True, timeout=2.0)
             try:
@@ -1455,8 +1607,14 @@ def _scan_opencode_session_records() -> list[dict]:
                     continue
                 sids = [str(r[0]) for r in sess_rows if r[0]]
                 placeholders = ",".join("?" for _ in sids)
-                msg_rows = conn.execute(
-                    f"SELECT session_id, data FROM message WHERE session_id IN ({placeholders})",
+                count_rows = conn.execute(
+                    f"""
+                    SELECT session_id, COUNT(*)
+                    FROM message
+                    WHERE session_id IN ({placeholders})
+                      AND (data LIKE '%"role":"user"%' OR data LIKE '%"role": "user"%')
+                    GROUP BY session_id
+                    """,
                     sids,
                 ).fetchall()
             finally:
@@ -1465,12 +1623,7 @@ def _scan_opencode_session_records() -> list[dict]:
             logger.debug(f"OpenCode DB scan skipped for {abs_db}: {exc}")
             continue
 
-        user_counts: dict[str, int] = {}
-        for sid_val, raw_data in msg_rows:
-            if not raw_data:
-                continue
-            if '"role":"user"' in raw_data or '"role": "user"' in raw_data:
-                user_counts[str(sid_val)] = user_counts.get(str(sid_val), 0) + 1
+        user_counts: dict[str, int] = {str(sid_val): int(cnt or 0) for sid_val, cnt in count_rows if sid_val}
 
         for sid, title, directory, time_created, time_updated, tok_in, tok_cache in sess_rows:
             if not sid:
@@ -1496,7 +1649,7 @@ def _scan_opencode_session_records() -> list[dict]:
             tok_display = _format_tok_short(approx_tok, 200_000) if approx_tok > 0 else "OpenCode DB"
             clean_title = str(title or "").strip() or f"{sess_name} (OpenCode session)"
 
-            records.append(
+            db_records.append(
                 {
                     "id": sid_str,
                     "session": sess_name,
@@ -1514,167 +1667,216 @@ def _scan_opencode_session_records() -> list[dict]:
                     "is_live_process": False,
                 }
             )
+        with _FORENSICS_CACHE_LOCK:
+            _lru_put(_OPENCODE_DB_CACHE, cache_key, (db_sig, db_records), _MAX_OPENCODE_DB_CACHE_ENTRIES)
+        records.extend(dict(r) for r in db_records)
     return records
 
 
-def _collect_project_history_records() -> list[dict]:
-    """Index multi-generation session history across AGY conversation_summaries.db, Grok ~/.grok/sessions, and vault JSONL (#257, #301)."""
-    raw_records: list[dict] = []
-    seen_paths: set[str] = set()
-
+def _history_index_signature() -> tuple:
     agy_base = os.environ.get(
         "AIM_AGY_APP_DATA_DIR",
         os.path.join(HOME_DIR, ".gemini", "antigravity-cli"),
+    ).strip()
+    grok_base = os.environ.get("AIM_GROK_HOME", os.path.join(HOME_DIR, ".grok")).strip()
+    claude_base = os.environ.get("AIM_CLAUDE_HOME", os.path.join(HOME_DIR, ".claude")).strip()
+    oc_base = os.environ.get(
+        "AIM_OPENCODE_DATA_DIR",
+        os.path.join(HOME_DIR, ".local", "share", "opencode"),
+    ).strip()
+    vault_base = os.environ.get("AIM_FORENSICS_DIR", "").strip()
+    return (
+        agy_base,
+        grok_base,
+        claude_base,
+        oc_base,
+        vault_base,
+        str(AGENT_WORKSPACES_DIR),
+        _sqlite_stat_sig(os.path.join(agy_base, "conversation_summaries.db") if agy_base else None),
+        _sqlite_stat_sig(os.path.join(oc_base, "opencode.db") if oc_base else None),
+        _file_stat_sig(os.path.join(grok_base, "active_sessions.json") if grok_base else None),
     )
-    db_path = os.path.join(agy_base, "conversation_summaries.db")
-    if os.path.isfile(db_path):
-        try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+
+
+def _collect_project_history_records() -> list[dict]:
+    """Index multi-generation session history across AGY, Grok, Claude, OpenCode, and vaults with TTL + mtime caching (#257, #301, #365)."""
+    try:
+        ttl_s = max(0.0, float(os.environ.get("AIM_HISTORY_INDEX_CACHE_TTL_S", "5.0")))
+    except (TypeError, ValueError):
+        ttl_s = 5.0
+
+    sig = _history_index_signature()
+    now_m = time.monotonic()
+    with _HISTORY_INDEX_LOCK:
+        cached_recs = _HISTORY_RECORDS_CACHE.get("records")
+        if (
+            ttl_s > 0.0
+            and cached_recs is not None
+            and _HISTORY_RECORDS_CACHE.get("sig") == sig
+            and now_m < float(_HISTORY_RECORDS_CACHE.get("expires") or 0.0)
+        ):
+            return [dict(r) for r in cached_recs]
+
+        raw_records: list[dict] = []
+        seen_paths: set[str] = set()
+
+        agy_base = os.environ.get(
+            "AIM_AGY_APP_DATA_DIR",
+            os.path.join(HOME_DIR, ".gemini", "antigravity-cli"),
+        )
+        db_path = os.path.join(agy_base, "conversation_summaries.db")
+        if os.path.isfile(db_path):
             try:
-                rows = conn.execute(
-                    """
-                    SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status
-                    FROM conversation_summaries
-                    WHERE nesting_depth = 0
-                    ORDER BY last_modified_time DESC
-                    LIMIT 250
-                    """
-                ).fetchall()
-            finally:
-                conn.close()
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status
+                        FROM conversation_summaries
+                        WHERE nesting_depth = 0
+                        ORDER BY last_modified_time DESC
+                        LIMIT 250
+                        """
+                    ).fetchall()
+                finally:
+                    conn.close()
 
-            for cid, title, preview, step_count, last_mod, raw_uris, status_str in rows:
-                if not cid:
+                for cid, title, preview, step_count, last_mod, raw_uris, status_str in rows:
+                    if not cid:
+                        continue
+                    try:
+                        uris = json.loads(raw_uris) if isinstance(raw_uris, str) else []
+                    except Exception:
+                        uris = []
+                    norm_root = ""
+                    if isinstance(uris, list) and uris:
+                        norm_root = _normalize_workspace_root(str(uris[0]))
+                    repo_base = os.path.basename(norm_root) if norm_root else "aim-connect"
+                    sess_name = REVERSE_WORKSPACE_ALIASES.get(repo_base, repo_base) or "aim-connect"
+
+                    tx_path = os.path.join(
+                        agy_base, "brain", str(cid), ".system_generated", "logs", "transcript.jsonl"
+                    )
+                    seen_paths.add(os.path.abspath(tx_path))
+                    tok_in, comp_cnt = _cached_transcript_telemetry(tx_path)
+                    turn_cnt, first_prompt = _count_jsonl_user_turns(tx_path)
+                    if turn_cnt <= 0:
+                        turn_cnt = max(1, int(step_count or 2) // 2)
+
+                    try:
+                        sort_ts = os.path.getmtime(tx_path) if os.path.isfile(tx_path) else 0.0
+                    except OSError:
+                        sort_ts = 0.0
+                    if not sort_ts and last_mod:
+                        sort_ts = 1.0
+
+                    clean_title = (title or preview or first_prompt or f"{sess_name} session").strip()
+                    is_running = "RUNNING" in str(status_str or "").upper()
+                    seal = (
+                        "LIVE WORKSPACE"
+                        if is_running
+                        else ("POST-CLIFF RECOVERY" if comp_cnt > 0 else "BLACKBOX SEALED")
+                    )
+                    when_str = str(last_mod or "")[:19].replace("T", " ") or "Recorded"
+
+                    raw_records.append(
+                        {
+                            "id": str(cid),
+                            "session": sess_name,
+                            "vessel": "AGY",
+                            "title": clean_title,
+                            "turns": turn_cnt,
+                            "tokens": _format_tok_short(tok_in, 1_000_000),
+                            "compaction_count": comp_cnt,
+                            "seal": seal,
+                            "when": "ACTIVE NOW" if is_running else when_str,
+                            "mtime_epoch": sort_ts,
+                            "sort_key": f"{sort_ts:020.6f}" if sort_ts > 1.0 else str(last_mod or ""),
+                            "log_path": tx_path,
+                            "workspace_root": norm_root,
+                            "is_live_process": is_running,
+                        }
+                    )
+            except Exception as exc:
+                logger.debug(f"History DB scan skipped: {exc}")
+
+        # Scan live & persisted Grok CLI, Claude Code, and OpenCode SQLite sessions (#301, #303, #348)
+        raw_records.extend(_scan_grok_session_records(seen_paths))
+        raw_records.extend(_scan_claude_session_records(seen_paths))
+        raw_records.extend(_scan_opencode_session_records())
+
+        # Scan additional vault / forensics JSONL transcripts (Grok, OpenCode, Codex, sealed vaults)
+        vault_dirs = []
+        custom_dir = os.environ.get("AIM_FORENSICS_DIR", "").strip()
+        if custom_dir and os.path.isdir(custom_dir):
+            vault_dirs.append(custom_dir)
+        else:
+            for default_v in (
+                os.path.join(HOME_DIR, ".aim", "vault"),
+                os.path.join(AIM_CONNECT_ROOT, "joshua_os", "vault"),
+            ):
+                if os.path.isdir(default_v):
+                    vault_dirs.append(default_v)
+
+        for vdir in vault_dirs:
+            for fpath in glob.glob(os.path.join(vdir, "**", "*.jsonl"), recursive=True):
+                abs_p = os.path.abspath(fpath)
+                if abs_p in seen_paths or not os.path.isfile(abs_p):
                     continue
+                seen_paths.add(abs_p)
+                vessel = _infer_vessel_from_filename(abs_p)
+                sess_name = _infer_session_from_vault_file(abs_p)
+                turn_cnt, first_prompt = _count_jsonl_user_turns(abs_p)
                 try:
-                    uris = json.loads(raw_uris) if isinstance(raw_uris, str) else []
-                except Exception:
-                    uris = []
-                norm_root = ""
-                if isinstance(uris, list) and uris:
-                    norm_root = _normalize_workspace_root(str(uris[0]))
-                repo_base = os.path.basename(norm_root) if norm_root else "aim-connect"
-                sess_name = REVERSE_WORKSPACE_ALIASES.get(repo_base, repo_base) or "aim-connect"
-
-                tx_path = os.path.join(
-                    agy_base, "brain", str(cid), ".system_generated", "logs", "transcript.jsonl"
-                )
-                seen_paths.add(os.path.abspath(tx_path))
-                tok_in, comp_cnt = _read_transcript_telemetry(tx_path)
-                turn_cnt, first_prompt = _count_jsonl_user_turns(tx_path)
-                if turn_cnt <= 0:
-                    turn_cnt = max(1, int(step_count or 2) // 2)
-
-                try:
-                    sort_ts = os.path.getmtime(tx_path) if os.path.isfile(tx_path) else 0.0
+                    mtime = os.path.getmtime(abs_p)
                 except OSError:
-                    sort_ts = 0.0
-                if not sort_ts and last_mod:
-                    sort_ts = 1.0
-
-                clean_title = (title or preview or first_prompt or f"{sess_name} session").strip()
-                is_running = "RUNNING" in str(status_str or "").upper()
-                seal = (
-                    "LIVE WORKSPACE"
-                    if is_running
-                    else ("POST-CLIFF RECOVERY" if comp_cnt > 0 else "BLACKBOX SEALED")
-                )
-                when_str = str(last_mod or "")[:19].replace("T", " ") or "Recorded"
-
+                    mtime = 0.0
+                rec_id = os.path.splitext(os.path.basename(abs_p))[0]
+                when_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime else "Sealed"
                 raw_records.append(
                     {
-                        "id": str(cid),
+                        "id": rec_id,
                         "session": sess_name,
-                        "vessel": "AGY",
-                        "title": clean_title,
-                        "turns": turn_cnt,
-                        "tokens": _format_tok_short(tok_in, 1_000_000),
-                        "compaction_count": comp_cnt,
-                        "seal": seal,
-                        "when": "ACTIVE NOW" if is_running else when_str,
-                        "mtime_epoch": sort_ts,
-                        "sort_key": f"{sort_ts:020.6f}" if sort_ts > 1.0 else str(last_mod or ""),
-                        "log_path": tx_path,
-                        "workspace_root": norm_root,
-                        "is_live_process": is_running,
+                        "vessel": vessel,
+                        "title": first_prompt or f"{sess_name} ({vessel} Baton Transcript)",
+                        "turns": max(1, turn_cnt),
+                        "tokens": "Sealed JSONL",
+                        "compaction_count": 0,
+                        "seal": "BLACKBOX SEALED",
+                        "when": when_str,
+                        "mtime_epoch": mtime,
+                        "sort_key": f"{mtime:020.6f}",
+                        "log_path": abs_p,
+                        "workspace_root": "",
+                        "is_live_process": False,
                     }
                 )
-        except Exception as exc:
-            logger.debug(f"History DB scan skipped: {exc}")
 
-    # Scan live & persisted Grok CLI, Claude Code, and OpenCode SQLite sessions (#301, #303, #348)
-    raw_records.extend(_scan_grok_session_records(seen_paths))
-    raw_records.extend(_scan_claude_session_records(seen_paths))
-    raw_records.extend(_scan_opencode_session_records())
+        # Group by project/session to assign chronological GEN #01..GEN #NN and is_current
+        by_proj: dict[str, list[dict]] = {}
+        for rec in raw_records:
+            by_proj.setdefault(rec["session"], []).append(rec)
 
-    # Scan additional vault / forensics JSONL transcripts (Grok, OpenCode, Codex, sealed vaults)
-    vault_dirs = []
-    custom_dir = os.environ.get("AIM_FORENSICS_DIR", "").strip()
-    if custom_dir and os.path.isdir(custom_dir):
-        vault_dirs.append(custom_dir)
-    else:
-        for default_v in (
-            os.path.join(HOME_DIR, ".aim", "vault"),
-            os.path.join(AIM_CONNECT_ROOT, "joshua_os", "vault"),
-        ):
-            if os.path.isdir(default_v):
-                vault_dirs.append(default_v)
+        enriched: list[dict] = []
+        for sess_name, items in by_proj.items():
+            # Sort oldest -> newest by true epoch mtime across vessels (#301)
+            items.sort(key=lambda r: (float(r.get("mtime_epoch") or 0.0), r["sort_key"], r["id"]))
+            total_gen = len(items)
+            for idx, item in enumerate(items):
+                gen_num = idx + 1
+                item["gen"] = f"GEN #{gen_num:02d}"
+                item["is_current"] = gen_num == total_gen
+                if item["is_current"] and item["seal"] != "POST-CLIFF RECOVERY":
+                    item["seal"] = "LIVE WORKSPACE"
+                enriched.append(item)
 
-    for vdir in vault_dirs:
-        for fpath in glob.glob(os.path.join(vdir, "**", "*.jsonl"), recursive=True):
-            abs_p = os.path.abspath(fpath)
-            if abs_p in seen_paths or not os.path.isfile(abs_p):
-                continue
-            seen_paths.add(abs_p)
-            vessel = _infer_vessel_from_filename(abs_p)
-            sess_name = _infer_session_from_vault_file(abs_p)
-            turn_cnt, first_prompt = _count_jsonl_user_turns(abs_p)
-            try:
-                mtime = os.path.getmtime(abs_p)
-            except OSError:
-                mtime = 0.0
-            rec_id = os.path.splitext(os.path.basename(abs_p))[0]
-            when_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime else "Sealed"
-            raw_records.append(
-                {
-                    "id": rec_id,
-                    "session": sess_name,
-                    "vessel": vessel,
-                    "title": first_prompt or f"{sess_name} ({vessel} Baton Transcript)",
-                    "turns": max(1, turn_cnt),
-                    "tokens": "Sealed JSONL",
-                    "compaction_count": 0,
-                    "seal": "BLACKBOX SEALED",
-                    "when": when_str,
-                    "mtime_epoch": mtime,
-                    "sort_key": f"{mtime:020.6f}",
-                    "log_path": abs_p,
-                    "workspace_root": "",
-                    "is_live_process": False,
-                }
-            )
-
-    # Group by project/session to assign chronological GEN #01..GEN #NN and is_current
-    by_proj: dict[str, list[dict]] = {}
-    for rec in raw_records:
-        by_proj.setdefault(rec["session"], []).append(rec)
-
-    enriched: list[dict] = []
-    for sess_name, items in by_proj.items():
-        # Sort oldest -> newest by true epoch mtime across vessels (#301)
-        items.sort(key=lambda r: (float(r.get("mtime_epoch") or 0.0), r["sort_key"], r["id"]))
-        total_gen = len(items)
-        for idx, item in enumerate(items):
-            gen_num = idx + 1
-            item["gen"] = f"GEN #{gen_num:02d}"
-            item["is_current"] = gen_num == total_gen
-            if item["is_current"] and item["seal"] != "POST-CLIFF RECOVERY":
-                item["seal"] = "LIVE WORKSPACE"
-            enriched.append(item)
-
-    # Return newest-first within any list
-    enriched.sort(key=lambda r: (float(r.get("mtime_epoch") or 0.0), r["sort_key"], r["gen"]), reverse=True)
-    return enriched
+        # Return newest-first within any list
+        enriched.sort(key=lambda r: (float(r.get("mtime_epoch") or 0.0), r["sort_key"], r["gen"]), reverse=True)
+        if ttl_s > 0.0:
+            _HISTORY_RECORDS_CACHE["sig"] = sig
+            _HISTORY_RECORDS_CACHE["expires"] = time.monotonic() + ttl_s
+            _HISTORY_RECORDS_CACHE["records"] = enriched
+        return [dict(r) for r in enriched]
 
 
 @router.get("/api/sessions/history", dependencies=[Depends(verify_token), Depends(require_admin)])
