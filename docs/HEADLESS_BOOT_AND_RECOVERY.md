@@ -9,16 +9,17 @@ This guide explains how **AIM-Connect** stays reachable across unattended reboot
 AIM-Connect separates its **control plane** from the **`tmux` workload multiplexer**:
 
 1. **Stage 1 — OS-Supervised Control Plane (`systemd --user`, outside `tmux`):**
-   - `aim-connect.service` runs `./startup.sh --foreground` (`:8000`) with `Restart=always`, `RestartSec=2`, and `OOMPolicy=continue`.
+   - `aim-connect.service` runs `./startup.sh --foreground` (`:8000`) with `Restart=always`, `RestartSec=2`, `KillMode=process`, and `OOMPolicy=continue`, while initial `tmux` server bootstraps launch inside a detached `systemd-run --user --scope` (`#362`). Restarting `aim-connect.service` therefore signals only Uvicorn and never kills live `tmux` sessions.
    - `aim-mcp.service` (optional, `:8001`) and `aim-cloudflared.service` (optional Cloudflare tunnel) run as sibling supervised services.
    - Because `:8000` and `cloudflared` do **not** live inside `tmux`, a `tmux` crash or `tmux kill-server` never takes down the AIM-Connect web UI.
    - On non-`systemd` hosts (macOS, containers, minimal WSL), `./startup.sh` automatically falls back to the `aim-connect-workspace` `tmux` session.
 
 2. **Stage 2 — Safe Boot Selective Session Restore (`auto_restore_on_boot: false` default):**
-   - After a reboot, AIM-Connect comes online in ~3 seconds (~150 MB RAM) **without** immediately spawning 15+ heavy AI CLI sessions at once.
+   - After a reboot, AIM-Connect comes online in ~3 seconds (~150 MB RAM) **without** immediately spawning 15+ heavy AI CLI sessions at once (and stale browser tabs reconnecting to `/ws` receive a clean `4004` `session_missing` signal instead of spawning blank ghost sessions).
    - When you sign in to the web UI, the Home screen displays the **Safe Boot Recovery Card**:
      - **RESTORE ALL (`N`):** Reopens every saved session and resumes each AI agent's exact conversation (`#313` per-pane manifest).
      - **SELECT SESSIONS...:** Lets you uncheck a specific session that triggered an out-of-memory spike or crash before restoring the rest.
+   - Every `tmux-resurrect` restore runs outside synchronous `tmux run-shell` under a bounded process-group `timeout -k 5` (`AIM_RESURRECT_RESTORE_TIMEOUT_S`, default `45` seconds) with an unconditional `EXIT` trap so a stalled pane or `tmux_spinner.sh` status bar always reaps and resets cleanly (`#364`).
    - If you prefer unattended full restore on boot, enable **Auto-Restore After Restart** in **Settings → TMUX & BOOT**.
 
 ---

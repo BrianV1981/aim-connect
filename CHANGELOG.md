@@ -2,6 +2,14 @@
 
 All notable changes to AIM-Connect are documented in this file.
 
+## [v2.0.2] - 2026-12-10
+- Feature: Running `tmux` session rename via admin `PATCH /api/sessions/{session_name}` (migrating `recent_sessions`, `pane_sessions`, and Co-Pilot Browser `leases.json`) paired with the Fleet Sidebar `⋮` (**Rename** / **Delete**) action menu and zero-drop WebSocket session transition (Closes #363, #367)
+- Feature: Mode B `/api/joshua/*` gateway JWT metering now honors signed `ql` monthly query-limit claims (#611) and widens the `AGENTS.md` system-prompt slice to `16,000` characters for full MCP tool catalogs (Closes #366)
+- Performance: `CHAT VIEW` (`GET /api/sessions/{name}/live-turns`) stat/mtime-keyed LRU transcript & history index caching, SQL `COUNT(*) GROUP BY session_id` OpenCode turn counts (`1,470 ms -> <65 ms`), and `LiveTranscriptStage` `AbortController` + in-flight overlap polling guard (Closes #365)
+- Fix: Preserved consecutive `Antigravity` (`AGY`) `PLANNER_RESPONSE` replies across async background-task wakeups in `CHAT VIEW` and History Vault via `_merge_consecutive_assistant_text()` (Closes #360)
+- Fix: Enforced `KillMode=process` on `aim-connect.service` & `aim-connect-boot.service`, isolated initial `tmux` server bootstrap inside `systemd-run --user --scope`, and emitted `/ws` `session_missing` (`4004`) instead of spawning ghost `backend/` sessions on stale browser reconnects (Closes #362)
+- Fix: Executed `tmux-resurrect` `restore.sh` outside synchronous `tmux run-shell` under a bounded `AIM_RESURRECT_RESTORE_TIMEOUT_S` (`45s` default) process-group `timeout -k 5` with an unconditional `EXIT` trap so hung restores or `tmux_spinner.sh` status bars always reap and reset cleanly (Closes #364)
+
 ## [v2.0.1] - 2026-12-01
 - Security: Hardened trusted-proxy client IP resolution (`CF-Connecting-IP` / `X-Forwarded-Proto`), `/ws` & `/ws/browser` `Origin` + TLS + `ALLOWED_IPS` gates, server-bound WebAuthn Passkeys (`60s` nonce TTL + atomic challenge consumption), multi-slot TOTP replay protection, and multi-user session prefix RBAC across REST & WebSockets (Closes #349, #350, #354, #358)
 - Security: Upgraded optional WebSocket E2EE to salted `PBKDF2-HMAC-SHA256` (`AIM2` header with `v1` backwards compatibility), hardened Mode B `bwrap` sandboxes (argv-only `tmux` spawn, `--tmpfs /tmp`, read-only CLI binds, unlinked `0600` seat secret injection, `AIM_ADMIN_CLI_EMAILS` allowlist), and routed `GET /api/v1/leads` through metered `SQLITE_SELECT` CTE-safe authorizer (Closes #347, #352, #353, #355)

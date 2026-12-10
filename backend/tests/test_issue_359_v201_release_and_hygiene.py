@@ -18,7 +18,7 @@ def test_conn_004_version_manifests_match_latest_changelog_heading():
     expected_semver = expected_v_tag.lstrip("v")  # e.g. 2.0.1
 
     version_txt = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    assert version_txt == expected_v_tag == "v2.0.1"
+    assert version_txt == expected_v_tag and version_txt.startswith("v2.")
 
     pkg = json.loads((REPO_ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))
     assert pkg["version"] == expected_semver

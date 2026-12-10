@@ -2,7 +2,7 @@
 
 > **MANDATE:** Read this architectural reference before modifying backend routes, WebSocket handlers, or frontend state managers. AIM-Connect bridges a Python FastAPI control plane, a React 19 + Vite SPA (`xterm.js` + locally bundled `monaco-editor`), system `tmux` / PTY processes, Chrome DevTools Protocol (`:9222`), and optional Bubblewrap (`bwrap`) sandboxes.
 
-> **Last Updated:** 2026-12-01 (`v2.0.1` — Post-6-Wave EGM Remediation `#345`–`#358`)
+> **Last Updated:** 2026-12-10 (`v2.0.2` — Post-`#360`/`#362`–`#367` Release & Documentation Sync)
 
 ---
 
@@ -29,17 +29,17 @@ backend/
 ├── feature_flags.py             AIM_ENABLE_HOSTED_MODULES gate separating Mode A from Mode B
 ├── harness_registry.py          Single source of truth classifying claude, codex, opencode, grok, and agy
 ├── harness_transcript.py        Transcript normalization helpers for multi-harness JSONL streams
-├── ws_handler.py                WebSocket /ws bridge (Plane A admin PTY + Mode B shell-free bwrap argv spawn)
+├── ws_handler.py                WebSocket /ws bridge (Plane A admin PTY, 4004 session_missing guard, & Mode B shell-free bwrap argv spawn)
 ├── e2ee.py                      Salted PBKDF2-HMAC-SHA256 (AIM2) + legacy SHA-256 AES-256-GCM framing
 ├── routes_auth.py               POST /api/auth (3FA + multi-slot TOTP replay cache), /api/logout, /api/health
 ├── routes_webauthn.py           FIDO2 Passkey registration & login with server-origin + peer allowlist checks
 ├── webauthn_manager.py          0600 webauthn.json storage & 60s-TTL atomic nonce challenge consumption
 ├── node_identity.py             Server badge metadata, AIM_PEER_SERVERS parsing, & PWA scope_extensions
-├── routes_sessions.py           Tmux fleet telemetry, session CRUD, Cold-Boot restore, E2EE toggle, Neural TTS
-├── pane_sessions.py             Exact per-pane CLI conversation manifest for Cold-Boot Selective Restore
+├── routes_sessions.py           Tmux fleet telemetry, session CRUD + PATCH /api/sessions/{name} rename, Cold-Boot restore, E2EE toggle, Neural TTS
+├── pane_sessions.py             Exact per-pane CLI conversation manifest (with rename migration) for Cold-Boot Selective Restore
 ├── recent_sessions.py           MRU session tracker persisted in AIM_AUTH_DIR
-├── tmux_workspace_manager.py    tmux-resurrect snapshot parser, Empty-Save Guardrail, & selective restore
-├── routes_forensics.py          Live CHAT VIEW tailing (Claude/Codex/OpenCode/Grok/AGY), History Vault, FTS5 DB
+├── tmux_workspace_manager.py    tmux-resurrect snapshot parser, Empty-Save Guardrail, systemd-run cgroup scope, & timeout-guarded restore
+├── routes_forensics.py          Live CHAT VIEW tailing (stat/mtime LRU cache, multi-reply merge, OpenCode SQL COUNT(*)), History Vault, FTS5 DB
 ├── routes_browser.py            Co-Pilot Browser V2 CDP (:9222) proxy, /ws/browser screencast, tab leases, maps
 ├── routes_files.py              Symlink-safe File Explorer CRUD, Git diffs, .env/AUTH_STATE_DIR deny guards
 ├── dashboard_jwt.py             Shared HMAC-SHA256 gateway JWT verifier (purpose, expiry, placeholder reject)
@@ -47,7 +47,7 @@ backend/
 ├── routes_agents.py             Mode B workspace setup, Grok OAuth, sandboxed /history HTML, symlink-safe /download
 ├── routes_fleet.py              Mode B JWT-authenticated subscriber session list/kill
 ├── routes_api.py                Mode B metered GET /api/v1/leads routed through SAFE_MASTER_COLUMNS & mute CTE
-├── routes_joshua_analyst.py     Mode B Territory Analyst SSE loop, SQLITE_SELECT authorizer, & IP-pinned web_recon
+├── routes_joshua_analyst.py     Mode B Territory Analyst SSE loop (16,000-char AGENTS.md slice, signed ql quota claim), SQLITE_SELECT authorizer, & IP-pinned web_recon
 ├── tickets_bridge.py            Mode B PostgREST exact-match support ticket helper
 ├── opencode_providers.py        Mode B OpenCode provider config writer (pure JSON, zero shell interpolation)
 ├── opencode_skills.py           Mode B read-only skill mount builder for OpenCode sandboxes
@@ -79,7 +79,9 @@ AIM-Connect supports two process topologies:
 
 ### A. Supervised `systemd --user` Control Plane (Recommended on Linux / WSL2)
 Installed via `./scripts/install-headless-boot.sh --install --configure-tmux`:
-- `aim-connect.service` runs `./startup.sh --foreground` (`:8000`) outside `tmux` (`Restart=always`), so `tmux` restarts never drop the web UI.
+- `aim-connect.service` runs `./startup.sh --foreground` (`:8000`) outside `tmux` (`Restart=always`, `KillMode=process`, `OOMPolicy=continue`), and new `tmux` server bootstraps run inside `systemd-run --user --scope` (`#362`) so recycling `:8000` never terminates the `tmux` server or running agent sessions.
+- Stale browser reconnects to a non-existent admin session on `/ws` emit a structured `session_missing` control frame and close with `4004` rather than implicitly spawning a new `tmux` session inside `backend/` (`#362`).
+- Workspace restores execute `tmux-resurrect/scripts/restore.sh` outside synchronous `tmux run-shell` under a process-group `timeout -k 5` (`AIM_RESURRECT_RESTORE_TIMEOUT_S`, default `45s`) with an unconditional `EXIT` trap so stalled `send-keys` or `tmux_spinner.sh` status bars always reap and reset cleanly (`#364`).
 - Optional `aim-mcp.service` (`:8001`) and `aim-cloudflared.service` run alongside it.
 
 ### B. Fallback Tmux Topology (`aim-connect-workspace`)
@@ -131,6 +133,7 @@ See [`.env.example`](../.env.example) for the complete annotated template:
 | `AIM_GATEWAY_SIGNING_SECRET` | — | Mode B 64-char hex HMAC secret (placeholder values rejected) |
 | `AIM_ADMIN_CLI_EMAILS` | `""` (deny all) | Mode B email allowlist permitted to spawn `admin-cli` |
 | `AIM_SMTP_HOST` / `PORT` / `USER` / `PASS` | — | Mode B host-only loopback SMTP relay credentials |
+| `AIM_RESURRECT_RESTORE_TIMEOUT_S` | `45` | Max seconds before process-group `timeout -k 5` reaps a stalled `tmux-resurrect` restore |
 
 ---
 

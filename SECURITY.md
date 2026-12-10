@@ -5,7 +5,7 @@
 | Version | Supported |
 | :--- | :--- |
 | `2.0.x` (`master`) | ✅ Supported |
-| `< 2.0.0` | ❌ Upgrade to `v2.0.1+` |
+| `< 2.0.0` | ❌ Upgrade to `v2.0.2+` |
 
 ## Reporting a Vulnerability
 

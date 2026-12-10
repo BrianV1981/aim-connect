@@ -75,7 +75,7 @@ Ensure the core host packages are installed before running `./scripts/quickstart
 
 ## 🚀 Core Capabilities
 
-*   **Multi-Session AI Fleet Cockpit (`Fleet Sidebar`):** Monitor concurrent `Claude Code`, `Codex`, `OpenCode`, `Grok`, `Antigravity`, and plain `tmux` sessions with live state detection (`THINKING`, `✋ Waiting` chimes, `ERROR`, `IDLE`), `RECENT` MRU filtering, context-window meters, and `Cmd+K` instant search.
+*   **Multi-Session AI Fleet Cockpit (`Fleet Sidebar`):** Monitor concurrent `Claude Code`, `Codex`, `OpenCode`, `Grok`, `Antigravity`, and plain `tmux` sessions with live state detection (`THINKING`, `✋ Waiting` chimes, `ERROR`, `IDLE`), inline `⋮` session rename/delete actions, `RECENT` MRU filtering, context-window meters, and `Cmd+K` instant search.
 *   **Cold-Boot Safe Mode & Exact Conversation Restore:** Snapshot your `tmux` layout (protected by an Empty-Save Guardrail). On restore, every pane resumes its own saved conversation ID—even when two agents run in the same folder—paired with reversible WSL2 Always-On keepalive (`./scripts/wsl-keepalive.sh on | off | status`).
 *   **Co-Pilot Browser V2 (`CDP :9222`):** Stream isolated subagent Chrome tabs inside a resizable split pane with zero focus theft, `<5ms` zero-VLM self-healing site maps, `🎯` Pick Element + console/network error injection to chat, favorites folders (`OPEN ALL`), file uploads, and clean Google 2FA sign-in handoff.
 *   **Split-Pane Monaco IDE & Git Diff:** Browse files, read project docs in 1-tab reader mode, preview audio/video/images inline, edit code safely offline or over Tailscale, and inspect working-tree Git diffs side-by-side with your terminal.
@@ -163,7 +163,7 @@ Out of the box, `./startup.sh` listens locally on `http://localhost:8000`. Pick 
 
 ## 📖 How to Use the UI
 
-*   **Fleet Sidebar, Repo Launcher & Workspace Save/Restore:** Open the **Fleet Sidebar** to switch `tmux` sessions, filter by `THINKING` / `NEW` / `RECENT`, launch local Git repositories via **`REPOS`**, resume an agent in an idle shell via **`RESUME`**, or save and selectively restore workspaces via **`SAVE` / `RESTORE`**.
+*   **Fleet Sidebar, Repo Launcher & Workspace Save/Restore:** Open the **Fleet Sidebar** to switch `tmux` sessions, rename or terminate a running session via its `⋮` menu, filter by `THINKING` / `NEW` / `RECENT`, launch local Git repositories via **`REPOS`**, resume an agent in an idle shell via **`RESUME`**, or save and selectively restore workspaces via **`SAVE` / `RESTORE`**.
 *   **`CHAT VIEW` vs. `RAW TERM`:** Agent sessions default to **`CHAT VIEW`** with formatted Markdown, tool pills, inline permission-gate buttons, and smart stick-to-bottom autoscroll (scroll up anytime to pause; tap `↓` to jump back). Click **`CHAT VIEW`** in the subbar to switch to interactive **`RAW TERM`** (`xterm.js`), where scrolling up into `tmux copy-mode` surfaces a 1-tap `↓` button to exit scrollback cleanly.
 *   **`Cmd+K` Command Palette & Token Grabber:** Press `Cmd+K` (`Ctrl+K`) to jump across sessions, run macros, switch servers, or open **GRAB** to copy URLs (secrets redacted), file paths, IPs, and git SHAs from scrollback.
 *   **Split-Pane Files, Docs & Git Diff:** Tap `FILES` to browse your repo side-by-side with your chat/terminal, read Markdown docs in `1-TAB` mode, preview media, edit in Monaco, or inspect side-by-side Git diffs.
@@ -194,7 +194,7 @@ cd ../frontend
 npm ci && npm test && npm run lint && npm run build:demo
 ```
 
-**550+ automated tests (170+ core backend/security assertions + Mode B sandbox, Claude/Codex/OpenCode/Grok/AGY parity, restore, browser, frontend unit, and shareability contracts)** run locally and on GitHub Actions CI on every push and pull request.
+**560+ automated tests (170+ core backend/security assertions + Mode B sandbox, Claude/Codex/OpenCode/Grok/AGY parity, restore, browser, frontend unit, and shareability contracts)** run locally and on GitHub Actions CI on every push and pull request.
 
 ---
 
