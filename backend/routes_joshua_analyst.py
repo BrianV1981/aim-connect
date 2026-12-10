@@ -3347,7 +3347,7 @@ def _build_joshua_system_prompt(
     pipeline_type = _detect_workspace_pipeline(ws_dir)
     agents_md_path = ws_dir / "AGENTS.md"
     if agents_md_path.is_file():
-        persona = agents_md_path.read_text(encoding="utf-8", errors="ignore")[:7000]
+        persona = agents_md_path.read_text(encoding="utf-8", errors="ignore")[:16000]
     else:
         persona = (
             f"# J.O.S.H.U.A. ({pipeline_type.title()} Territory Analyst)\n"
