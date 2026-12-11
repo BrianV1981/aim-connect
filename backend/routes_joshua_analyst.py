@@ -1378,6 +1378,46 @@ def write_minimal_xlsx(out_path: Path, columns: list[str], rows: list[dict[str, 
         zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
 
 
+FORBIDDEN_EXPORT_COLUMN_NAMES = frozenset(
+    {
+        "operator_id",
+        "parent_operator_id",
+        "contract_name",
+        "muted",
+        "mute_reason",
+        "canonical_address",
+        "rowid",
+        "_rowid_",
+        "oid",
+        "password",
+        "secret",
+        "token",
+        "api_key",
+        "private_key",
+        "raw_json",
+        "raw_payload",
+    }
+)
+
+
+def _is_allowed_export_column(col_name: str, allowed_db_cols: set[str]) -> bool:
+    clean = str(col_name or "").strip()
+    if not clean or len(clean) > 80 or any(ord(ch) < 32 for ch in clean):
+        return False
+    norm = re.sub(r"[^a-z0-9]+", "_", clean.lower()).strip("_")
+    if not norm:
+        return False
+    if clean.lower() in FORBIDDEN_EXPORT_COLUMN_NAMES or norm in FORBIDDEN_EXPORT_COLUMN_NAMES:
+        return False
+    if norm.startswith(("internal_", "secret_", "raw_")) or norm.endswith(
+        ("_secret", "_token", "_password", "_api_key")
+    ):
+        return False
+    if clean.lower() in allowed_db_cols or norm in allowed_db_cols:
+        return True
+    return True
+
+
 def _export_rows_to_workspace(
     ws_dir: Path,
     operator_id: str,
@@ -1395,7 +1435,7 @@ def _export_rows_to_workspace(
     full_path = _secure_ws_path(ws_dir, rel_path)
     full_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Scrub any accidental internal column names
+    # Scrub internal/sensitive DB fields while preserving custom human-readable call-sheet headers (#368)
     allowed_export_cols = (
         SAFE_MASTER_COLUMNS_SET
         | SAFE_WATER_ORG_COLUMNS_SET
@@ -1410,10 +1450,11 @@ def _export_rows_to_workspace(
             continue
         cr: dict[str, Any] = {}
         for k, v in r.items():
-            if k.lower() in allowed_export_cols:
-                cr[k] = v
-                if k not in ordered_cols:
-                    ordered_cols.append(k)
+            clean_key = str(k).strip()
+            if _is_allowed_export_column(clean_key, allowed_export_cols):
+                cr[clean_key] = v
+                if clean_key not in ordered_cols:
+                    ordered_cols.append(clean_key)
         if cr:
             cleaned_rows.append(cr)
 
@@ -1434,6 +1475,8 @@ def _export_rows_to_workspace(
         f"?filepath={urllib.parse.quote(rel_path)}"
         f"&token={urllib.parse.quote(raw_token)}"
     )
+    public_base = (os.environ.get("AIM_PUBLIC_URL") or "").strip().rstrip("/")
+    download_url = f"{public_base}{download_path}" if public_base else download_path
     return {
         "filename": full_path.name,
         "relative_path": rel_path,
@@ -1441,8 +1484,69 @@ def _export_rows_to_workspace(
         "row_count": len(cleaned_rows),
         "columns": ordered_cols,
         "download_path": download_path,
+        "download_url": download_url,
         "file_uri": f"file://{rel_path}",
     }
+
+
+def _archive_sent_email_report(
+    ws_dir: Path,
+    *,
+    to_email: str,
+    from_addr: str,
+    subject: str,
+    md_body: str,
+    html_body: str,
+    message_id: str,
+    attachment_name: str = "",
+) -> dict[str, Any]:
+    """Persist exact .md, .html, and .json audit receipts under `sent_reports/` inside the workspace (#368)."""
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    ts = now_utc.strftime("%Y%m%d_%H%M%S_%f")
+    safe_subj = re.sub(r"[^a-zA-Z0-9_-]+", "_", (subject or "report").strip()).strip("_")[:48] or "report"
+    stem = f"{ts}_{safe_subj}"
+
+    rel_md = f"sent_reports/{stem}.md"
+    rel_html = f"sent_reports/{stem}.html"
+    rel_json = f"sent_reports/{stem}.json"
+
+    md_path = _secure_ws_path(ws_dir, rel_md)
+    html_path = _secure_ws_path(ws_dir, rel_html)
+    json_path = _secure_ws_path(ws_dir, rel_json)
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+
+    md_doc = (
+        "---\n"
+        f"to: {to_email}\n"
+        f"from: {from_addr}\n"
+        f"subject: {json.dumps(subject)}\n"
+        f"sent_at_utc: {now_utc.isoformat()}\n"
+        f"message_id: {message_id}\n"
+        f"attachment: {attachment_name}\n"
+        "---\n\n"
+        f"{md_body}\n"
+    )
+    html_doc = (
+        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">"
+        f"<title>{html.escape(subject)}</title></head><body>\n"
+        f"{html_body}\n</body></html>\n"
+    )
+    receipt = {
+        "to": to_email,
+        "from": from_addr,
+        "subject": subject,
+        "sent_at_utc": now_utc.isoformat(),
+        "sent_epoch": now_utc.timestamp(),
+        "message_id": message_id,
+        "attachment": attachment_name,
+        "md_path": rel_md,
+        "html_path": rel_html,
+        "html_bytes": len(html_doc.encode("utf-8")),
+    }
+    md_path.write_text(md_doc, encoding="utf-8")
+    html_path.write_text(html_doc, encoding="utf-8")
+    json_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    return receipt
 
 
 # ── Rep Profile & Sandbox Memory Helpers ───────────────────────────────────
@@ -2926,7 +3030,19 @@ async def dispatch_joshua_tool(
                 "columns": export_meta["columns"][:12],
                 "rows": rows_in[:50],
             }
-        return json.dumps({"ok": True, **export_meta}), ui_meta
+        return (
+            json.dumps(
+                {
+                    "ok": True,
+                    **export_meta,
+                    "markdown_link_instruction": (
+                        f"Use {export_meta['download_url']} (or {export_meta['file_uri']}) verbatim "
+                        "for any markdown download link — never invent another subdomain."
+                    ),
+                }
+            ),
+            ui_meta,
+        )
 
     if tool_name == "generate_google_maps_links":
         explicit_leads = args.get("leads") if isinstance(args.get("leads"), list) else []
@@ -3075,9 +3191,10 @@ async def dispatch_joshua_tool(
         parsed_from = parseaddr(from_addr)[1] or smtp_cfg["LEADDEED_SMTP_USER"]
         msg_domain = parsed_from.rsplit("@", 1)[-1].strip() if "@" in parsed_from else None
 
+        rendered_html = _markdown_to_email_html(md_body)
         alt_part = MIMEMultipart("alternative")
         alt_part.attach(MIMEText(md_body, "plain", "utf-8"))
-        alt_part.attach(MIMEText(_markdown_to_email_html(md_body), "html", "utf-8"))
+        alt_part.attach(MIMEText(rendered_html, "html", "utf-8"))
 
         raw_att = str(args.get("attachment_path") or "").strip()
         attached_name = ""
@@ -3113,9 +3230,33 @@ async def dispatch_joshua_tool(
 
         try:
             await asyncio.to_thread(_send_sandbox_relay_mime, msg, seat_email, smtp_cfg)
-            return json.dumps({"ok": True, "to": seat_email, "subject": subject, "attachment": attached_name}), {
+            archived_receipt: dict[str, Any] = {}
+            try:
+                archived_receipt = await asyncio.to_thread(
+                    _archive_sent_email_report,
+                    ws_dir,
+                    to_email=seat_email,
+                    from_addr=from_addr,
+                    subject=subject,
+                    md_body=md_body,
+                    html_body=rendered_html,
+                    message_id=str(msg["Message-ID"] or ""),
+                    attachment_name=attached_name,
+                )
+            except Exception as arch_exc:
+                logger.warning("JOSHUA sent_reports archive warning for %s: %s", seat_email, arch_exc)
+            return json.dumps(
+                {
+                    "ok": True,
+                    "to": seat_email,
+                    "subject": subject,
+                    "attachment": attached_name,
+                    "archived_report": archived_receipt,
+                }
+            ), {
                 "tool": tool_name,
                 "summary": f"Emailed report to {seat_email}" + (f" ({attached_name})" if attached_name else ""),
+                **({"archived_report": archived_receipt} if archived_receipt else {}),
             }
         except Exception as exc:
             logger.error("JOSHUA email_lead_report failed for %s: %s", seat_email, exc)
@@ -3385,6 +3526,7 @@ def _build_joshua_system_prompt(
         f"- Authenticated Subscriber Email: `{seat_email}` (Workspace ID: `{operator_id}`, Edition: `{pipeline_type}`, Active Generation: `GEN #{gen_number}`).\n"
         "- Use your native function-calling tools (`search_leads`, `query_leads_sql`, `get_daily_dossier`, `describe_workspace_data`, `read_rep_profile`, `save_rep_profile`, `search_memory_wiki`, `search_conversation_history`, `update_memory_wiki`, `prepare_baton_handoff`, `web_recon`, `generate_google_maps_links`, `export_lead_table`, `email_lead_report`, `create_ticket`, `list_tickets`, `get_ticket`, `reply_ticket`, `edit_ticket_comment`, `close_ticket`) directly instead of writing shell commands or XML tags.\n"
         "- Google Maps Links: `search_leads`, `query_leads_sql`, and `generate_google_maps_links` return `google_maps_url` (and `multi_stop_route_url` for field driving routes). Whenever presenting physical addresses in Markdown tables or emailed reports, include clickable `[📍 Map](<google_maps_url>)` links.\n"
+        "- Spreadsheet Download Links & Lease Radar: When sharing a file link from `export_lead_table`, always use the returned `download_url` (or `file_uri`) verbatim — never invent or guess another subdomain. When asked for commercial lease signals, query `priority_class LIKE '%LEASE_SIGNED%'`, `recently_removed = '1'`, and unit-level active listing crossovers.\n"
         "- Context Window Policy (`1,000,000` tokens): At **30% (`300k` tokens)** a graceful next-turn handoff warning arms (`prepare_baton_handoff`), and **50% (`500k` tokens)** is the hard cliff. Whenever the user references an earlier topic not in your active turns (or asks for generation token/char sizes), call `search_conversation_history` (which includes `generation_telemetry`) to recall prior generations with zero amnesia.\n"
         "- Full Public-Record & Schema Transparency (#586): You have direct read-only access to all public-record module provenance, match flags (`dbpr_match`, `abt_match`, `recent_permit`, `sunbiz_fic_match`, `corp_match`, `ucc_match`, `active_on_loopnet`, `recently_removed`, `news_match`), permit fields (`permits_permit_number`, `permits_type`, `permits_description`, `permits_est_cost`, `permits_contractor`, `issue_date`), license/filing IDs, `priority_class`, `source_provenance`, and `signal_date_*` columns in `master_leads`. Share exact public-record module names, permit/license numbers, and SQL column names openly whenever helpful; never expose server API keys or credentials.\n"
         "- Whenever the user tells you what they sell, their company name, target counties/ZIPs, or pitch rules, call `save_rep_profile` (and `update_memory_wiki` for detailed notes) so you remember across every future generation.\n"
