@@ -1203,9 +1203,9 @@ function App() {
   const fetchSessionsNowRef = useRef(null);
 
   const scheduleFastFleetRefresh = useCallback(() => {
-    [450, 2150].forEach((ms) => {
+    [180, 550, 2150].forEach((ms) => {
       setTimeout(() => {
-        fetchSessionsNowRef.current?.();
+        fetchSessionsNowRef.current?.(true);
       }, ms);
     });
   }, []);
@@ -1268,9 +1268,9 @@ function App() {
   // Fetch tmux sessions + fleet telemetry (#209)
   useEffect(() => {
     if (!isAuthenticated) return;
-    const fetchSessions = async () => {
+    const fetchSessions = async (forceFresh = false) => {
       try {
-        const res = await fetch('/api/sessions');
+        const res = await fetch(forceFresh === true ? '/api/sessions?fresh=1' : '/api/sessions');
         const data = await res.json();
         reconcileServerBuildId(data.build_id || res.headers?.get?.('x-aim-build'), 'poll');
         if (Array.isArray(data.sessions)) {
@@ -3944,6 +3944,7 @@ function App() {
                       onDownloadAttachment={downloadShotFile}
                       onSpeakText={(txt) => speakSummaryText(txt)}
                       onSendRawCommand={sendCommand}
+                      onPasteText={pasteToTerminal}
                       onGateActionSent={scheduleFastFleetRefresh}
                       onSwitchToTerminal={() => {
                         setAgentStageMode('pty');

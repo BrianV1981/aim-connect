@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { resolveGateBannerModel } from './gatePromptUtils.js';
+
+test('returns null when session is not WAITING', () => {
+  assert.equal(resolveGateBannerModel({ status: 'IDLE' }), null);
+  assert.equal(resolveGateBannerModel({ status: 'THINKING' }), null);
+});
+
+test('maps OpenCode permission modal to Enter, Right+Enter, and Esc (never n\\r)', () => {
+  const oc = resolveGateBannerModel({
+    status: 'WAITING',
+    gate_info: {
+      kind: 'opencode_permission',
+      title: 'Permission Required',
+      question: 'Access external directory ~/aim-agents/aim-auditor/joshua_os',
+      details: ['Patterns', '- ~/aim-agents/aim-auditor/joshua_os/*'],
+    },
+  });
+  assert.equal(oc.question, 'Access external directory ~/aim-agents/aim-auditor/joshua_os');
+  assert.equal(oc.details.length, 2);
+  assert.deepEqual(
+    oc.actions.map((a) => [a.label, a.payload]),
+    [
+      ['ALLOW ONCE', '\r'],
+      ['ALLOW ALWAYS', '\x1b[C\r'],
+      ['REJECT (ESC)', '\x1b'],
+    ]
+  );
+});
+
+test('maps Antigravity CLI ask_question single-select to direct digit keys without trailing \\r', () => {
+  const agy = resolveGateBannerModel({
+    status: 'WAITING',
+    vessel: 'agy',
+    gate_info: {
+      kind: 'agy_question',
+      title: 'Question 1 of 3',
+      step_current: 1,
+      step_total: 3,
+      multi_select: false,
+      write_in_active: false,
+      can_go_back: false,
+      can_go_next: true,
+      question: 'How should we separate Charging the Throw Meter from Diving / Jumping?',
+      details: [],
+      options: [
+        {
+          key: '1',
+          label: '(Recommended) Left-Click Hold = Throw Meter; Right-Click = Dive / Jump',
+          selected: true,
+          checked: false,
+          is_write_in: false,
+        },
+        {
+          key: '2',
+          label: 'Left-Click Hold = Throw Meter; [Space] or [F] only = Dive / Jump',
+          selected: false,
+          checked: false,
+          is_write_in: false,
+        },
+        {
+          key: '3',
+          label: 'Write-in...',
+          selected: false,
+          checked: false,
+          is_write_in: true,
+        },
+      ],
+    },
+  });
+
+  assert.equal(agy.kind, 'agy_question');
+  assert.equal(agy.title, 'QUESTION 1 OF 3');
+  assert.equal(agy.optionCards.length, 3);
+  // Critical: KeyChoice1/KeyChoice2 in AGY immediately invoke handleEnter, so NO trailing \r!
+  assert.equal(agy.optionCards[0].payload, '1');
+  assert.equal(agy.optionCards[1].payload, '2');
+  assert.equal(agy.optionCards[2].isWriteIn, true);
+  assert.equal(agy.optionCards[2].payload, '3');
+  assert.equal(agy.hasWriteIn, true);
+  assert.equal(agy.writeInKey, '3');
+  assert.deepEqual(
+    agy.actions.map((a) => [a.id, a.payload]),
+    [
+      ['next-q', '\x1b[C'],
+      ['skip-q', '\x1b'],
+    ]
+  );
+});
+
+test('maps Antigravity CLI multi-select ask_question with toggle cards + SUBMIT (ENTER) + BACK', () => {
+  const multi = resolveGateBannerModel({
+    status: 'WAITING',
+    vessel: 'agy',
+    gate_info: {
+      kind: 'agy_question',
+      title: 'Question 2 of 3',
+      step_current: 2,
+      step_total: 3,
+      multi_select: true,
+      write_in_active: false,
+      can_go_back: true,
+      can_go_next: true,
+      question: 'Which checks should run?',
+      options: [
+        { key: '1', label: 'pytest', selected: false, checked: true, is_write_in: false },
+        { key: '2', label: 'oxlint', selected: true, checked: false, is_write_in: false },
+      ],
+    },
+  });
+
+  assert.equal(multi.multiSelect, true);
+  assert.equal(multi.optionCards[0].checked, true);
+  assert.equal(multi.optionCards[0].payload, '1');
+  assert.deepEqual(
+    multi.actions.map((a) => [a.id, a.payload]),
+    [
+      ['submit-multi', '\r'],
+      ['prev-q', '\x1b[D'],
+      ['next-q', '\x1b[C'],
+      ['skip-q', '\x1b'],
+    ]
+  );
+});
+
+test('maps numbered_choice with direct_digit vs line-buffered \\r and standard y/n fallback', () => {
+  const numLine = resolveGateBannerModel({
+    status: 'WAITING',
+    gate_info: {
+      kind: 'numbered_choice',
+      question: 'Run command?',
+      details: [],
+      options: [
+        { key: '1', label: 'Yes' },
+        { key: '2', label: 'No' },
+      ],
+    },
+  });
+  assert.equal(numLine.actions[0].payload, '1\r');
+  assert.equal(numLine.actions[1].payload, '2\r');
+  assert.equal(numLine.actions[2].payload, '\x1b');
+
+  const numDirect = resolveGateBannerModel({
+    status: 'WAITING',
+    gate_info: {
+      kind: 'numbered_choice',
+      direct_digit: true,
+      question: 'Run this command?',
+      details: [],
+      options: [
+        { key: '1', label: 'Allow once' },
+        { key: '2', label: 'Reject' },
+      ],
+    },
+  });
+  assert.equal(numDirect.actions[0].payload, '1');
+  assert.equal(numDirect.actions[1].payload, '2');
+
+  const yn = resolveGateBannerModel({
+    status: 'WAITING',
+    preview: 'GATE: Merge branch? (yes/no):',
+    gate_info: null,
+  });
+  assert.equal(yn.question, 'Merge branch? (yes/no):');
+  assert.equal(yn.actions[0].payload, 'y\r');
+  assert.equal(yn.actions[1].payload, 'n\r');
+});

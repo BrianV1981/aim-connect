@@ -2062,23 +2062,40 @@ def _format_concise_tool_pill(tc: dict) -> str:
     try:
         parsed = json.loads(raw_args)
         if isinstance(parsed, dict):
-            for key in (
-                "CommandLine",
-                "command",
-                "Path",
-                "filePath",
-                "target_file",
-                "file_path",
-                "query",
-                "pattern",
-                "path",
-                "toolSummary",
-                "url",
-                "Target",
-            ):
-                if parsed.get(key):
-                    detail = str(parsed[key])
-                    break
+            raw_questions = parsed.get("questions")
+            if raw_questions:
+                q_list = (
+                    json.loads(raw_questions)
+                    if isinstance(raw_questions, str) and raw_questions.lstrip().startswith("[")
+                    else raw_questions
+                )
+                if isinstance(q_list, list) and q_list:
+                    first_q = ""
+                    for q_item in q_list:
+                        if isinstance(q_item, dict) and q_item.get("question"):
+                            first_q = str(q_item["question"]).strip()
+                            break
+                    if first_q:
+                        detail = f"{len(q_list)} questions: {first_q}" if len(q_list) > 1 else first_q
+            if detail == raw_args:
+                for key in (
+                    "CommandLine",
+                    "command",
+                    "Path",
+                    "filePath",
+                    "target_file",
+                    "file_path",
+                    "query",
+                    "pattern",
+                    "path",
+                    "toolSummary",
+                    "url",
+                    "Target",
+                    "question",
+                ):
+                    if parsed.get(key):
+                        detail = str(parsed[key])
+                        break
     except Exception:
         pass
     detail = re.sub(r"\s+", " ", detail).strip()

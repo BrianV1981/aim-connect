@@ -51,6 +51,7 @@ export default function LiveTranscriptStage({
   onDownloadAttachment,
   onSpeakText,
   onSendRawCommand,
+  onPasteText,
   onGateActionSent,
   onSwitchToTerminal,
 }) {
@@ -63,6 +64,8 @@ export default function LiveTranscriptStage({
   const [loading, setLoading] = useState(true);
   const [isScrolledUp, setIsScrolledUp] = useState(false);
   const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
+  const [writeInOpen, setWriteInOpen] = useState(false);
+  const [writeInText, setWriteInText] = useState('');
   const scrollRef = useRef(null);
   const contentRef = useRef(null);
   const activeSessionRef = useRef(activeSession);
@@ -364,6 +367,16 @@ export default function LiveTranscriptStage({
     }
   }, [activeSession, resetMarker, turnsData, onResetResolved]);
 
+  useEffect(() => {
+    setWriteInOpen(false);
+    setWriteInText('');
+  }, [
+    activeSession,
+    fleetItem?.status,
+    fleetItem?.gate_info?.question,
+    fleetItem?.gate_info?.step_current,
+  ]);
+
   const visibleTurns = isFreshReset ? [] : turnsData.turns;
 
   const vesselLabel = normalizeVesselBadge(turnsData.vessel || fleetItem?.vessel || 'AGY');
@@ -605,8 +618,28 @@ export default function LiveTranscriptStage({
       {fleetItem?.status === 'WAITING' && (() => {
         const gateModel = resolveGateBannerModel(fleetItem);
         if (!gateModel) return null;
+        const hasOptionCards = Array.isArray(gateModel.optionCards) && gateModel.optionCards.length > 0;
+        const showWriteInInput = Boolean(gateModel.writeInActive || writeInOpen);
+        const submitWriteInAnswer = () => {
+          const trimmed = writeInText.trim();
+          if (!trimmed) return;
+          if (onPasteText) {
+            onPasteText(trimmed, { submit: true });
+          } else {
+            onSendRawCommand?.(`${trimmed}\r`);
+          }
+          setWriteInText('');
+          setWriteInOpen(false);
+          onGateActionSent?.();
+        };
+        const cancelWriteInAnswer = () => {
+          onSendRawCommand?.('\x1b');
+          setWriteInText('');
+          setWriteInOpen(false);
+          onGateActionSent?.();
+        };
         return (
-          <div className="chat-gate-banner">
+          <div className={`chat-gate-banner ${hasOptionCards ? 'has-option-cards' : ''}`}>
             <div className="chat-gate-content">
               <div className="chat-gate-header">
                 <Icon name="alert" size={14} />
@@ -620,6 +653,75 @@ export default function LiveTranscriptStage({
                       {line}
                     </div>
                   ))}
+                </div>
+              )}
+              {hasOptionCards && !showWriteInInput && (
+                <div className="chat-gate-option-list" role="group" aria-label={gateModel.title}>
+                  {gateModel.optionCards.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`chat-gate-option-btn ${opt.selected ? 'is-selected' : ''} ${opt.checked ? 'is-checked' : ''}`}
+                      onClick={() => {
+                        if (opt.isWriteIn) {
+                          if (!gateModel.writeInActive) {
+                            onSendRawCommand?.(opt.payload);
+                            onGateActionSent?.();
+                          }
+                          setWriteInOpen(true);
+                          return;
+                        }
+                        onSendRawCommand?.(opt.payload);
+                        onGateActionSent?.();
+                      }}
+                    >
+                      <span className="chat-gate-opt-key">{opt.key}</span>
+                      {gateModel.multiSelect && !opt.isWriteIn && (
+                        <span className="chat-gate-opt-check" aria-hidden="true">
+                          {opt.checked ? '[✓]' : '[ ]'}
+                        </span>
+                      )}
+                      <span className="chat-gate-opt-label">{opt.label}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {showWriteInInput && (
+                <div className="chat-gate-writein-row">
+                  <input
+                    type="text"
+                    className="chat-gate-writein-input"
+                    placeholder="Type custom answer and press Enter..."
+                    value={writeInText}
+                    autoFocus
+                    onChange={(e) => setWriteInText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        submitWriteInAnswer();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        cancelWriteInAnswer();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="neon-cta-btn"
+                    style={{ height: '28px', padding: '0 10px', fontSize: '10.5px' }}
+                    disabled={!writeInText.trim()}
+                    onClick={submitWriteInAnswer}
+                  >
+                    SEND
+                  </button>
+                  <button
+                    type="button"
+                    className="subbar-util-btn chat-gate-reject-btn"
+                    style={{ height: '28px', padding: '0 10px', fontSize: '10.5px' }}
+                    onClick={cancelWriteInAnswer}
+                  >
+                    CANCEL
+                  </button>
                 </div>
               )}
             </div>

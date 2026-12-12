@@ -44,7 +44,11 @@ THINKING_TEXT_RE = re.compile(
 OPENCODE_BUSY_BAR_RE = re.compile(r"[⬝■]{4,}")
 GROK_BUSY_ROW_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟]\s+\S.*\[stop\]")
 WAITING_TEXT_RE = re.compile(
-    r"(?:\[[yY]/[nN]\]|\(y/n\)|\(yes/no\)|Allow once|Allow always|Permission required|Confirm\s+Cancel|Tell OpenCode what to do differently|Do you want to proceed|Select an option|Enter to select|Approve\?|Proceed\?)",
+    r"(?:\[[yY]/[nN]\]|\(y/n\)|\(yes/no\)|Allow once|Allow always|Permission required|Confirm\s+Cancel|Tell OpenCode what to do differently|Do you want to proceed|Select an option|Enter to select|Approve\?|Proceed\?|↑/↓\s*Navigate|\benter\s+Select\b|\bspace\s+Toggle\b|\besc\s+Skip\b|\btab\s+Amend\b|\benter\s+Submit(?:\s+All)?\s*·\s*esc\b|\bYour answer:)",
+    re.IGNORECASE,
+)
+_AGY_MODAL_PROMPT_RE = re.compile(
+    r"(?:^Question\s+\d+/\d+:|^Accept this file edit\?|^Allow access to this file\?|Allow sandbox bypass for command|Confirm the command is safe to run|^Run this command\?|^Allow administrator elevation\?|^Grant requested permission\?|^Allow creation of this file\?)",
     re.IGNORECASE,
 )
 ERROR_TEXT_RE = re.compile(
@@ -250,11 +254,47 @@ _OPENCODE_ACTION_BAR_RE = re.compile(
     r"(?:Allow once\s+Allow always|enter\s+confirm|⇆\s*select|ctrl\+f\s+fullscreen|\bConfirm\s+Cancel\b)",
     re.IGNORECASE,
 )
-_NUMBERED_OPTION_RE = re.compile(r"^(?:[❯>•*]\s*)?([1-9])[.)]\s+(.+)$")
+_NUMBERED_OPTION_RE = re.compile(r"^(?:(?P<cursor>[❯>•*])\s*)?(?P<key>[1-9])[.)]\s+(?P<label>.+)$")
+_AGY_GATE_HINT_OR_STATUS_RE = re.compile(
+    r"(?:↑/↓\s*Navigate|\benter\s+(?:Select|Submit(?:\s+All)?)\b|\bspace\s+Toggle\b|\besc\s+(?:Skip|Cancel|Back)\b|\btab\s+Amend\b|^Enter to select\b|^esc to cancel\b)",
+    re.IGNORECASE,
+)
+_AGY_QUESTION_STEP_RE = re.compile(r"^Question\s+(\d+)\s*/\s*(\d+)\s*:\s*(.*)$", re.IGNORECASE)
 
 
 def _strip_gate_line(raw: str) -> str:
     return (raw or "").strip(_GATE_BORDER_STRIP).strip()
+
+
+def _join_wrapped_gate_text(parts: list[str], max_chars: int = 320) -> str:
+    merged = ""
+    for raw_part in parts:
+        chunk = re.sub(r"\s+", " ", (raw_part or "").strip())
+        if not chunk:
+            continue
+        if not merged:
+            merged = chunk
+        elif merged.endswith("-"):
+            merged += chunk
+        else:
+            merged += " " + chunk
+    return merged[:max_chars]
+
+
+def _has_active_agy_modal(lines: list[str]) -> bool:
+    """Return True when the bottom of the pane holds an active Antigravity CLI Question or ToolConfirmation modal."""
+    if not lines:
+        return False
+    tail = lines[-28:]
+    for idx in range(len(tail) - 1, -1, -1):
+        cleaned = _strip_gate_line(tail[idx])
+        if _AGY_MODAL_PROMPT_RE.search(cleaned):
+            return True
+        if HORIZONTAL_BORDER_RE.match(tail[idx]) and idx > 0 and _strip_gate_line(tail[idx - 1]).lower() == "question":
+            below = tail[idx + 1 :]
+            if any(_NUMBERED_OPTION_RE.match(_strip_gate_line(b)) or _strip_gate_line(b).startswith("Your answer:") for b in below):
+                return True
+    return False
 
 
 def _explode_joined_modal_rows(lines: list[str]) -> list[str]:
@@ -274,22 +314,164 @@ def _explode_joined_modal_rows(lines: list[str]) -> list[str]:
     return out
 
 
+def _extract_agy_question_gate(tail: list[str]) -> dict | None:
+    """Parse Antigravity CLI `AskQuestionModel` TUI into structured `agy_question` gate_info (#308)."""
+    modal_start: int | None = None
+    for i in range(len(tail) - 1, -1, -1):
+        if HORIZONTAL_BORDER_RE.match(tail[i]) and i > 0 and _strip_gate_line(tail[i - 1]).lower() == "question":
+            modal_start = i + 1
+            break
+    if modal_start is None:
+        for i in range(len(tail) - 1, -1, -1):
+            if _AGY_QUESTION_STEP_RE.match(_strip_gate_line(tail[i])):
+                modal_start = i
+                break
+    if modal_start is None:
+        return None
+
+    modal_slice = tail[modal_start:]
+    if not modal_slice:
+        return None
+
+    hint_lines: list[str] = []
+    body_end = len(modal_slice)
+    while body_end > 0:
+        cand = _strip_gate_line(modal_slice[body_end - 1])
+        if not cand or HORIZONTAL_BORDER_RE.match(cand) or _AGY_GATE_HINT_OR_STATUS_RE.search(cand):
+            if cand:
+                hint_lines.append(cand)
+            body_end -= 1
+            continue
+        break
+
+    body_rows = modal_slice[:body_end]
+    hint_joined = " · ".join(reversed(hint_lines))
+
+    question_parts: list[str] = []
+    raw_opts: list[dict] = []
+    write_in_active = False
+    write_in_draft = ""
+    seen_options = False
+
+    for raw_ln in body_rows:
+        cleaned = _strip_gate_line(raw_ln)
+        if not cleaned or HORIZONTAL_BORDER_RE.match(cleaned):
+            continue
+        if cleaned.lower().startswith("your answer:"):
+            write_in_active = True
+            write_in_draft = cleaned[len("your answer:") :].strip()[:240]
+            seen_options = True
+            continue
+        m_opt = _NUMBERED_OPTION_RE.match(cleaned)
+        if m_opt:
+            seen_options = True
+            raw_opts.append(
+                {
+                    "key": m_opt.group("key"),
+                    "parts": [m_opt.group("label").strip()],
+                    "selected": bool(m_opt.group("cursor")),
+                }
+            )
+            continue
+        if not seen_options:
+            if not _is_tui_chrome_line(cleaned):
+                question_parts.append(cleaned)
+        elif raw_opts and not write_in_active:
+            raw_opts[-1]["parts"].append(cleaned)
+
+    if not raw_opts and not write_in_active:
+        return None
+
+    full_question = _join_wrapped_gate_text(question_parts, max_chars=320)
+    step_current: int | None = None
+    step_total: int | None = None
+    m_step = _AGY_QUESTION_STEP_RE.match(full_question)
+    if m_step:
+        step_current = int(m_step.group(1))
+        step_total = int(m_step.group(2))
+        full_question = m_step.group(3).strip()
+
+    has_checkbox = False
+    options: list[dict] = []
+    for item in raw_opts[:8]:
+        joined_label = _join_wrapped_gate_text(item["parts"], max_chars=320)
+        checked = False
+        if joined_label.startswith("[x] ") or joined_label.startswith("[X] "):
+            has_checkbox = True
+            checked = True
+            joined_label = joined_label[4:].strip()
+        elif joined_label.startswith("[ ] "):
+            has_checkbox = True
+            checked = False
+            joined_label = joined_label[4:].strip()
+        elif joined_label.startswith("✓ "):
+            checked = True
+            joined_label = joined_label[2:].strip()
+
+        norm_low = joined_label.rstrip(".… ").strip().lower()
+        is_write_in = norm_low == "write-in"
+        options.append(
+            {
+                "key": item["key"],
+                "label": joined_label,
+                "selected": item["selected"],
+                "checked": checked,
+                "is_write_in": is_write_in,
+            }
+        )
+
+    multi_select = bool(has_checkbox or re.search(r"\bspace\s+Toggle\b", hint_joined, re.IGNORECASE))
+    can_go_back = bool(
+        re.search(r"←\s*Back\b", hint_joined, re.IGNORECASE)
+        or (step_current is not None and step_current > 1)
+    )
+    can_go_next = bool(re.search(r"→\s*Next\b", hint_joined, re.IGNORECASE))
+    title = (
+        f"Question {step_current} of {step_total}"
+        if (step_current is not None and step_total is not None)
+        else "Agent Question"
+    )
+    details = [f"Draft: {write_in_draft}"] if (write_in_active and write_in_draft) else []
+
+    return {
+        "kind": "agy_question",
+        "title": title,
+        "step_current": step_current,
+        "step_total": step_total,
+        "multi_select": multi_select,
+        "write_in_active": write_in_active,
+        "can_go_back": can_go_back,
+        "can_go_next": can_go_next,
+        "question": full_question or "Select an answer to continue:",
+        "details": details,
+        "options": options,
+    }
+
+
 def extract_waiting_gate_info(lines: list[str], vessel: str = "") -> dict | None:
     """Extract structured question, details, and gate kind from a WAITING terminal pane (#308)."""
     if not lines:
         return None
-    tail = lines[-24:]
+    tail = lines[-32:]
     tail_joined = "\n".join(tail)
 
     # 1. OpenCode TUI Permission / Confirmation Modal ("Permission required" / "Allow once  Allow always  Reject")
+    has_oc_horizontal_bar = bool(
+        re.search(r"Allow once\s+Allow always", tail_joined, re.IGNORECASE)
+        or re.search(r"⇆\s*select", tail_joined, re.IGNORECASE)
+    )
+    has_oc_border = any("┃" in ln for ln in tail)
     is_oc_modal = bool(
-        re.search(r"Permission required", tail_joined, re.IGNORECASE)
-        or (re.search(r"\bAllow once\b", tail_joined, re.IGNORECASE) and re.search(r"\bReject\b", tail_joined, re.IGNORECASE))
-        or (
-            vessel == "opencode"
-            and (
-                re.search(r"Tell OpenCode what to do differently", tail_joined, re.IGNORECASE)
-                or re.search(r"\bConfirm\s+Cancel\b", tail_joined, re.IGNORECASE)
+        (vessel in ("", "opencode") or has_oc_border)
+        and (
+            re.search(r"Permission required", tail_joined, re.IGNORECASE)
+            or has_oc_horizontal_bar
+            or (
+                vessel == "opencode"
+                and (
+                    re.search(r"Tell OpenCode what to do differently", tail_joined, re.IGNORECASE)
+                    or re.search(r"\bConfirm\s+Cancel\b", tail_joined, re.IGNORECASE)
+                )
             )
         )
     )
@@ -357,33 +539,69 @@ def extract_waiting_gate_info(lines: list[str], vessel: str = "") -> dict | None
             "options": [],
         }
 
-    # 2. Numbered interactive choice menu (AGY / Claude / Codex: "1. Yes", "2. Allow always", "3. No")
+    # 1.5. Antigravity CLI `AskQuestionModel` interactive question wizard (#308)
+    agy_question = _extract_agy_question_gate(tail)
+    if agy_question is not None:
+        return agy_question
+
+    # 2. Numbered interactive choice menu (AGY ToolConfirmationModel / Claude / Codex: "1. Yes", "2. Allow always", "3. No")
     option_Start = None
-    parsed_opts: list[dict] = []
-    for idx in range(max(0, len(tail) - 14), len(tail)):
+    raw_num_opts: list[dict] = []
+    scan_start = max(0, len(tail) - 18)
+    for idx in range(scan_start, len(tail)):
         cleaned = _strip_gate_line(tail[idx])
         if not cleaned or HORIZONTAL_BORDER_RE.match(cleaned):
+            continue
+        if _AGY_GATE_HINT_OR_STATUS_RE.search(cleaned):
+            if raw_num_opts:
+                break
             continue
         m = _NUMBERED_OPTION_RE.match(cleaned)
         if m:
             if option_Start is None:
                 option_Start = idx
-            parsed_opts.append({"key": m.group(1), "label": m.group(2).strip()[:90]})
+            raw_num_opts.append(
+                {
+                    "key": m.group("key"),
+                    "parts": [m.group("label").strip()],
+                    "selected": bool(m.group("cursor")),
+                }
+            )
+        elif raw_num_opts:
+            raw_num_opts[-1]["parts"].append(cleaned)
+    parsed_opts = [
+        {
+            "key": item["key"],
+            "label": _join_wrapped_gate_text(item["parts"], max_chars=240),
+            "selected": item["selected"],
+        }
+        for item in raw_num_opts
+    ]
     if len(parsed_opts) >= 2 and option_Start is not None:
         above_lines: list[str] = []
         for idx in range(max(0, option_Start - 6), option_Start):
             cleaned = _strip_gate_line(tail[idx])
-            if not cleaned or HORIZONTAL_BORDER_RE.match(cleaned) or _is_tui_chrome_line(cleaned):
+            if (
+                not cleaned
+                or HORIZONTAL_BORDER_RE.match(cleaned)
+                or _is_tui_chrome_line(cleaned)
+                or _AGY_GATE_HINT_OR_STATUS_RE.search(cleaned)
+            ):
                 continue
             above_lines.append(cleaned[:240])
         question = above_lines[-1] if above_lines else "Select an option to continue:"
         details = above_lines[:-1][-4:]
+        direct_digit = bool(
+            vessel in ("agy", "claude")
+            or re.search(r"↑/↓\s*Navigate|\btab\s+Amend\b|\benter\s+Submit\b", tail_joined, re.IGNORECASE)
+        )
         return {
             "kind": "numbered_choice",
             "title": "Approval Required",
+            "direct_digit": direct_digit,
             "question": question,
             "details": details,
-            "options": parsed_opts[:4],
+            "options": parsed_opts[:6],
         }
 
     # 3. Standard [y/n] / (yes/no) / Approve? / Proceed? prompt
@@ -509,12 +727,13 @@ def parse_pane_telemetry(
     else:
         vessel = "shell"
 
-    # 2. Detect status (WAITING / THINKING / ERROR / IDLE) across footer, subagents, & active tray tasks (#220, #231)
+    # 2. Detect status (WAITING / THINKING / ERROR / IDLE) across footer, subagents, & active tray tasks (#220, #231, #308)
     scrollback_lines, above_prompt_line, footer_lines, has_prompt_box = _split_pane_prompt_regions(lines)
     footer_text = "\n".join(footer_lines) if footer_lines else ""
     has_active_tray_work = any(_is_active_tray_task(ln) for ln in footer_lines)
     busy_tail_text = "\n".join(lines[-8:]) if lines else ""
-    if WAITING_TEXT_RE.search(footer_text):
+    waiting_probe_text = footer_text if has_prompt_box else busy_tail_text
+    if WAITING_TEXT_RE.search(waiting_probe_text) or (not has_prompt_box and _has_active_agy_modal(lines)):
         status = "WAITING"
     elif (
         BRAILLE_SPINNER_RE.search(footer_text)
@@ -1006,7 +1225,11 @@ def _read_browser_leases_by_session() -> dict[str, str]:
     return by_sess
 
 
-def collect_fleet_telemetry(allowed_sessions: list[str]) -> tuple[list[dict], list[dict]]:
+def collect_fleet_telemetry(
+    allowed_sessions: list[str],
+    *,
+    force_fresh: bool = False,
+) -> tuple[list[dict], list[dict]]:
     """Collect pane-level and session-level telemetry for all allowed tmux sessions."""
     allowed_sessions = sorted(allowed_sessions, key=lambda s: s.lower())
     allowed_set = set(allowed_sessions)
@@ -1022,7 +1245,8 @@ def collect_fleet_telemetry(allowed_sessions: list[str]) -> tuple[list[dict], li
         leases_mtime_ns = 0
     sessions_key = (*allowed_sessions, f"__leases__:{leases_mtime_ns}")
     if (
-        is_real_subprocess
+        not force_fresh
+        and is_real_subprocess
         and _FLEET_SNAPSHOT_CACHE["sessions_key"] == sessions_key
         and (now - _FLEET_SNAPSHOT_CACHE["ts"]) < 2.0
         and _FLEET_SNAPSHOT_CACHE["fleet"]
@@ -1063,7 +1287,8 @@ def collect_fleet_telemetry(allowed_sessions: list[str]) -> tuple[list[dict], li
         cached_pane = _PANE_TELEMETRY_CACHE.get(target)
         use_cached_pane = False
         if (
-            is_real_subprocess
+            not force_fresh
+            and is_real_subprocess
             and win_activity
             and cached_pane
             and cached_pane.get("win_activity") == win_activity
@@ -1313,7 +1538,11 @@ async def kill_all_user_sessions(sanitized_email: str, exclude_session: str = ""
         logger.warning(f"[HARNESS SWITCH] Error during session cleanup for {sanitized_email}: {e}")
 
 
-def _get_sessions_sync(x_api_token: str = None, is_local_admin: bool = False) -> dict:
+def _get_sessions_sync(
+    x_api_token: str = None,
+    is_local_admin: bool = False,
+    force_fresh: bool = False,
+) -> dict:
     result = subprocess.run(["tmux", "ls", "-F", "#{session_name}"], capture_output=True, text=True)
     sessions = []
     if is_local_admin:
@@ -1328,7 +1557,7 @@ def _get_sessions_sync(x_api_token: str = None, is_local_admin: bool = False) ->
                     sessions.append(line)
     sessions.sort(key=lambda s: s.lower())
     try:
-        fleet, panes = collect_fleet_telemetry(sessions)
+        fleet, panes = collect_fleet_telemetry(sessions, force_fresh=force_fresh)
     except Exception as e:
         logger.warning(f"Fleet telemetry collection error: {e}")
         fleet, panes = [], []
@@ -1341,15 +1570,15 @@ def _get_sessions_sync(x_api_token: str = None, is_local_admin: bool = False) ->
 
 
 @router.get("/api/sessions", dependencies=[Depends(verify_token)])
-async def get_sessions(x_api_token: str = Header(None)) -> dict:
-    return await asyncio.to_thread(_get_sessions_sync, x_api_token, False)
+async def get_sessions(fresh: bool = False, x_api_token: str = Header(None)) -> dict:
+    return await asyncio.to_thread(_get_sessions_sync, x_api_token, False, bool(fresh))
 
 
 @router.get("/api/fleet/panes", dependencies=[Depends(verify_token_or_loopback)])
-async def get_fleet_panes(request: Request, x_api_token: str = Header(None)) -> dict:
+async def get_fleet_panes(request: Request, fresh: bool = False, x_api_token: str = Header(None)) -> dict:
     """Return enriched pane and session telemetry for all allowed sessions (#209, #221, #236)."""
     local_ok = is_authorized_local_loopback(request)
-    data = await asyncio.to_thread(_get_sessions_sync, x_api_token, local_ok)
+    data = await asyncio.to_thread(_get_sessions_sync, x_api_token, local_ok, bool(fresh))
     return {
         "sessions": data.get("sessions", []),
         "fleet": data.get("fleet", []),

@@ -12,6 +12,7 @@ export function resolveGateBannerModel(fleetItem) {
         browserHold.reason ||
         'Agent is waiting for human login or 2FA completion in the Co-Pilot Browser.',
       details: browserHold.url ? [browserHold.url] : [],
+      optionCards: [],
       actions: [],
     };
   }
@@ -27,12 +28,83 @@ export function resolveGateBannerModel(fleetItem) {
     ? gate.details.map((ln) => String(ln || '').trim()).filter(Boolean)
     : [];
 
+  if (kind === 'agy_question') {
+    const multiSelect = Boolean(gate?.multi_select);
+    const writeInActive = Boolean(gate?.write_in_active);
+    const rawOpts = Array.isArray(gate?.options) ? gate.options : [];
+    const optionCards = rawOpts.slice(0, 8).map((opt) => {
+      const key = String(opt?.key || '');
+      const isWriteIn = Boolean(opt?.is_write_in);
+      return {
+        id: `agy-opt-${key}`,
+        key,
+        label: String(opt?.label || '').trim(),
+        // Antigravity CLI KeyChoice1..9 immediately invokes handleEnter on single-select (no trailing \r!)
+        payload: key,
+        selected: Boolean(opt?.selected),
+        checked: Boolean(opt?.checked),
+        isWriteIn,
+      };
+    });
+    const writeInCard = optionCards.find((c) => c.isWriteIn) || null;
+    const actions = [];
+    if (multiSelect && !writeInActive) {
+      actions.push({
+        id: 'submit-multi',
+        label: 'SUBMIT (ENTER)',
+        payload: '\r',
+        variant: 'primary',
+      });
+    }
+    if (gate?.can_go_back && !writeInActive) {
+      actions.push({
+        id: 'prev-q',
+        label: '← BACK',
+        payload: '\x1b[D',
+        variant: 'secondary',
+      });
+    }
+    if (gate?.can_go_next && !writeInActive) {
+      actions.push({
+        id: 'next-q',
+        label: 'NEXT →',
+        payload: '\x1b[C',
+        variant: 'secondary',
+      });
+    }
+    actions.push({
+      id: 'skip-q',
+      label: writeInActive ? 'BACK (ESC)' : 'SKIP (ESC)',
+      payload: '\x1b',
+      variant: 'danger',
+    });
+
+    const baseTitle = String(gate?.title || 'AGENT QUESTION').trim().toUpperCase();
+    const title = multiSelect ? `${baseTitle} · MULTI-SELECT` : baseTitle;
+
+    return {
+      kind,
+      title,
+      question,
+      details,
+      multiSelect,
+      writeInActive,
+      hasWriteIn: Boolean(writeInCard || writeInActive),
+      writeInKey: writeInCard ? writeInCard.key : '',
+      stepCurrent: gate?.step_current ?? null,
+      stepTotal: gate?.step_total ?? null,
+      optionCards,
+      actions,
+    };
+  }
+
   if (kind === 'opencode_permission') {
     return {
       kind,
       title: gate?.title || 'OPENCODE PERMISSION REQUIRED',
       question,
       details,
+      optionCards: [],
       actions: [
         { id: 'allow-once', label: 'ALLOW ONCE', payload: '\r', variant: 'primary' },
         { id: 'allow-always', label: 'ALLOW ALWAYS', payload: '\x1b[C\r', variant: 'secondary' },
@@ -47,6 +119,7 @@ export function resolveGateBannerModel(fleetItem) {
       title: gate?.title || 'CONFIRM PERMISSION ACTION',
       question,
       details,
+      optionCards: [],
       actions: [
         { id: 'confirm', label: 'CONFIRM (ENTER)', payload: '\r', variant: 'primary' },
         { id: 'cancel', label: 'CANCEL (ESC)', payload: '\x1b', variant: 'danger' },
@@ -55,10 +128,11 @@ export function resolveGateBannerModel(fleetItem) {
   }
 
   if (kind === 'numbered_choice' && Array.isArray(gate?.options) && gate.options.length >= 2) {
-    const numActions = gate.options.slice(0, 4).map((opt, idx) => ({
+    const directDigit = Boolean(gate?.direct_digit);
+    const numActions = gate.options.slice(0, 6).map((opt, idx) => ({
       id: `opt-${opt.key}`,
       label: `${opt.key}. ${opt.label}`,
-      payload: `${opt.key}\r`,
+      payload: directDigit ? `${opt.key}` : `${opt.key}\r`,
       variant: idx === 0 ? 'primary' : 'secondary',
     }));
     numActions.push({ id: 'cancel', label: 'CANCEL (ESC)', payload: '\x1b', variant: 'danger' });
@@ -67,6 +141,7 @@ export function resolveGateBannerModel(fleetItem) {
       title: gate?.title || 'APPROVAL REQUIRED',
       question,
       details,
+      optionCards: [],
       actions: numActions,
     };
   }
@@ -76,6 +151,7 @@ export function resolveGateBannerModel(fleetItem) {
     title: gate?.title || 'TERMINAL CONFIRMATION GATE',
     question,
     details,
+    optionCards: [],
     actions: [
       { id: 'approve-y', label: 'APPROVE (y)', payload: 'y\r', variant: 'primary' },
       { id: 'decline-n', label: 'DECLINE (n)', payload: 'n\r', variant: 'danger' },
