@@ -397,7 +397,8 @@ def test_chat_tool_loop_streaming_and_250_monthly_quota_enforcement(isolated_ana
     assert blocked.status_code == 429
     assert "allowance reached" in blocked.json()["detail"]
 
-    # BYOK override succeeds without incrementing server query_count
+    # Opt-in BYOK override succeeds without incrementing server query_count (#371)
+    monkeypatch.setenv("AIM_ALLOW_SUBSCRIBER_BYOK", "true")
     byok_ok = client.post(
         "/api/joshua/chat",
         headers={**hdr_a, "X-Joshua-BYOK-Key": "sk-user-byok-override"},

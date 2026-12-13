@@ -523,6 +523,12 @@ def _get_monthly_limit() -> int:
 # ── LLM Key Resolution (Never Logged or Returned) ──────────────────────────
 
 
+def is_subscriber_byok_allowed() -> bool:
+    """Return True only when host explicitly opts in via AIM_ALLOW_SUBSCRIBER_BYOK=true (#371 / CONN-027)."""
+    raw = (os.environ.get("AIM_ALLOW_SUBSCRIBER_BYOK") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def _resolve_llm_credentials(byok_key: str = "") -> tuple[str, str, str, bool]:
     """Return (api_key, base_url, default_model, is_byok). Never logs secrets."""
     base_url = (
@@ -998,12 +1004,14 @@ def reserve_or_increment_turn(
 
         if not is_byok and used >= limit:
             conn.commit()
+            byok_suffix = (
+                "Add a Power Pack (+2,000 queries/mo) or configure an optional BYOK API key in Settings."
+                if is_subscriber_byok_allowed()
+                else "Add a Power Pack (+2,000 queries/mo) to continue."
+            )
             raise HTTPException(
                 status_code=429,
-                detail=(
-                    f"Monthly J.O.S.H.U.A. allowance reached ({used}/{limit} queries for {month}). "
-                    "Add a Power Pack (+2,000 queries/mo) or configure an optional BYOK API key in Settings."
-                ),
+                detail=f"Monthly J.O.S.H.U.A. allowance reached ({used}/{limit} queries for {month}). {byok_suffix}",
             )
 
         if not check_only:
@@ -4541,6 +4549,11 @@ async def joshua_chat_turn(
         )
 
     supplied_byok = (x_joshua_byok_key or req.byok_api_key or "").strip()
+    if supplied_byok and not is_subscriber_byok_allowed():
+        raise HTTPException(
+            status_code=403,
+            detail="Subscriber BYOK API keys are disabled on this host.",
+        )
     api_key, base_url, default_model, is_byok = _resolve_llm_credentials(byok_key=supplied_byok)
     active_model = default_model
     if req.model and req.model in ("deepseek-flash", "deepseek-chat", "deepseek-v4-pro"):
