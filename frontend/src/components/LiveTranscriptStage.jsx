@@ -14,6 +14,7 @@ import {
   shouldShowFreshSessionReset,
 } from '../slashCommandUtils';
 import { resolveGateBannerModel } from '../gatePromptUtils';
+import { resolveThinkingActivityModel } from '../thinkingActivityUtils';
 
 const VESSEL_ENGINE_LABELS = {
   AGY: 'AGY',
@@ -282,6 +283,9 @@ export default function LiveTranscriptStage({
 
   // Gold-standard stick-to-bottom controller (#261, #277, #334):
   // Anchor on session open, user submit, or toggling Auto-Scroll ON; follow streaming tools/replies while pinned.
+  const thinkingHud = resolveThinkingActivityModel(fleetItem);
+  const thinkingHudSig = thinkingHud?.signature || '';
+
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const autoScrollToggledOn = Boolean(autoScroll && !prevAutoScrollRef.current);
@@ -289,12 +293,13 @@ export default function LiveTranscriptStage({
 
     if (!el || turnsData.loadedFor !== activeSession) return undefined;
 
-    const sig = buildLiveStreamSignature({
+    const baseSig = buildLiveStreamSignature({
       activeSession,
       turns: turnsData.turns,
       optimisticCount: optimisticMessages.length,
       fleetStatus: fleetItem?.status || '',
     });
+    const sig = thinkingHudSig ? `${baseSig}::${thinkingHudSig}` : baseSig;
     const optimisticAdded = optimisticMessages.length > prevOptimisticLenRef.current;
     prevOptimisticLenRef.current = optimisticMessages.length;
 
@@ -342,6 +347,7 @@ export default function LiveTranscriptStage({
     turnsData.turns,
     optimisticMessages.length,
     fleetItem?.status,
+    thinkingHudSig,
     scrollToBottomInstant,
   ]);
 
@@ -593,10 +599,149 @@ export default function LiveTranscriptStage({
           ))}
 
           {fleetItem?.status === 'THINKING' && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--accent-secondary)' }}>
-              <span className="state-indicator thinking" />
-              <span>{activeSession} is executing tools / reasoning...</span>
-            </div>
+            thinkingHud ? (
+              <div
+                className="agy-thinking-hud-card"
+                data-testid="agy-thinking-hud"
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '7px',
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  border: '1px solid rgba(0, 255, 163, 0.24)',
+                  background: 'rgba(6, 18, 14, 0.78)',
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '11.5px',
+                  lineHeight: 1.45,
+                }}
+              >
+                {thinkingHud.toolCall && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      color: 'var(--accent, #00ffa3)',
+                      fontWeight: 600,
+                      overflowWrap: 'anywhere',
+                    }}
+                  >
+                    <span>{thinkingHud.toolCall}</span>
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                    color: 'var(--accent-secondary, #38bdf8)',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flexWrap: 'wrap' }}>
+                    <span className="state-indicator thinking" style={{ flexShrink: 0 }} />
+                    {thinkingHud.stepProgress && (
+                      <span
+                        style={{
+                          padding: '1px 6px',
+                          borderRadius: '5px',
+                          background: 'rgba(56, 189, 248, 0.14)',
+                          border: '1px solid rgba(56, 189, 248, 0.32)',
+                          fontSize: '10.5px',
+                          fontWeight: 700,
+                          color: 'var(--accent-secondary, #38bdf8)',
+                        }}
+                      >
+                        {thinkingHud.stepProgress}
+                      </span>
+                    )}
+                    <span style={{ color: 'var(--text-primary, #e2e8f0)', overflowWrap: 'anywhere' }}>
+                      {thinkingHud.thoughtPreview || `${activeSession} is executing tools / reasoning...`}
+                    </span>
+                  </div>
+                  {thinkingHud.elapsed && (
+                    <span
+                      style={{
+                        flexShrink: 0,
+                        padding: '1px 7px',
+                        borderRadius: '999px',
+                        border: '1px solid var(--border-hairline, rgba(255,255,255,0.12))',
+                        background: 'rgba(255, 255, 255, 0.04)',
+                        color: 'var(--text-muted, #94a3b8)',
+                        fontSize: '10px',
+                      }}
+                    >
+                      {thinkingHud.elapsed}
+                    </span>
+                  )}
+                </div>
+
+                {thinkingHud.checklist.length > 0 && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '3px',
+                      paddingTop: '4px',
+                      borderTop: '1px dashed rgba(255, 255, 255, 0.08)',
+                    }}
+                  >
+                    {thinkingHud.checklist.map((step, sIdx) => {
+                      const rowColor =
+                        step.status === 'done'
+                          ? 'var(--accent, #00ffa3)'
+                          : step.status === 'in_progress'
+                            ? 'var(--accent-secondary, #38bdf8)'
+                            : step.status === 'failed'
+                              ? '#f87171'
+                              : 'var(--text-muted, #64748b)';
+                      return (
+                        <div
+                          key={`${sIdx}-${step.title}`}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'baseline',
+                            gap: '6px',
+                            color: rowColor,
+                            fontWeight: step.status === 'in_progress' ? 700 : 400,
+                          }}
+                        >
+                          <span
+                            style={{
+                              width: '16px',
+                              flexShrink: 0,
+                              color: 'var(--text-muted, #64748b)',
+                              textAlign: 'right',
+                            }}
+                          >
+                            {sIdx === 0 ? '⎿' : ''}
+                          </span>
+                          <span style={{ width: '12px', flexShrink: 0, textAlign: 'center' }}>{step.symbol}</span>
+                          <span
+                            style={{
+                              color:
+                                step.status === 'in_progress'
+                                  ? 'var(--text-primary, #f8fafc)'
+                                  : rowColor,
+                              overflowWrap: 'anywhere',
+                            }}
+                          >
+                            {step.title}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--accent-secondary)' }}>
+                <span className="state-indicator thinking" />
+                <span>{activeSession} is executing tools / reasoning...</span>
+              </div>
+            )
           )}
         </div>
       </div>

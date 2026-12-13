@@ -631,6 +631,140 @@ def extract_waiting_gate_info(lines: list[str], vessel: str = "") -> dict | None
 
 _PREVIEW_STRIP = "─━│┃╭╮╯╰┌┐┘└├┤┬┴┼═║╔╗╚╝╠╣╦╩╬> "
 _MESSAGE_FOOTER_DURATION_RE = re.compile(r"(?:^|·)\s*\d+(?:\.\d+)?\s*(?:ms|s|m)\s*$")
+_THINKING_SPINNER_ROW_RE = re.compile(r"^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟]\s+(?P<body>.+?)\s*$")
+_CHECKLIST_ITEM_RE = re.compile(r"^\s*(?:⎿\s*)?(?P<sym>[✓●○✗✘×⊘⊝])\s+(?P<title>.+?)\s*$")
+_TRAILING_TUI_CANCEL_RE = re.compile(r"\s*(?:\(esc to cancel\)|\[stop\])\s*$", re.IGNORECASE)
+_CTRL_O_EXPAND_RE = re.compile(r"\s*\(ctrl\+o to expand\)\s*$", re.IGNORECASE)
+_TRAILING_ELAPSED_RE = re.compile(
+    r"(?:(?<=\s)|(?<=·))\s*(?P<elapsed>(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s|\d+h\s*\d+m|\d+m)\s*$",
+    re.IGNORECASE,
+)
+_STEP_PROGRESS_PREFIX_RE = re.compile(
+    r"^(?P<cur>\d+)\s*/\s*(?P<tot>\d+)\s+(?P<unit>steps?)\b(?:\s*·\s*|\s+)?(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+_CHECKLIST_STATUS_BY_SYM = {
+    "✓": "done",
+    "●": "in_progress",
+    "○": "pending",
+    "✗": "failed",
+    "✘": "failed",
+    "×": "failed",
+    "⊘": "skipped",
+    "⊝": "skipped",
+}
+
+
+def extract_thinking_activity(clean_text: str) -> dict | None:
+    """Extract live Antigravity CLI active tool call, step progress, reasoning preview, elapsed timer, & checklist (#377)."""
+    raw_lines = [ln.rstrip() for ln in (clean_text or "").splitlines() if ln.strip()]
+    if not raw_lines:
+        return None
+
+    # Locate prompt box top border (`───` / `>` / `───`) preserving raw indentation above it
+    prompt_top_idx: int | None = None
+    scan_floor = max(0, len(raw_lines) - 18)
+    for idx in range(len(raw_lines) - 2, scan_floor - 1, -1):
+        if not HORIZONTAL_BORDER_RE.match(raw_lines[idx].strip()):
+            continue
+        if not raw_lines[idx + 1].strip().startswith((">", "❯")):
+            continue
+        for j in range(idx + 2, len(raw_lines)):
+            if HORIZONTAL_BORDER_RE.match(raw_lines[j].strip()):
+                prompt_top_idx = idx
+                break
+        if prompt_top_idx is not None:
+            break
+
+    above_rows = raw_lines[:prompt_top_idx] if prompt_top_idx is not None else raw_lines
+    if not above_rows:
+        return None
+
+    spinner_idx: int | None = None
+    spinner_body = ""
+    hud_floor = max(0, len(above_rows) - 18)
+    for idx in range(len(above_rows) - 1, hud_floor - 1, -1):
+        m_spin = _THINKING_SPINNER_ROW_RE.match(above_rows[idx])
+        if m_spin:
+            spinner_idx = idx
+            spinner_body = m_spin.group("body").strip()
+            break
+
+    if spinner_idx is None:
+        return None
+
+    # Validate & parse any rows below spinner_idx (must belong to an `⎿` checklist block, never stale scrollback prose)
+    trailing_rows = above_rows[spinner_idx + 1 :]
+    checklist: list[dict[str, str]] = []
+    if trailing_rows:
+        first_m = _CHECKLIST_ITEM_RE.match(trailing_rows[0])
+        if not first_m:
+            return None
+        for row in trailing_rows:
+            m_item = _CHECKLIST_ITEM_RE.match(row)
+            if m_item:
+                sym = m_item.group("sym")
+                checklist.append(
+                    {
+                        "status": _CHECKLIST_STATUS_BY_SYM.get(sym, "pending"),
+                        "title": re.sub(r"\s+", " ", m_item.group("title")).strip()[:200],
+                    }
+                )
+            else:
+                indent = len(row) - len(row.lstrip(" "))
+                stripped_cont = row.strip()
+                if (
+                    checklist
+                    and indent >= 3
+                    and stripped_cont
+                    and not stripped_cont.startswith(("●", ">", "❯"))
+                    and not HORIZONTAL_BORDER_RE.match(stripped_cont)
+                ):
+                    checklist[-1]["title"] = (
+                        f"{checklist[-1]['title']} {re.sub(r'\\s+', ' ', stripped_cont)}"
+                    )[:200]
+                else:
+                    return None
+
+    # Parse spinner_body -> strip cancel hint, extract trailing elapsed, then step_progress + thought_preview
+    cleaned_body = _TRAILING_TUI_CANCEL_RE.sub("", spinner_body).strip()
+    elapsed = ""
+    m_elapsed = _TRAILING_ELAPSED_RE.search(cleaned_body)
+    if m_elapsed:
+        elapsed = re.sub(r"\s+", " ", m_elapsed.group("elapsed")).strip()
+        cleaned_body = cleaned_body[: m_elapsed.start()].rstrip(" ·").strip()
+
+    step_progress = ""
+    thought_preview = cleaned_body
+    m_step = _STEP_PROGRESS_PREFIX_RE.match(cleaned_body)
+    if m_step:
+        step_progress = f"{m_step.group('cur')}/{m_step.group('tot')} {m_step.group('unit').lower()}"
+        thought_preview = m_step.group("rest").strip()
+    thought_preview = re.sub(r"\s+", " ", thought_preview).strip()[:280]
+
+    # Parse active `● <ToolName>(...)` row directly above spinner_idx (stripping `(ctrl+o to expand)`)
+    tool_call = ""
+    for k in range(spinner_idx - 1, max(-1, spinner_idx - 4), -1):
+        cand = above_rows[k].strip()
+        if cand.startswith("⎿") or HORIZONTAL_BORDER_RE.match(cand):
+            break
+        if cand.startswith("●") and not _is_active_tray_task(cand):
+            joined_tool = " ".join(above_rows[m].strip() for m in range(k, spinner_idx))
+            joined_tool = _CTRL_O_EXPAND_RE.sub("", joined_tool).strip()
+            joined_tool = re.sub(r"^●\s*", "● ", re.sub(r"\s+", " ", joined_tool))
+            tool_call = joined_tool[:240]
+            break
+
+    if not (tool_call or step_progress or thought_preview or elapsed or checklist):
+        return None
+
+    return {
+        "tool_call": tool_call,
+        "step_progress": step_progress,
+        "thought_preview": thought_preview,
+        "elapsed": elapsed,
+        "checklist": checklist[:16],
+    }
 
 
 def _pick_preview_line(lines: list[str]) -> str:
@@ -727,8 +861,9 @@ def parse_pane_telemetry(
     else:
         vessel = "shell"
 
-    # 2. Detect status (WAITING / THINKING / ERROR / IDLE) across footer, subagents, & active tray tasks (#220, #231, #308)
+    # 2. Detect status (WAITING / THINKING / ERROR / IDLE) across footer, subagents, & active tray tasks (#220, #231, #308, #377)
     scrollback_lines, above_prompt_line, footer_lines, has_prompt_box = _split_pane_prompt_regions(lines)
+    raw_thinking_hud = extract_thinking_activity(clean_text)
     footer_text = "\n".join(footer_lines) if footer_lines else ""
     has_active_tray_work = any(_is_active_tray_task(ln) for ln in footer_lines)
     busy_tail_text = "\n".join(lines[-8:]) if lines else ""
@@ -738,6 +873,7 @@ def parse_pane_telemetry(
     elif (
         BRAILLE_SPINNER_RE.search(footer_text)
         or (has_prompt_box and BRAILLE_SPINNER_RE.search(above_prompt_line))
+        or (has_prompt_box and raw_thinking_hud is not None)
         or THINKING_TEXT_RE.search(footer_text)
         or OPENCODE_BUSY_BAR_RE.search(footer_text)
         or GROK_BUSY_ROW_RE.search(busy_tail_text)
@@ -749,6 +885,7 @@ def parse_pane_telemetry(
         status = "ERROR"
     else:
         status = "IDLE"
+    thinking_activity = raw_thinking_hud if status == "THINKING" else None
 
     # 3. Parse token usage & context saturation
     tokens_used = 0
@@ -829,6 +966,7 @@ def parse_pane_telemetry(
         "tier": tier,
         "preview": preview,
         "gate_info": gate_info,
+        "thinking_activity": thinking_activity,
         "spoken_summary": spoken_summary,
         "turn_digest": turn_digest,
     }
@@ -1416,6 +1554,7 @@ def collect_fleet_telemetry(
                 "compaction_count": 0,
                 "tier": "normal",
                 "preview": browser_human_hold["reason"] if browser_human_hold else "",
+                "thinking_activity": None,
                 "spoken_summary": "",
                 "turn_digest": "",
                 "has_browser_lease": bool(leased_tid or browser_human_hold),
@@ -1452,6 +1591,15 @@ def collect_fleet_telemetry(
             if waiting_pane
             else primary.get("gate_info")
         )
+        thinking_pane = next(
+            (p for p in sess_panes if p.get("status") == "THINKING" and p.get("thinking_activity")),
+            None,
+        )
+        active_thinking_activity = (
+            (thinking_pane.get("thinking_activity") if thinking_pane else primary.get("thinking_activity"))
+            if agg_status == "THINKING"
+            else None
+        )
         effective_preview = (
             browser_human_hold["reason"]
             if browser_human_hold
@@ -1478,6 +1626,7 @@ def collect_fleet_telemetry(
             "tier": primary["tier"],
             "preview": effective_preview,
             "gate_info": active_gate_info,
+            "thinking_activity": active_thinking_activity,
             "spoken_summary": primary.get("spoken_summary", ""),
             "turn_digest": primary.get("turn_digest", ""),
             "has_browser_lease": bool(leased_tid or browser_human_hold),

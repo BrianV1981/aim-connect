@@ -17,6 +17,9 @@ test('demo mockBackend serves 12 showcase nodes including Claude Code and 40 his
   assert.equal(vessels.has('opencode'), true);
   assert.equal(vessels.has('grok'), true);
   assert.equal(vessels.has('codex'), true);
+  const agyHudNode = sessRes.body.fleet.find((f) => f.vessel === 'agy' && f.status === 'THINKING' && f.thinking_activity);
+  assert.equal(Boolean(agyHudNode?.thinking_activity?.tool_call), true);
+  assert.equal(agyHudNode?.thinking_activity?.checklist?.length >= 3, true);
 
   const histRes = await handleDemoApiRequest(state, '/api/sessions/history', 'GET');
   assert.equal(histRes.status, 200);
