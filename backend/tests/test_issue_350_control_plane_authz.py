@@ -108,36 +108,39 @@ def test_download_endpoint_blocks_sibling_prefix_and_symlink_escape(monkeypatch,
 
     ws_id = ws_handler.resolve_workspace_id_for_email("alice@example.org")
     alice_dir = tmp_path / f"agent-{ws_id}"
-    alice_dir.mkdir(parents=True)
-    legit_file = alice_dir / "report.csv"
+    (alice_dir / "exports").mkdir(parents=True)
+    legit_file = alice_dir / "exports" / "report.csv"
     legit_file.write_text("id,name\n1,ok\n", encoding="utf-8")
 
     # Sibling workspace that shares string prefix with agent-{ws_id}
     sibling_dir = tmp_path / f"agent-{ws_id}_other"
-    sibling_dir.mkdir(parents=True)
-    sibling_secret = sibling_dir / "secret.txt"
+    (sibling_dir / "exports").mkdir(parents=True)
+    sibling_secret = sibling_dir / "exports" / "secret.csv"
     sibling_secret.write_text("TOP_SECRET", encoding="utf-8")
 
-    # Symlink inside alice_dir pointing outside alice_dir
-    outside_secret = tmp_path / "host_secret.txt"
+    # Symlink inside alice_dir/exports pointing outside alice_dir
+    outside_secret = tmp_path / "host_secret.csv"
     outside_secret.write_text("HOST_SECRET", encoding="utf-8")
-    symlink_file = alice_dir / "escaped.txt"
+    symlink_file = alice_dir / "exports" / "escaped.csv"
     os.symlink(outside_secret, symlink_file)
 
     tok = _mint_jwt("alice@example.org")
     client = TestClient(main.app, client=("127.0.0.1", 55002))
 
-    # 1. Legitimate file succeeds
-    ok = client.get(f"/download/agent-{ws_id}", params={"filepath": "report.csv", "token": tok})
+    # 1. Legitimate allowlisted export file succeeds
+    ok = client.get(f"/download/agent-{ws_id}", params={"filepath": "exports/report.csv", "token": tok})
     assert ok.status_code == 200
     assert "1,ok" in ok.text
 
-    # 2. Sibling-prefix absolute path bypass MUST return 403
-    sib = client.get(f"/download/agent-{ws_id}", params={"filepath": str(sibling_secret), "token": tok})
+    # 2. Sibling-prefix path bypass MUST return 403
+    sib = client.get(
+        f"/download/agent-{ws_id}",
+        params={"filepath": f"../agent-{ws_id}_other/exports/secret.csv", "token": tok},
+    )
     assert sib.status_code == 403
 
     # 3. Symlink pointing outside workspace MUST return 403
-    sym = client.get(f"/download/agent-{ws_id}", params={"filepath": "escaped.txt", "token": tok})
+    sym = client.get(f"/download/agent-{ws_id}", params={"filepath": "exports/escaped.csv", "token": tok})
     assert sym.status_code == 403
 
 

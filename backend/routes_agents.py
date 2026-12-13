@@ -543,6 +543,30 @@ async def get_history(agent_id: str, token: str = Query(None), limit: int = Quer
     html += "</body></html>"
     return HTMLResponse(html, headers=_HISTORY_CSP_HEADERS)
 
+_ALLOWED_MODE_B_DOWNLOAD_SUBDIRS: dict[str, frozenset[str]] = {
+    "exports": frozenset({".csv", ".xlsx"}),
+    "sent_reports": frozenset({".md", ".csv", ".xlsx"}),
+}
+
+
+def _is_allowed_mode_b_download_relpath(rel_path: str) -> bool:
+    """Permit only `exports/*.{csv,xlsx}` and `sent_reports/*.{md,csv,xlsx}` (#369 / CONN-025)."""
+    norm = (rel_path or "").replace("\\", "/").strip()
+    if not norm:
+        return False
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) != 2:
+        return False
+    subdir, fname = parts[0], parts[1]
+    if subdir.startswith(".") or fname.startswith("."):
+        return False
+    allowed_exts = _ALLOWED_MODE_B_DOWNLOAD_SUBDIRS.get(subdir)
+    if not allowed_exts:
+        return False
+    ext = os.path.splitext(fname)[1].lower()
+    return ext in allowed_exts
+
+
 @router.get("/download/{agent_id}", dependencies=[Depends(require_hosted_modules_enabled)])
 async def download_file(agent_id: str, filepath: str = Query(...), token: str = Query(None)):
     import html as escape_html
@@ -570,14 +594,14 @@ async def download_file(agent_id: str, filepath: str = Query(...), token: str = 
     except Exception:
         return HTMLResponse("<h1>401 UNAUTHORIZED: Token Parsing Failed.</h1>", status_code=401)
 
-    if not filepath or "\x00" in filepath:
+    if not filepath or "\x00" in filepath or "\\" in filepath:
         return HTMLResponse("<h1>400 BAD REQUEST: Invalid File Path.</h1>", status_code=400)
 
+    if filepath.startswith("/"):
+        return HTMLResponse("<h1>403 FORBIDDEN: Absolute File Paths Blocked.</h1>", status_code=403)
+
     real_base = os.path.realpath(workspace_dir)
-    if not filepath.startswith("/"):
-        raw_target = os.path.abspath(os.path.join(workspace_dir, filepath))
-    else:
-        raw_target = os.path.abspath(filepath)
+    raw_target = os.path.abspath(os.path.join(workspace_dir, filepath))
 
     if _path_has_symlink_component(workspace_dir, raw_target):
         return HTMLResponse("<h1>403 FORBIDDEN: Symlink Escape Blocked.</h1>", status_code=403)
@@ -590,6 +614,13 @@ async def download_file(agent_id: str, filepath: str = Query(...), token: str = 
 
     if not inside_workspace:
         return HTMLResponse("<h1>403 FORBIDDEN: Path Traversal Detected.</h1>", status_code=403)
+
+    rel_target = os.path.relpath(real_target, real_base)
+    if not _is_allowed_mode_b_download_relpath(rel_target):
+        return HTMLResponse(
+            "<h1>403 FORBIDDEN: File path is not in an allowlisted export directory.</h1>",
+            status_code=403,
+        )
 
     if not os.path.isfile(real_target) or os.path.islink(real_target):
         return HTMLResponse("<h1>404 NOT FOUND: File does not exist.</h1>", status_code=404)
