@@ -76,7 +76,13 @@ MAX_TOOL_ROUNDS = 12
 MAX_SQL_LIMIT = 150
 EMAIL_RATE_LIMIT_PER_HOUR = 15
 EMAIL_RATE_WINDOW_S = 3600
+DEFAULT_SQL_TIMEOUT_MS = 2500
+DEFAULT_EXPORT_RATE_LIMIT_PER_MIN = 20
+EXPORT_RATE_WINDOW_S = 60.0
+DEFAULT_MAX_EXPORT_FILES = 50
+DEFAULT_MAX_EXPORT_BYTES = 50 * 1024 * 1024
 _analyst_email_timestamps: dict[str, list[float]] = {}
+_analyst_export_timestamps: dict[str, list[float]] = {}
 _SEAT_TURN_LOCKS: dict[str, asyncio.Lock] = {}
 
 
@@ -1039,7 +1045,25 @@ def reserve_or_increment_turn(
 # ── Read-Only SAFE_MASTER_COLUMNS SQLite Engine ────────────────────────────
 
 
+def _is_recursive_sql_allowed() -> bool:
+    raw = (os.environ.get("AIM_JOSHUA_ALLOW_RECURSIVE_SQL") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _get_sql_timeout_ms() -> int:
+    raw = (os.environ.get("AIM_JOSHUA_SQL_TIMEOUT_MS") or "").strip()
+    if not raw:
+        return DEFAULT_SQL_TIMEOUT_MS
+    try:
+        return max(5, min(60_000, int(raw)))
+    except ValueError:
+        return DEFAULT_SQL_TIMEOUT_MS
+
+
 def _make_sqlite_authorizer(raw_user_query: bool):
+    allow_recursive = (not raw_user_query) or _is_recursive_sql_allowed()
+    recursive_action = getattr(sqlite3, "SQLITE_RECURSIVE", None)
+
     def _authorizer(
         action: int,
         arg1: str | None,
@@ -1047,6 +1071,8 @@ def _make_sqlite_authorizer(raw_user_query: bool):
         dbname: str | None,
         source: str | None,
     ) -> int:
+        if recursive_action is not None and action == recursive_action and not allow_recursive:
+            return sqlite3.SQLITE_DENY
         if action not in _ALLOWED_SQLITE_ACTIONS:
             return sqlite3.SQLITE_DENY
         if action == sqlite3.SQLITE_FUNCTION:
@@ -1268,6 +1294,17 @@ def execute_safe_joshua_sql(
         else:
             effective_query = f"WITH {cte_body} {effective_query}"
 
+    timeout_s = _get_sql_timeout_ms() / 1000.0
+    timed_out = False
+    deadline = time.monotonic() + timeout_s
+
+    def _progress_deadline_guard() -> int:
+        nonlocal timed_out
+        if time.monotonic() >= deadline:
+            timed_out = True
+            return 1
+        return 0
+
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
@@ -1279,6 +1316,7 @@ def execute_safe_joshua_sql(
             conn.execute("PRAGMA query_only = ON")
             conn.row_factory = sqlite3.Row
             conn.set_authorizer(_make_sqlite_authorizer(raw_user_query=raw_user_query))
+            conn.set_progress_handler(_progress_deadline_guard, 2_000)
             cur = conn.cursor()
             cur.execute(effective_query, params)
             fetched = cur.fetchmany(min(max_rows, MAX_SQL_LIMIT))
@@ -1295,6 +1333,8 @@ def execute_safe_joshua_sql(
             conn.close()
         return {"ok": True, "rows": rows, "row_count": len(rows)}
     except Exception as exc:
+        if timed_out or "interrupted" in str(exc).lower():
+            return {"ok": False, "error": "SQL query exceeded execution time limit.", "rows": []}
         return {"ok": False, "error": f"SQL Error: {exc}", "rows": []}
 
 
@@ -1418,6 +1458,86 @@ def _is_allowed_export_column(col_name: str, allowed_db_cols: set[str]) -> bool:
     return True
 
 
+def _check_export_rate_limit(operator_id: str) -> None:
+    """Enforce per-seat sliding-window rate limit on POST /api/joshua/export (#370 / CONN-026)."""
+    raw_limit = (os.environ.get("AIM_JOSHUA_EXPORT_RATE_LIMIT_PER_MIN") or "").strip()
+    try:
+        limit = max(1, int(raw_limit)) if raw_limit else DEFAULT_EXPORT_RATE_LIMIT_PER_MIN
+    except ValueError:
+        limit = DEFAULT_EXPORT_RATE_LIMIT_PER_MIN
+
+    key = (operator_id or "default").strip()
+    now = time.monotonic()
+    cutoff = now - EXPORT_RATE_WINDOW_S
+    if len(_analyst_export_timestamps) > 1024:
+        for k, vals in list(_analyst_export_timestamps.items()):
+            pruned = [t for t in vals if t > cutoff]
+            if pruned:
+                _analyst_export_timestamps[k] = pruned
+            else:
+                _analyst_export_timestamps.pop(k, None)
+    recent = [t for t in _analyst_export_timestamps.get(key, []) if t > cutoff]
+    if len(recent) >= limit:
+        _analyst_export_timestamps[key] = recent
+        raise HTTPException(
+            status_code=429,
+            detail=f"Export rate limit exceeded ({limit} exports/min). Please wait a moment before exporting again.",
+        )
+    recent.append(now)
+    _analyst_export_timestamps[key] = recent
+
+
+def _enforce_exports_dir_quota(exports_dir: Path, keep_newest: Path | None = None) -> None:
+    """Bound per-seat `exports/` file count and total bytes by evicting oldest artifacts (#370 / CONN-026)."""
+    if not exports_dir.is_dir():
+        return
+    try:
+        max_files = max(1, int(os.environ.get("AIM_JOSHUA_MAX_EXPORT_FILES") or DEFAULT_MAX_EXPORT_FILES))
+    except ValueError:
+        max_files = DEFAULT_MAX_EXPORT_FILES
+    try:
+        max_bytes = max(16_384, int(os.environ.get("AIM_JOSHUA_MAX_EXPORT_BYTES") or DEFAULT_MAX_EXPORT_BYTES))
+    except ValueError:
+        max_bytes = DEFAULT_MAX_EXPORT_BYTES
+
+    entries: list[tuple[float, int, Path]] = []
+    for child in exports_dir.iterdir():
+        try:
+            if not child.is_file() or child.is_symlink():
+                continue
+            st = child.stat()
+            entries.append((st.st_mtime, st.st_size, child))
+        except OSError:
+            continue
+
+    entries.sort(key=lambda item: (item[0], item[2].name))
+    total_bytes = sum(item[1] for item in entries)
+    while entries and (len(entries) > max_files or total_bytes > max_bytes):
+        if len(entries) == 1 and keep_newest is not None and entries[0][2] == keep_newest:
+            if total_bytes > max_bytes:
+                try:
+                    keep_newest.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise HTTPException(status_code=413, detail="Export exceeds per-seat storage quota.")
+            break
+        _, sz, victim = entries.pop(0)
+        if keep_newest is not None and victim == keep_newest and entries:
+            _, sz2, victim2 = entries.pop(0)
+            total_bytes -= sz2
+            try:
+                victim2.unlink(missing_ok=True)
+            except OSError:
+                pass
+            entries.insert(0, (time.time(), sz, keep_newest))
+            continue
+        total_bytes -= sz
+        try:
+            victim.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _export_rows_to_workspace(
     ws_dir: Path,
     operator_id: str,
@@ -1430,7 +1550,7 @@ def _export_rows_to_workspace(
     safe_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", (filename_stem or "joshua_leads_export").strip()).strip("_")[:60]
     if not safe_stem:
         safe_stem = "joshua_leads_export"
-    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     rel_path = f"exports/{safe_stem}_{ts}.{clean_fmt}"
     full_path = _secure_ws_path(ws_dir, rel_path)
     full_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1469,6 +1589,8 @@ def _export_rows_to_workspace(
             writer.writeheader()
             for r in cleaned_rows:
                 writer.writerow({c: r.get(c, "") for c in ordered_cols})
+
+    _enforce_exports_dir_quota(full_path.parent, keep_newest=full_path)
 
     download_path = (
         f"/download/agent-{operator_id}"
@@ -4340,6 +4462,7 @@ async def export_joshua_table_endpoint(
 ) -> dict[str, Any]:
     """Zero-turn-cost 1-click CSV / XLSX table export from inline chat table previews."""
     _, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    _check_export_rate_limit(operator_id)
     rows = req.rows
     if req.sql_query.strip():
         db_path = ws_dir / "shared_database" / "joshua.db"
