@@ -1,0 +1,48 @@
+# Hardened Mode B Multi-Tenant Gateway systemd Unit Template (#373 / CONN-029)
+# Install path: /etc/systemd/system/aim-connect.service
+# Create dedicated unprivileged OS service user before enabling:
+#   sudo useradd --system --create-home --home-dir /var/lib/aim-analyst --shell /usr/sbin/nologin aim-analyst
+
+[Unit]
+Description=AIM-Connect Mode B Multi-Tenant Analyst Gateway (:8000)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aim-analyst
+Group=aim-analyst
+WorkingDirectory=/opt/aim-connect/backend
+EnvironmentFile=/opt/aim-connect/.env
+Environment=AIM_CONNECT_ROOT=/opt/aim-connect
+Environment=AIM_AUTH_DIR=/opt/aim-connect/auth_data
+Environment=AIM_ENABLE_HOSTED_MODULES=true
+Environment=AIM_ENABLE_PUBLIC_TUI_WS=false
+Environment=AIM_ALLOW_SUBSCRIBER_BYOK=false
+Environment=AIM_JOSHUA_SQL_TIMEOUT_MS=2500
+ExecStart=/opt/aim-connect/backend/venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000
+
+# Process & OOM survivability (#362)
+KillMode=process
+Restart=always
+RestartSec=3
+OOMPolicy=continue
+MemoryMax=2G
+CPUQuota=150%
+
+# Least-privilege filesystem & kernel sandboxing (#373 / CONN-029)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
+ReadOnlyPaths=/opt/aim-connect/backend /opt/aim-connect/frontend/dist
+ReadWritePaths=/opt/aim-connect/agent_workspaces /opt/aim-connect/auth_data
+
+[Install]
+WantedBy=multi-user.target

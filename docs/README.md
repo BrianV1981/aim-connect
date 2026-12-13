@@ -21,6 +21,7 @@ Both modes can run independently or pair across personal workstations and cloud 
 
 *   [**Agent Architecture & Handoff Guide**](./AGENT_ARCHITECTURE.md) — Complete `backend/` module map, 4-layer auth & session-prefix RBAC, WebSocket PTY & E2EE framing, and Mode A / Mode B boundaries.
 *   [**Sandbox Model (`bwrap`)**](./SANDBOX_MODEL.md) — Mode B Bubblewrap filesystem isolation, shell-free `argv` spawning, read-only CLI mounts, and one-shot secret injection.
+*   [**Mode B Least-Privilege `systemd` Isolation**](./MODE_B_SYSTEMD_ISOLATION.md) — Dedicated `User=aim-analyst` service sandboxing, cgroup `MemoryMax`/`CPUQuota` caps, and HTTP analyst gateway flags.
 *   [**Multi-Server Architecture**](./MULTI_SERVER_ARCHITECTURE.md) — Pairing multiple AIM-Connect servers via `node_identity.json`, mutual PWA `scope_extensions`, and FIDO2 Passkeys.
 
 ## 🌐 Deployment & Networking

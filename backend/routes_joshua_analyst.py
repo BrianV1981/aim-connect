@@ -1588,6 +1588,26 @@ def _enforce_exports_dir_quota(exports_dir: Path, keep_newest: Path | None = Non
             pass
 
 
+_PLAIN_NEGATIVE_NUM_RE = re.compile(r"^-(?:\d+(?:\.\d+)?|\.\d+)$")
+_CSV_FORMULA_LEAD_CHARS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _neutralize_csv_formula_cell(val: Any) -> Any:
+    """Prefix leading spreadsheet formula triggers in CSV cells while preserving negative numbers (#373 / CONN-029)."""
+    if val is None:
+        return ""
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return val
+    text = str(val)
+    if not text:
+        return ""
+    if text[0] in _CSV_FORMULA_LEAD_CHARS:
+        if text[0] == "-" and _PLAIN_NEGATIVE_NUM_RE.fullmatch(text.strip()):
+            return text
+        return f"'{text}"
+    return text
+
+
 def _export_rows_to_workspace(
     ws_dir: Path,
     operator_id: str,
@@ -1638,7 +1658,7 @@ def _export_rows_to_workspace(
             writer = csv.DictWriter(fh, fieldnames=ordered_cols)
             writer.writeheader()
             for r in cleaned_rows:
-                writer.writerow({c: r.get(c, "") for c in ordered_cols})
+                writer.writerow({c: _neutralize_csv_formula_cell(r.get(c, "")) for c in ordered_cols})
 
     _enforce_exports_dir_quota(full_path.parent, keep_newest=full_path)
 

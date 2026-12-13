@@ -80,6 +80,7 @@ def test_history_records_ttl_cache_avoids_redundant_scans_and_invalidates_on_db_
     monkeypatch.setenv("AIM_GROK_HOME", str(tmp_path / "no-grok"))
     monkeypatch.setenv("AIM_OPENCODE_DATA_DIR", str(tmp_path / "no-oc"))
     monkeypatch.setenv("AIM_FORENSICS_DIR", str(tmp_path / "no-vault"))
+    monkeypatch.setattr(rf, "AGENT_WORKSPACES_DIR", str(tmp_path / "no-workspaces"))
     rf.clear_history_caches()
 
     claude_scan_calls = 0
@@ -206,6 +207,7 @@ def test_opencode_scan_uses_sql_count_instead_of_loading_full_message_blobs(monk
     conn.close()
 
     monkeypatch.setenv("AIM_OPENCODE_DATA_DIR", str(oc_dir))
+    monkeypatch.setattr(rf, "AGENT_WORKSPACES_DIR", str(tmp_path / "no-workspaces"))
     rf.clear_history_caches()
     recs = rf._scan_opencode_session_records()
     assert len(recs) == 1
