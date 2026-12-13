@@ -191,18 +191,64 @@ def test_p0_1_webauthn_binds_username_prevents_escalation_or_demotion(monkeypatc
             main.VALID_API_TOKENS.pop(t, None)
 
 
-def test_p0_1_single_user_webauthn_enforces_stealth_passphrase_and_hides_allow_credentials(monkeypatch):
-    """P0-1: Single-user WebAuthn blocks unauthenticated allowCredentials oracle & enforces Stealth Passphrase + lockout."""
+def test_p0_1_single_user_webauthn_passwordless_by_default_and_optional_passphrase_gate(monkeypatch):
+    """P0-1 / #380: Single-user WebAuthn allows passwordless Passkey login by default (with /verify lockout & username binding) and supports opt-in AIM_WEBAUTHN_REQUIRE_PASSPHRASE=true."""
     monkeypatch.setattr(main, "users_db", None)
     monkeypatch.setattr(routes_webauthn, "users_db", None)
+    monkeypatch.delenv("AIM_WEBAUTHN_REQUIRE_PASSPHRASE", raising=False)
     client = TestClient(main.app, client=("127.0.0.1", 55375))
 
+    # 1. Default single-user mode (#380): passwordless Passkey options work with "admin", operator handle, or empty username
+    with patch.object(
+        routes_webauthn.webauthn_mgr,
+        "generate_authentication",
+        return_value={"challenge": "ch-default", "allowCredentials": [{"id": "cred-1"}]},
+    ):
+        for handle in ("admin", "Brian", ""):
+            res = client.post(
+                "/api/webauthn/authenticate/options",
+                headers={"CF-Connecting-IP": "198.51.100.87"},
+                json={"username": handle},
+            )
+            assert res.status_code == 200
+            assert res.json()["options"]["challenge"] == "ch-default"
+
+    with patch.object(routes_webauthn.webauthn_mgr, "verify_authentication", return_value=True), patch(
+        "routes_webauthn.save_tokens"
+    ):
+        ok_default = client.post(
+            "/api/webauthn/authenticate/verify",
+            headers={"CF-Connecting-IP": "198.51.100.87"},
+            json={"username": "Brian", "response": {"id": "cred-1"}},
+        )
+        assert ok_default.status_code == 200
+        tok = ok_default.json()["token"]
+        assert main.VALID_API_TOKENS[tok]["username"] == "admin"
+        main.VALID_API_TOKENS.pop(tok, None)
+
+    # Failed /authenticate/verify assertions still increment IP lockout -> 429
+    with patch.object(routes_webauthn.webauthn_mgr, "verify_authentication", return_value=False):
+        for _ in range(main.MAX_AUTH_ATTEMPTS):
+            bad_v = client.post(
+                "/api/webauthn/authenticate/verify",
+                headers={"CF-Connecting-IP": "198.51.100.86"},
+                json={"username": "admin", "response": {"id": "cred-1"}},
+            )
+            assert bad_v.status_code == 401
+        locked_v = client.post(
+            "/api/webauthn/authenticate/verify",
+            headers={"CF-Connecting-IP": "198.51.100.86"},
+            json={"username": "admin", "response": {"id": "cred-1"}},
+        )
+        assert locked_v.status_code == 429
+
+    # 2. Opt-in AIM_WEBAUTHN_REQUIRE_PASSPHRASE=true enforces Stealth Passphrase pre-gate & lockout
+    monkeypatch.setenv("AIM_WEBAUTHN_REQUIRE_PASSPHRASE", "true")
     with patch.object(
         routes_webauthn.webauthn_mgr,
         "generate_authentication",
         return_value={"challenge": "ch1", "allowCredentials": [{"id": "secret-cred-id"}]},
     ) as mock_gen_auth:
-        # 1. Unauthenticated probe without valid Stealth Passphrase gets 401 and NEVER leaks allowCredentials
         probe = client.post(
             "/api/webauthn/authenticate/options",
             headers={"CF-Connecting-IP": "198.51.100.88"},
@@ -212,7 +258,6 @@ def test_p0_1_single_user_webauthn_enforces_stealth_passphrase_and_hides_allow_c
         assert "secret-cred-id" not in probe.text
         assert mock_gen_auth.call_count == 0
 
-        # 2. Valid Stealth Passphrase (sent via AuthScreen's username field or explicit passphrase) succeeds
         legit_opts = client.post(
             "/api/webauthn/authenticate/options",
             headers={"CF-Connecting-IP": "198.51.100.89"},
@@ -221,7 +266,6 @@ def test_p0_1_single_user_webauthn_enforces_stealth_passphrase_and_hides_allow_c
         assert legit_opts.status_code == 200
         assert legit_opts.json()["options"]["challenge"] == "ch1"
 
-    # 3. Repeated bad passphrases on /authenticate/options trigger IP lockout (429)
     for _ in range(main.MAX_AUTH_ATTEMPTS):
         r = client.post(
             "/api/webauthn/authenticate/options",
@@ -236,7 +280,6 @@ def test_p0_1_single_user_webauthn_enforces_stealth_passphrase_and_hides_allow_c
     )
     assert locked.status_code == 429
 
-    # 4. /authenticate/verify also rejects missing/wrong Stealth Passphrase even if assertion would verify
     with patch.object(routes_webauthn.webauthn_mgr, "verify_authentication", return_value=True), patch(
         "routes_webauthn.save_tokens"
     ):

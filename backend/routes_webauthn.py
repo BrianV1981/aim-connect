@@ -20,6 +20,7 @@ router = APIRouter()
 logger = logging.getLogger("aim-connect")
 _HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9.-]{1,253}$")
 _INIT_ADMIN_PASSPHRASE_HASH = admin_passphrase_hash
+_INIT_USERS_DB = users_db
 
 
 def _effective_request_host(request: Request) -> str:
@@ -138,14 +139,23 @@ def _check_bcrypt_secret(secret: str, hashed: str) -> bool:
         return False
 
 
+def _is_single_user_passphrase_required() -> bool:
+    return (os.environ.get("AIM_WEBAUTHN_REQUIRE_PASSPHRASE") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def _resolve_authenticated_webauthn_user(
     raw_username: str,
     raw_passphrase: str,
     client_ip: str,
     now: float,
 ) -> tuple[str, dict]:
-    """Validate Stealth Passphrase / multi-user identity before returning allowCredentials or minting tokens (#374)."""
-    active_users = users_db if users_db is not None else None
+    """Resolve multi-user WebAuthn identity (with passphrase check) or single-user passwordless Passkey (#374, #380)."""
+    active_users = users_db if users_db is not _INIT_USERS_DB else main.users_db
     uname = (raw_username or "").strip()
     pphrase = (raw_passphrase or "").strip()
 
@@ -175,16 +185,17 @@ def _resolve_authenticated_webauthn_user(
                     return cand_name, cand_cfg
         _reject()
 
-    eff_pp_hash = (
-        admin_passphrase_hash
-        if admin_passphrase_hash != _INIT_ADMIN_PASSPHRASE_HASH
-        else main.admin_passphrase_hash
-    )
-    eff_pp_hash = (eff_pp_hash or "").strip()
-    if eff_pp_hash:
-        candidate = pphrase or (uname if uname != "admin" else "") or uname
-        if not _check_bcrypt_secret(candidate, eff_pp_hash):
-            _reject()
+    if _is_single_user_passphrase_required():
+        eff_pp_hash = (
+            admin_passphrase_hash
+            if admin_passphrase_hash != _INIT_ADMIN_PASSPHRASE_HASH
+            else main.admin_passphrase_hash
+        )
+        eff_pp_hash = (eff_pp_hash or "").strip()
+        if eff_pp_hash:
+            candidate = pphrase or (uname if uname != "admin" else "") or uname
+            if not _check_bcrypt_secret(candidate, eff_pp_hash):
+                _reject()
 
     return "admin", {"role": "admin", "prefix": ""}
 
@@ -193,7 +204,7 @@ def _resolve_registered_token_username(x_api_token: str | None) -> str:
     role, _prefix, username = _get_token_identity(x_api_token)
     if username:
         return username
-    active_users = users_db if users_db is not None else main.users_db
+    active_users = users_db if users_db is not _INIT_USERS_DB else main.users_db
     if role == "admin" and not active_users:
         return "admin"
     raise HTTPException(status_code=401, detail="Token missing bound username")
@@ -242,7 +253,7 @@ def webauthn_auth_verify(req: WebAuthnAuthVerifyReq, request: Request):
     user_name, user_cfg = _resolve_authenticated_webauthn_user(
         req.username, req.passphrase, client_ip, now
     )
-    active_users = users_db if users_db is not None else None
+    active_users = users_db if users_db is not _INIT_USERS_DB else main.users_db
     success = webauthn_mgr.verify_authentication(user_name, req.response, rp_id=rp_id, origin=origin)
     if not success:
         attempts = main.record_auth_failure(client_ip, now)

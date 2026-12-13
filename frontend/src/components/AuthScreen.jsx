@@ -71,16 +71,11 @@ export default function AuthScreen({
 
   const handleWebAuthnLogin = async (e) => {
     e.preventDefault();
-    if (!passphrase) {
-      setWebAuthnError('Please enter your Name (Stealth Passphrase) first.');
-      return;
-    }
-
     setIsWebAuthnLoading(true);
     setWebAuthnError('');
 
     try {
-      const result = await authenticateWebAuthn(passphrase);
+      const result = await authenticateWebAuthn((passphrase || '').trim() || 'admin');
       if (result.success) {
         onWebAuthnLogin(result.token, e2eeSecret, result.buildId);
       } else {
