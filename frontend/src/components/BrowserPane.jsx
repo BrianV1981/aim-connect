@@ -11,6 +11,10 @@ import {
   popRecentlyClosedTab,
   pushRecentlyClosedTab,
 } from '../browserTabHistoryUtils';
+import {
+  resolveScreencastFrameSrc,
+  shouldAutoEnableOperatorControl,
+} from '../browserFrameUtils';
 import { computeBrowserWsReconnectDelay } from '../asyncSessionGuards';
 import Icon from './Icons';
 
@@ -81,6 +85,7 @@ export default function BrowserPane({
   const hudTimerRef = useRef(null);
   const lastMoveSentRef = useRef(0);
   const touchLastYRef = useRef(null);
+  const urlInputRef = useRef(null);
   const urlInputFocusedRef = useRef(false);
   const lastAutoSyncedSessionRef = useRef('');
   const preferredTargetIdRef = useRef(preferredTargetId);
@@ -222,7 +227,9 @@ export default function BrowserPane({
               activeTargetRef.current = msg.target_id;
               setActiveTargetId(msg.target_id);
             }
-            if (msg.url !== undefined) setAddressInput(msg.url);
+            if (msg.url !== undefined && !urlInputFocusedRef.current) {
+              setAddressInput(msg.url);
+            }
             refreshStatus();
           } else if (msg.type === 'daemon_offline') {
             setDaemonRunning(false);
@@ -298,6 +305,8 @@ export default function BrowserPane({
 
             const canvas = canvasRef.current;
             if (!canvas) return;
+            const frameSrc = resolveScreencastFrameSrc(msg.data);
+            if (!frameSrc) return;
             const img = new Image();
             img.onload = () => {
               if (!canvasRef.current) return;
@@ -308,13 +317,7 @@ export default function BrowserPane({
               const ctx = canvasRef.current.getContext('2d');
               if (ctx) ctx.drawImage(img, 0, 0, dw, dh);
             };
-            img.src =
-              msg.data.startsWith('data:') ||
-              msg.data.startsWith('./') ||
-              msg.data.startsWith('/') ||
-              msg.data.startsWith('http')
-                ? msg.data
-                : `data:image/jpeg;base64,${msg.data}`;
+            img.src = frameSrc;
           }
         } catch {
           /* ignore malformed frame */
@@ -502,7 +505,7 @@ export default function BrowserPane({
     try {
       const res = await fetch('/api/browser/start', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(),
         body: JSON.stringify({ mode: 'auto', url: addressInput || 'https://example.com' }),
       });
       const data = await res.json();
@@ -525,26 +528,42 @@ export default function BrowserPane({
 
   const handleNewTab = async (initialUrl = 'about:blank') => {
     try {
+      const targetUrl = initialUrl || 'about:blank';
       const res = await fetch('/api/browser/tabs', {
         method: 'POST',
         headers: authHeaders(),
-        body: JSON.stringify({ url: initialUrl || 'about:blank', lease: '', background: false }),
+        body: JSON.stringify({ url: targetUrl, lease: '', background: false }),
       });
       if (!res.ok) return;
       const data = await res.json();
       if (data.tabs) setTabs(data.tabs.filter((t) => !closingIdsRef.current.has(t.id)));
+      setControlMode(true);
       if (data.tab?.id) {
-        handleSelectTab({ id: data.tab.id, url: data.tab.url || initialUrl || 'about:blank' });
+        const createdUrl = data.tab.url || targetUrl;
+        handleSelectTab({ id: data.tab.id, url: createdUrl });
+        if (targetUrl === 'about:blank') {
+          urlInputFocusedRef.current = true;
+          setAddressInput('');
+          setTimeout(() => {
+            urlInputRef.current?.focus();
+          }, 20);
+        }
       }
     } catch {}
   };
 
   const detachActiveViewportStream = () => {
+    if (wsReconnectTimerRef.current) {
+      clearTimeout(wsReconnectTimerRef.current);
+      wsReconnectTimerRef.current = null;
+    }
     if (wsRef.current) {
-      try {
-        wsRef.current.close();
-      } catch {}
+      const prev = wsRef.current;
       wsRef.current = null;
+      try {
+        prev._disposed = true;
+        prev.close();
+      } catch {}
     }
     setConsoleErrors([]);
     setFailedRequests([]);
@@ -780,6 +799,10 @@ export default function BrowserPane({
     if (tabs.length === 0 || !activeTargetRef.current) {
       handleNewTab(addressInput.trim());
       return;
+    }
+    const curTab = tabs.find((t) => t.id === activeTargetRef.current) || null;
+    if (shouldAutoEnableOperatorControl(curTab)) {
+      setControlMode(true);
     }
     sendWs({ type: 'navigate', url: addressInput.trim() });
   };
@@ -1166,7 +1189,7 @@ export default function BrowserPane({
       try {
         const res = await fetch('/api/browser/start', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders(),
           body: JSON.stringify({ mode: 'auto', url: fav.url }),
         });
         const data = await res.json();
@@ -1333,7 +1356,7 @@ export default function BrowserPane({
     try {
       const res = await fetch('/api/browser/screenshot', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders(),
         body: JSON.stringify({
           target_id: activeTargetId || '',
           session: originSession,
@@ -2141,6 +2164,7 @@ export default function BrowserPane({
           <Icon name="refresh" size={11} />
         </button>
         <input
+          ref={urlInputRef}
           type="text"
           className="cp-url-input"
           placeholder="https://... or localhost:5173"

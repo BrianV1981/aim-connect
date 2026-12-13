@@ -435,8 +435,10 @@ function App() {
   );
   const handleBrowserTargetChange = useCallback(
     (targetId, sessionName) => {
+      const nextTargetId = targetId || '';
+      setPreferredBrowserTargetId(nextTargetId);
       persistSessionLayout(sessionName || activeSessionRef.current, {
-        browserTargetId: targetId || '',
+        browserTargetId: nextTargetId,
       });
     },
     [persistSessionLayout]

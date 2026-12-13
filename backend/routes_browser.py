@@ -1334,38 +1334,49 @@ async def resume_from_clean_signin(req: CleanSignInResumeRequest | None = None):
 
 
 async def _cdp_open_tab(clean_url: str, background: bool = False) -> dict:
-    """Create a CDP page tab, using Target.createTarget(background=True) when isolating background agent leases (#326)."""
+    """Create a CDP page tab, isolating headless tabs via newWindow=True so concurrent tabs stay visible (#326, #382)."""
     port = _get_cdp_port()
-    if background:
+    try:
+        ver = await _cdp_http_json("/json/version", timeout=1.5)
+    except Exception:
+        ver = {}
+    ua_sig = f"{(ver or {}).get('User-Agent', '')} {(ver or {}).get('Browser', '')}"
+    is_headless = bool(re.search(r"headlesschrome", ua_sig, re.IGNORECASE))
+    raw_bws = (ver or {}).get("webSocketDebuggerUrl") or ""
+
+    if raw_bws and (is_headless or background):
         try:
-            ver = await _cdp_http_json("/json/version", timeout=1.5)
-            raw_bws = (ver or {}).get("webSocketDebuggerUrl") or ""
-            if raw_bws:
-                bws_url = _validate_cdp_browser_ws_url(raw_bws, port)
-                async with websockets.connect(bws_url, max_size=4 * 1024 * 1024) as bws:
-                    await bws.send(
-                        json.dumps(
-                            {
-                                "id": 1,
-                                "method": "Target.createTarget",
-                                "params": {"url": clean_url, "background": True},
-                            }
-                        )
+            bws_url = _validate_cdp_browser_ws_url(raw_bws, port)
+            create_params: dict[str, Any] = {
+                "url": clean_url,
+                "background": bool(background),
+            }
+            if is_headless:
+                create_params["newWindow"] = True
+            async with websockets.connect(bws_url, max_size=4 * 1024 * 1024) as bws:
+                await bws.send(
+                    json.dumps(
+                        {
+                            "id": 1,
+                            "method": "Target.createTarget",
+                            "params": create_params,
+                        }
                     )
-                    while True:
-                        raw_msg = await asyncio.wait_for(bws.recv(), timeout=3.0)
-                        parsed = json.loads(raw_msg)
-                        if parsed.get("id") == 1:
-                            tid = ((parsed.get("result") or {}).get("targetId") or "").strip()
-                            if tid:
-                                return {
-                                    "id": tid,
-                                    "type": "page",
-                                    "title": "",
-                                    "url": clean_url,
-                                    "webSocketDebuggerUrl": f"ws://{CDP_LOOPBACK_HOST}:{port}/devtools/page/{tid}",
-                                }
-                            break
+                )
+                while True:
+                    raw_msg = await asyncio.wait_for(bws.recv(), timeout=3.0)
+                    parsed = json.loads(raw_msg)
+                    if parsed.get("id") == 1:
+                        tid = ((parsed.get("result") or {}).get("targetId") or "").strip()
+                        if tid:
+                            return {
+                                "id": tid,
+                                "type": "page",
+                                "title": "",
+                                "url": clean_url,
+                                "webSocketDebuggerUrl": f"ws://{CDP_LOOPBACK_HOST}:{port}/devtools/page/{tid}",
+                            }
+                        break
         except Exception:
             pass
 
@@ -2095,6 +2106,8 @@ class _CdpPageBridge:
         self._msg_id = 0
         self._pending: dict[int, asyncio.Future] = {}
         self._reader_task: asyncio.Task | None = None
+        self._initial_frame_task: asyncio.Task | None = None
+        self._frames_sent = 0
         self._closed = False
         init_ce, init_fr = _read_disk_tab_telemetry(target_id)
         self._console_errors: list[dict] = list(init_ce)
@@ -2200,6 +2213,40 @@ class _CdpPageBridge:
                 "everyNthFrame": 1,
             },
         )
+        if self._initial_frame_task and not self._initial_frame_task.done():
+            self._initial_frame_task.cancel()
+        self._initial_frame_task = asyncio.create_task(self._ensure_initial_frame())
+
+    async def _ensure_initial_frame(self) -> None:
+        """Guarantee an initial painted JPEG frame even when a static/cached tab emits zero compositor damage (#382)."""
+        try:
+            await asyncio.sleep(0.18)
+            if self._closed or self._frames_sent > 0:
+                return
+            cap = await self.send_cmd(
+                "Page.captureScreenshot",
+                {"format": "jpeg", "quality": 70},
+                timeout=2.0,
+            )
+            b64 = str((cap or {}).get("data") or "").strip()
+            if b64 and not self._closed and self._frames_sent == 0:
+                self._frames_sent += 1
+                await self.client_ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "frame",
+                            "target_id": self.target_id,
+                            "data": b64,
+                            "metadata": {
+                                "deviceWidth": self.viewport_width,
+                                "deviceHeight": self.viewport_height,
+                                "pageScaleFactor": 1,
+                            },
+                        }
+                    )
+                )
+        except BaseException:
+            pass
 
     async def resize_viewport(self, width: int, height: int) -> None:
         w = _clamp_viewport_dim(width, self.viewport_width)
@@ -2241,6 +2288,7 @@ class _CdpPageBridge:
                 method = msg.get("method")
                 params = msg.get("params") or {}
                 if method == "Page.screencastFrame":
+                    self._frames_sent += 1
                     session_id = params.get("sessionId")
                     if session_id is not None and not self._closed:
                         try:
@@ -2406,6 +2454,12 @@ class _CdpPageBridge:
                 )
         except Exception:
             pass
+        if self._initial_frame_task:
+            self._initial_frame_task.cancel()
+            try:
+                await self._initial_frame_task
+            except BaseException:
+                pass
         if self._reader_task:
             self._reader_task.cancel()
             try:
@@ -2433,11 +2487,7 @@ async def _resolve_target_ws(target_id: str = "") -> tuple[str, str, dict]:
     if chosen is None and tabs:
         chosen = tabs[0]
     if chosen is None:
-        encoded = urllib.parse.quote("about:blank", safe="")
-        try:
-            created = await _cdp_http_json(f"/json/new?{encoded}", method="PUT", timeout=3.0)
-        except Exception:
-            created = await _cdp_http_json(f"/json/new?{encoded}", method="GET", timeout=3.0)
+        created = await _cdp_open_tab("about:blank", background=False)
         chosen = {
             "id": created.get("id", ""),
             "title": created.get("title") or "(untitled)",
