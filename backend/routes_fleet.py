@@ -4,6 +4,7 @@ import logging
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 from dashboard_jwt import verify_dashboard_jwt
+from feature_flags import ALLOWED_PUBLIC_TUI_PURPOSES, is_public_tui_ws_enabled
 from ws_handler import resolve_workspace_id_for_email, legacy_sanitize_email
 
 router = APIRouter()
@@ -16,6 +17,19 @@ async def delete_fleet_session(agent_id: str, token: str = Query(None)):
         
     try:
         payload = verify_dashboard_jwt(token)
+    except Exception as e:
+        logger.error(f"Fleet delete error: {e}")
+        return JSONResponse({"error": "Token parsing failed"}, status_code=401)
+
+    if not is_public_tui_ws_enabled():
+        return JSONResponse({"error": "Public TUI fleet routes are disabled"}, status_code=403)
+    purpose = str(payload.get("p") or "").strip()
+    if purpose and purpose not in ALLOWED_PUBLIC_TUI_PURPOSES:
+        return JSONResponse({"error": "Token purpose not permitted for fleet TUI routes"}, status_code=403)
+    if payload.get("ro") is True or str(payload.get("ro") or "").strip().lower() in ("1", "true", "yes"):
+        return JSONResponse({"error": "Read-only token cannot delete sessions"}, status_code=403)
+
+    try:
         email = payload["e"]
 
         workspace_id = resolve_workspace_id_for_email(email)
@@ -49,6 +63,16 @@ async def get_fleet_sessions(agent_id: str, token: str = Query(None)):
         
     try:
         payload = verify_dashboard_jwt(token)
+    except Exception:
+        return JSONResponse({"error": "Token Parsing Failed"}, status_code=401)
+
+    if not is_public_tui_ws_enabled():
+        return JSONResponse({"error": "Public TUI fleet routes are disabled"}, status_code=403)
+    purpose = str(payload.get("p") or "").strip()
+    if purpose and purpose not in ALLOWED_PUBLIC_TUI_PURPOSES:
+        return JSONResponse({"error": "Token purpose not permitted for fleet TUI routes"}, status_code=403)
+
+    try:
         email = payload["e"]
 
         workspace_id = resolve_workspace_id_for_email(email)

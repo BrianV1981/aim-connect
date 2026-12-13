@@ -46,13 +46,17 @@ def test_mode_a_ws_rejects_gateway_jwt_with_4003(monkeypatch):
 def test_admin_cli_harness_enforces_server_side_email_allowlist(monkeypatch, tmp_path):
     """#347: 'harness': 'admin-cli' must fail closed unless JWT email is in AIM_ADMIN_CLI_EMAILS."""
     monkeypatch.setenv("AIM_ENABLE_HOSTED_MODULES", "true")
+    monkeypatch.setenv("AIM_ENABLE_PUBLIC_TUI_WS", "true")
     monkeypatch.setenv("AIM_GATEWAY_SIGNING_SECRET", TEST_SECRET)
     monkeypatch.setenv("AIM_ADMIN_CLI_EMAILS", "operator@example.org")
     monkeypatch.setattr(ws_handler, "AGENT_WORKSPACES_DIR", str(tmp_path))
     monkeypatch.setattr(ws_handler, "resolve_workspace_id_for_email", lambda _e: TEST_WID)
     (tmp_path / f"agent-{TEST_WID}").mkdir(parents=True)
 
-    unlisted_tok = _mint_jwt("subscriber@example.org")
+    payload = {"p": "web-session", "e": "subscriber@example.org", "exp": int(time.time()) + 3600}
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode("utf-8")).decode("ascii").rstrip("=")
+    sig = base64.urlsafe_b64encode(hmac.new(TEST_SECRET.encode("utf-8"), body.encode("utf-8"), hashlib.sha256).digest()).decode("ascii").rstrip("=")
+    unlisted_tok = f"{body}.{sig}"
     client = TestClient(main.app, client=("127.0.0.1", 54701))
     with pytest.raises(WebSocketDisconnect) as exc:
         with client.websocket_connect("/ws") as ws:

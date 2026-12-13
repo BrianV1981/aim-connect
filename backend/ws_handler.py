@@ -174,12 +174,18 @@ def build_public_sandbox_bwrap_argv(
     """Construct explicit shell-free bwrap argv list for Mode B subscriber sandboxes (#347)."""
     import glob as _glob
 
+    from feature_flags import is_bwrap_unshare_net_enabled
+
     clean_harness = (harness or "opencode").strip().lower()
     if clean_harness not in ALLOWED_PUBLIC_HARNESSES:
         raise ValueError(f"Unsupported public harness: {clean_harness!r}")
 
+    net_flags = ["--unshare-net"] if is_bwrap_unshare_net_enabled() else []
     base_bwrap: list[str] = [
         "bwrap",
+        "--unshare-pid",
+        "--die-with-parent",
+        *net_flags,
         "--ro-bind", "/", "/",
         "--dev", "/dev",
         "--proc", "/proc",
@@ -945,9 +951,11 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                         )
                         _cleanup_admin_pty_entry(stale_entry)
             elif "." in token:
-                if not is_hosted_modules_enabled():
-                    logger.warning("Rejected gateway JWT on /ws because AIM_ENABLE_HOSTED_MODULES is disabled")
-                    await websocket.close(code=4003, reason="Hosted modules disabled")
+                from feature_flags import ALLOWED_PUBLIC_TUI_PURPOSES, is_public_tui_ws_enabled
+
+                if not is_hosted_modules_enabled() or not is_public_tui_ws_enabled():
+                    logger.warning("Rejected gateway JWT on /ws because AIM_ENABLE_PUBLIC_TUI_WS is disabled")
+                    await websocket.close(code=4003, reason="Public TUI WebSocket disabled")
                     return
                 clean_harness_req = str(client_harness or "opencode").strip().lower()
                 if clean_harness_req not in ALLOWED_PUBLIC_HARNESSES:
@@ -956,6 +964,14 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                 client_harness = clean_harness_req
                 try:
                     payload = verify_dashboard_jwt(token)
+                    tok_purpose = str(payload.get("p") or "").strip()
+                    if tok_purpose and tok_purpose not in ALLOWED_PUBLIC_TUI_PURPOSES:
+                        logger.warning("Rejected non-TUI purpose=%r JWT on /ws", tok_purpose)
+                        await websocket.close(code=4003, reason="Token purpose not permitted on TUI WebSocket")
+                        return
+                    if payload.get("ro") is True or str(payload.get("ro") or "").strip().lower() in ("1", "true", "yes"):
+                        await websocket.close(code=4003, reason="Read-only token not permitted on TUI WebSocket")
+                        return
                     email = payload["e"]
                     jwt_operator_email = str(email).strip().lower()
                     if (

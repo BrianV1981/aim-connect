@@ -53,6 +53,25 @@ def is_hosted_modules_enabled(env: Mapping[str, str] | None = None) -> bool:
     return False
 
 
+ALLOWED_PUBLIC_TUI_PURPOSES = frozenset({"web-session", "tui-session"})
+
+
+def is_public_tui_ws_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True only when legacy Mode B TUI WebSocket / Grok OAuth / Fleet sub-sessions are explicitly enabled (#372 / CONN-028)."""
+    source = os.environ if env is None else env
+    if not is_hosted_modules_enabled(source):
+        return False
+    raw = (source.get("AIM_ENABLE_PUBLIC_TUI_WS") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def is_bwrap_unshare_net_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when AIM_BWRAP_UNSHARE_NET=true isolates sandbox network namespaces (#372 / CONN-028)."""
+    source = os.environ if env is None else env
+    raw = (source.get("AIM_BWRAP_UNSHARE_NET") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def require_hosted_modules_enabled() -> None:
     if not is_hosted_modules_enabled():
         raise HTTPException(

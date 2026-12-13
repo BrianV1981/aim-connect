@@ -145,6 +145,9 @@ def test_dashboard_jwt_verifier_is_dry_across_agents_ws_fleet_and_api(monkeypatc
     assert client.delete("/api/fleet/sessions/agent-foreign").status_code == 401
     assert client.delete(f"/api/fleet/sessions/agent-foreign?token={forged_tok}").status_code == 401
     assert client.delete(f"/api/fleet/sessions/agent-foreign?token={expired_tok}").status_code == 401
+    # Opt-in TUI fleet route check (#372 defaults AIM_ENABLE_PUBLIC_TUI_WS=false)
+    monkeypatch.setenv("AIM_ENABLE_HOSTED_MODULES", "true")
+    monkeypatch.setenv("AIM_ENABLE_PUBLIC_TUI_WS", "true")
     assert client.delete(f"/api/fleet/sessions/agent-foreign?token={valid_tok}").status_code == 403
 
     fake_proc = AsyncMock()

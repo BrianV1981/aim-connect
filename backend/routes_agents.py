@@ -171,9 +171,20 @@ def save_integrations(agent_id: str, req: IntegrationRequest):
         
     return {"status": "success"}
 
-def _workspace_dir_from_token(token: str) -> tuple[str, str]:
+def _workspace_dir_from_token(token: str, *, require_public_tui: bool = False) -> tuple[str, str]:
     """JWT email → (workspace_id, absolute workspace dir). Always registry op_*."""
     payload = _verify_dashboard_jwt(token)
+    if require_public_tui:
+        from feature_flags import ALLOWED_PUBLIC_TUI_PURPOSES, is_public_tui_ws_enabled
+
+        if not is_public_tui_ws_enabled():
+            raise HTTPException(
+                status_code=403,
+                detail="Public TUI / Grok OAuth routes are disabled (set AIM_ENABLE_PUBLIC_TUI_WS=true to enable).",
+            )
+        purpose = str(payload.get("p") or "").strip()
+        if purpose and purpose not in ALLOWED_PUBLIC_TUI_PURPOSES:
+            raise HTTPException(status_code=403, detail="Token purpose is not permitted for TUI OAuth routes.")
     email = payload.get("e") or ""
     wid = resolve_workspace_id_for_email(email)
     return wid, os.path.join(AGENT_WORKSPACES_DIR, f"agent-{wid}")
@@ -206,7 +217,7 @@ async def joshua_ready(token: str = "", harness: str = "opencode"):
 
 @router.post("/api/grok/oauth/init", dependencies=[Depends(require_hosted_modules_enabled)])
 async def init_grok_oauth(agent_id: str = "", token: str = "", force: str = ""):
-    wid, workspace_dir = _workspace_dir_from_token(token)
+    wid, workspace_dir = _workspace_dir_from_token(token, require_public_tui=True)
     os.makedirs(os.path.join(workspace_dir, "grok_data"), exist_ok=True)
     auth_file = grok_auth_path(workspace_dir)
     # Do not throw away a good token unless the operator asked to force reauth.
@@ -220,6 +231,8 @@ async def init_grok_oauth(agent_id: str = "", token: str = "", force: str = ""):
     
     grok_argv = [
         "bwrap",
+        "--unshare-pid",
+        "--die-with-parent",
         "--ro-bind", "/", "/",
         "--dev", "/dev",
         "--proc", "/proc",
@@ -315,7 +328,7 @@ async def init_grok_oauth(agent_id: str = "", token: str = "", force: str = ""):
 
 @router.get("/api/grok/oauth/status", dependencies=[Depends(require_hosted_modules_enabled)])
 async def get_grok_oauth_status(agent_id: str = "", token: str = ""):
-    wid, workspace_dir = _workspace_dir_from_token(token)
+    wid, workspace_dir = _workspace_dir_from_token(token, require_public_tui=True)
     if grok_auth_ready(workspace_dir):
         return {"status": "success", "workspace_id": wid, "source": "disk"}
     mem = grok_oauth_processes.get(wid)

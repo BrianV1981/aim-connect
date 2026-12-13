@@ -63,6 +63,10 @@ def verify_gateway_jwt(
         raise HTTPException(status_code=401, detail="Token Verification Failed")
 
     purpose = str(payload_data.get("p") or "").strip()
+    if purpose == "sandbox-email-relay" and (
+        allowed_purposes is None or "sandbox-email-relay" not in allowed_purposes
+    ):
+        raise HTTPException(status_code=401, detail="Invalid token purpose")
     if require_purpose and not purpose:
         raise HTTPException(status_code=401, detail="Invalid token purpose")
     if allowed_purposes is not None and purpose and purpose not in allowed_purposes:
@@ -84,7 +88,16 @@ def verify_gateway_jwt(
     return payload_data, raw_tok
 
 
-def verify_dashboard_jwt(token: str) -> dict:
+def verify_dashboard_jwt(
+    token: str,
+    *,
+    allowed_purposes: Collection[str] | None = None,
+    require_purpose: bool = False,
+) -> dict:
     """Verify a dashboard magic-link HMAC-SHA256 JWT."""
-    payload_data, _ = verify_gateway_jwt(token=token)
+    payload_data, _ = verify_gateway_jwt(
+        token=token,
+        allowed_purposes=allowed_purposes,
+        require_purpose=require_purpose,
+    )
     return payload_data

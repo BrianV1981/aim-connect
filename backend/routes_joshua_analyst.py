@@ -336,6 +336,28 @@ def _pad_b64(s: str) -> str:
     return s + "=" * (-len(s) % 4)
 
 
+def _is_truthy_ro_claim(payload: dict[str, Any]) -> bool:
+    raw = payload.get("ro")
+    if raw is True:
+        return True
+    if isinstance(raw, (int, float)) and raw == 1:
+        return True
+    if isinstance(raw, str) and raw.strip().lower() in ("1", "true", "yes"):
+        return True
+    return False
+
+
+def _is_token_read_only(raw_token: str) -> bool:
+    try:
+        parts = (raw_token or "").split(".")
+        if len(parts) != 2:
+            return False
+        payload = json.loads(base64.urlsafe_b64decode(_pad_b64(parts[0])).decode("utf-8"))
+        return isinstance(payload, dict) and _is_truthy_ro_claim(payload)
+    except Exception:
+        return False
+
+
 def verify_analyst_jwt(
     token: str = "",
     authorization: str | None = None,
@@ -357,9 +379,17 @@ def verify_analyst_jwt(
 def _resolve_seat_context(
     token: str = "",
     authorization: str | None = None,
+    *,
+    require_writable: bool = False,
 ) -> tuple[str, str, Path, str]:
     """Return (seat_email, operator_id, workspace_dir, raw_token)."""
     email, raw_tok = verify_analyst_jwt(token=token, authorization=authorization)
+    is_ro = _is_token_read_only(raw_tok)
+    if require_writable and is_ro:
+        raise HTTPException(
+            status_code=403,
+            detail="Read-only mirror session cannot modify customer workspace state.",
+        )
     wid = re.sub(r"[^a-zA-Z0-9_-]", "_", resolve_workspace_id_for_email(email))
     if not wid or ".." in wid:
         raise HTTPException(status_code=400, detail="Invalid workspace identifier")
@@ -369,7 +399,7 @@ def _resolve_seat_context(
     if not ws_dir.is_relative_to(workspaces_root):
         raise HTTPException(status_code=403, detail="Workspace boundary violation")
 
-    if not ws_dir.exists():
+    if not ws_dir.exists() and not is_ro:
         # Provision minimal sovereign skeleton on-demand if directory does not exist yet
         ws_dir.mkdir(parents=True, exist_ok=True)
         (ws_dir / "shared_database").mkdir(exist_ok=True)
@@ -828,7 +858,7 @@ def _search_seat_history_fts(
     limit: int = 30,
 ) -> list[dict[str, Any]]:
     q_raw = (query or "").strip()
-    if not q_raw:
+    if not q_raw or not (ws_dir / "conversations.db").is_file():
         return []
     capped = max(1, min(60, int(limit or 30)))
     conn = _open_conversations_db(ws_dir)
@@ -929,9 +959,21 @@ def get_seat_usage(
     seat_email: str,
     *,
     signed_quota_limit: int | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     month = _current_billing_month()
     base_limit = _get_monthly_limit()
+    if read_only and not (ws_dir / "conversations.db").is_file():
+        eff_limit = max(base_limit, int(signed_quota_limit or 0))
+        return {
+            "operator_id": operator_id,
+            "seat_email": seat_email,
+            "billing_month": month,
+            "query_count": 0,
+            "monthly_limit": eff_limit,
+            "remaining": eff_limit,
+            "byok_query_count": 0,
+        }
     conn = _open_conversations_db(ws_dir)
     try:
         row = conn.execute(
@@ -3763,7 +3805,11 @@ def _list_threads_for_seat(
     operator_id: str,
     seat_email: str,
     search_q: str = "",
+    *,
+    read_only: bool = False,
 ) -> list[dict[str, Any]]:
+    if read_only and not (ws_dir / "conversations.db").is_file():
+        return []
     conn = _open_conversations_db(ws_dir)
     try:
         q = (search_q or "").strip().lower()
@@ -3863,11 +3909,20 @@ def _get_stream_payload(
     operator_id: str,
     seat_email: str,
     limit_generations: int = 5,
+    *,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     capped_gens = max(1, min(20, int(limit_generations or 5)))
+    if read_only and not (ws_dir / "conversations.db").is_file():
+        return {
+            "total_generations": 0,
+            "window_size": capped_gens,
+            "active_generation": None,
+            "generations": [],
+        }
     conn = _open_conversations_db(ws_dir)
     try:
-        active_row = _ensure_seat_generation_chain(conn, operator_id, seat_email, auto_create=True)
+        active_row = _ensure_seat_generation_chain(conn, operator_id, seat_email, auto_create=not read_only)
         all_rows = conn.execute(
             """
             SELECT * FROM threads
@@ -3904,10 +3959,21 @@ def _get_history_vault_payload(
     ws_dir: Path,
     operator_id: str,
     seat_email: str,
+    *,
+    read_only: bool = False,
 ) -> dict[str, Any]:
+    if read_only and not (ws_dir / "conversations.db").is_file():
+        return {
+            "operator_id": operator_id,
+            "seat_email": seat_email,
+            "total_generations": 0,
+            "active_gen_number": 1,
+            "baton_relay": [],
+            "generations": [],
+        }
     conn = _open_conversations_db(ws_dir)
     try:
-        active_row = _ensure_seat_generation_chain(conn, operator_id, seat_email, auto_create=True)
+        active_row = _ensure_seat_generation_chain(conn, operator_id, seat_email, auto_create=not read_only)
         all_rows = conn.execute(
             """
             SELECT * FROM threads
@@ -3939,6 +4005,8 @@ def _get_generation_turns(
     seat_email: str,
     thread_id: str,
 ) -> dict[str, Any]:
+    if not (ws_dir / "conversations.db").is_file():
+        raise HTTPException(status_code=404, detail="Generation not found")
     conn = _open_conversations_db(ws_dir)
     try:
         t_row = conn.execute(
@@ -4191,15 +4259,23 @@ async def joshua_bootstrap(
 ) -> dict[str, Any]:
     """<50ms zero-tmux subscriber bootstrap returning workspace edition, quota, profile & 5-gen stream."""
     seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    is_ro = _is_token_read_only(raw_token)
     signed_quota_limit = _extract_signed_quota_limit(raw_token)
     pipeline_type = _detect_workspace_pipeline(ws_dir)
-    usage = get_seat_usage(ws_dir, operator_id, seat_email, signed_quota_limit=signed_quota_limit)
+    usage = get_seat_usage(
+        ws_dir,
+        operator_id,
+        seat_email,
+        signed_quota_limit=signed_quota_limit,
+        read_only=is_ro,
+    )
     profile = read_rep_profile_data(ws_dir)
-    stream_data = _get_stream_payload(ws_dir, operator_id, seat_email, limit_generations=5)
-    threads = _list_threads_for_seat(ws_dir, operator_id, seat_email)
+    stream_data = _get_stream_payload(ws_dir, operator_id, seat_email, limit_generations=5, read_only=is_ro)
+    threads = _list_threads_for_seat(ws_dir, operator_id, seat_email, read_only=is_ro)
     db_file = ws_dir / "shared_database" / "joshua.db"
     return {
         "ready": True,
+        "read_only": is_ro,
         "engine": "aim-ld-joshua-native-v3-baton",
         "operator_id": operator_id,
         "seat_email": seat_email,
@@ -4224,8 +4300,14 @@ async def get_joshua_continuous_stream(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Return the last N baton-pass generations stitched chronologically for seamless scroll-up."""
-    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
-    return _get_stream_payload(ws_dir, operator_id, seat_email, limit_generations=limit_generations)
+    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    return _get_stream_payload(
+        ws_dir,
+        operator_id,
+        seat_email,
+        limit_generations=limit_generations,
+        read_only=_is_token_read_only(raw_token),
+    )
 
 
 @router.get("/api/joshua/history")
@@ -4234,8 +4316,8 @@ async def get_joshua_history_vault(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Return full Baton-Relay chain and all recorded generations for the History Vault."""
-    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
-    return _get_history_vault_payload(ws_dir, operator_id, seat_email)
+    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    return _get_history_vault_payload(ws_dir, operator_id, seat_email, read_only=_is_token_read_only(raw_token))
 
 
 @router.get("/api/joshua/history/search")
@@ -4268,8 +4350,16 @@ async def list_joshua_threads(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
-    return {"threads": _list_threads_for_seat(ws_dir, operator_id, seat_email, search_q=q)}
+    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    return {
+        "threads": _list_threads_for_seat(
+            ws_dir,
+            operator_id,
+            seat_email,
+            search_q=q,
+            read_only=_is_token_read_only(raw_token),
+        )
+    }
 
 
 @router.post("/api/joshua/threads")
@@ -4278,7 +4368,11 @@ async def create_joshua_thread(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(
+        token=token,
+        authorization=authorization,
+        require_writable=True,
+    )
     tid = "thr_" + uuid.uuid4().hex[:16]
     now = time.time()
     title = (req.title or "New Territory Chat").strip()[:120] or "New Territory Chat"
@@ -4313,7 +4407,9 @@ async def get_joshua_thread(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    if _is_token_read_only(raw_token) and not (ws_dir / "conversations.db").is_file():
+        raise HTTPException(status_code=404, detail="Thread not found")
     conn = _open_conversations_db(ws_dir)
     try:
         t_row = conn.execute(
@@ -4351,7 +4447,11 @@ async def patch_joshua_thread(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(
+        token=token,
+        authorization=authorization,
+        require_writable=True,
+    )
     conn = _open_conversations_db(ws_dir)
     try:
         t_row = conn.execute(
@@ -4383,7 +4483,11 @@ async def delete_joshua_thread(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(
+        token=token,
+        authorization=authorization,
+        require_writable=True,
+    )
     conn = _open_conversations_db(ws_dir)
     try:
         cur = conn.execute(
@@ -4418,7 +4522,7 @@ async def put_joshua_profile(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization, require_writable=True)
     saved = await save_rep_profile_data(ws_dir, req)
     return {"ok": True, "profile": saved}
 
@@ -4428,7 +4532,7 @@ async def delete_joshua_profile(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization, require_writable=True)
     cleared = await clear_rep_profile_data(ws_dir)
     return {"ok": True, "profile": cleared}
 
@@ -4448,7 +4552,7 @@ async def put_joshua_macros(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization, require_writable=True)
     saved = await asyncio.to_thread(save_seat_macros, ws_dir, req.macros)
     return {"ok": True, "macros": saved}
 
@@ -4469,7 +4573,11 @@ async def export_joshua_table_endpoint(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Zero-turn-cost 1-click CSV / XLSX table export from inline chat table previews."""
-    _, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    _, operator_id, ws_dir, raw_token = _resolve_seat_context(
+        token=token,
+        authorization=authorization,
+        require_writable=True,
+    )
     _check_export_rate_limit(operator_id)
     rows = req.rows
     if req.sql_query.strip():
@@ -4533,7 +4641,11 @@ async def joshua_chat_turn(
     x_joshua_byok_key: str | None = Header(default=None),
 ):
     """Execute a native zero-tmux JOSHUA analyst turn (SSE streaming or JSON)."""
-    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(
+        token=token,
+        authorization=authorization,
+        require_writable=True,
+    )
     signed_quota_limit = _extract_signed_quota_limit(raw_token)
     user_text = (req.message or "").strip()
     if not user_text:
