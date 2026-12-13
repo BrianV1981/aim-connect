@@ -559,6 +559,52 @@ def is_subscriber_byok_allowed() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+CUSTOMER_VISIBLE_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "export_lead_table",
+        "email_lead_report",
+        "save_rep_profile",
+        "create_ticket",
+        "reply_ticket",
+        "close_ticket",
+    }
+)
+
+
+def is_internal_tool_events_hidden() -> bool:
+    """Return True when AIM_JOSHUA_HIDE_INTERNAL_TOOL_EVENTS=true (#379)."""
+    raw = (os.environ.get("AIM_JOSHUA_HIDE_INTERNAL_TOOL_EVENTS") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def sanitize_client_tool_events(
+    events: list[dict[str, Any]] | Any,
+    *,
+    hide_internal: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Strip raw SQL table_preview payloads and internal DB/schema debug events when enabled (#379)."""
+    if not isinstance(events, list):
+        return []
+    should_hide = is_internal_tool_events_hidden() if hide_internal is None else bool(hide_internal)
+    if not should_hide:
+        return [dict(ev) for ev in events if isinstance(ev, dict)]
+    cleaned: list[dict[str, Any]] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        t_name = str(ev.get("tool") or "").strip()
+        has_customer_deliverable = (
+            bool(ev.get("export_file"))
+            or bool(ev.get("profile"))
+            or t_name in CUSTOMER_VISIBLE_TOOL_NAMES
+        )
+        if not has_customer_deliverable:
+            continue
+        item = {k: v for k, v in ev.items() if k != "table_preview"}
+        cleaned.append(item)
+    return cleaned
+
+
 def _resolve_llm_credentials(byok_key: str = "") -> tuple[str, str, str, bool]:
     """Return (api_key, base_url, default_model, is_byok). Never logs secrets."""
     base_url = (
@@ -3917,7 +3963,9 @@ def _load_messages_for_thread(conn: sqlite3.Connection, thread_id: str, gen_numb
         d["thread_id"] = thread_id
         d["gen_number"] = gen_number
         try:
-            d["tool_events"] = json.loads(d.pop("tool_events_json", "[]"))
+            d["tool_events"] = sanitize_client_tool_events(
+                json.loads(d.pop("tool_events_json", "[]"))
+            )
         except Exception:
             d["tool_events"] = []
         out.append(d)
@@ -4451,7 +4499,9 @@ async def get_joshua_thread(
         for mr in m_rows:
             d = dict(mr)
             try:
-                d["tool_events"] = json.loads(d.pop("tool_events_json", "[]"))
+                d["tool_events"] = sanitize_client_tool_events(
+                    json.loads(d.pop("tool_events_json", "[]"))
+                )
             except Exception:
                 d["tool_events"] = []
             messages.append(d)
@@ -4651,6 +4701,71 @@ async def synthesize_joshua_tts(
 
 def _sse_pack(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
+
+
+DEFAULT_SSE_HEARTBEAT_S = 5.0
+
+
+async def _iter_events_with_heartbeat(
+    aiter: Any,
+    *,
+    heartbeat_interval_s: float | None = None,
+    shield_on_disconnect_s: float = 90.0,
+):
+    """Yield (ev_type, ev_data) from async iterator, emitting ('__heartbeat__', {}) on idle waits (#379)."""
+    raw_env = (os.environ.get("AIM_JOSHUA_SSE_HEARTBEAT_S") or "").strip()
+    base_interval = float(raw_env) if raw_env else DEFAULT_SSE_HEARTBEAT_S
+    interval = max(
+        0.04,
+        float(heartbeat_interval_s if heartbeat_interval_s is not None else base_interval),
+    )
+    q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+    async def _producer() -> None:
+        try:
+            async for item in aiter:
+                await q.put(("item", item))
+        except BaseException as exc:
+            await q.put(("err", exc))
+        finally:
+            await q.put(("eof", None))
+
+    prod_task = asyncio.create_task(_producer())
+    completed_cleanly = False
+    try:
+        while True:
+            try:
+                kind, payload = await asyncio.wait_for(q.get(), timeout=interval)
+            except asyncio.TimeoutError:
+                yield ("__heartbeat__", {})
+                continue
+            if kind == "item":
+                yield payload
+            elif kind == "err":
+                completed_cleanly = True
+                raise payload
+            elif kind == "eof":
+                completed_cleanly = True
+                break
+    finally:
+        if not prod_task.done():
+            if not completed_cleanly and shield_on_disconnect_s > 0:
+                # Client disconnected mid-turn (e.g. mobile app switch): allow producer to finish
+                # persisting the completed reply to conversations.db up to shield_on_disconnect_s.
+                async def _drain_detached(task: asyncio.Task[None], cap_s: float) -> None:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(task), timeout=cap_s)
+                    except BaseException:
+                        if not task.done():
+                            task.cancel()
+
+                asyncio.create_task(_drain_detached(prod_task, shield_on_disconnect_s))
+            else:
+                prod_task.cancel()
+                try:
+                    await prod_task
+                except BaseException:
+                    pass
 
 
 @router.post("/api/joshua/chat")
@@ -4906,8 +5021,10 @@ async def joshua_chat_turn(
                         raw_token=raw_token,
                     )
                     ui_meta["id"] = tc_id
-                    tool_events.append(ui_meta)
-                    yield ("tool_result", ui_meta)
+                    client_evs = sanitize_client_tool_events([ui_meta])
+                    if client_evs:
+                        tool_events.append(client_evs[0])
+                        yield ("tool_result", client_evs[0])
                     llm_messages.append(
                         {
                             "role": "tool",
@@ -4948,8 +5065,10 @@ async def joshua_chat_turn(
                                 raw_token=raw_token,
                             )
                             f_ui_meta["id"] = ftc_id
-                            tool_events.append(f_ui_meta)
-                            yield ("tool_result", f_ui_meta)
+                            f_client_evs = sanitize_client_tool_events([f_ui_meta])
+                            if f_client_evs:
+                                tool_events.append(f_client_evs[0])
+                                yield ("tool_result", f_client_evs[0])
                         final_text = stripped_final or "Completed requested action and delivered report."
                     else:
                         final_text = raw_final
@@ -5108,10 +5227,17 @@ async def joshua_chat_turn(
                     done_payload = ev_data
         return done_payload
 
+    async def _locked_agent_events():
+        async with seat_lock:
+            async for ev in _execute_agent_loop_events():
+                yield ev
+
     async def _sse_generator():
         try:
-            async with seat_lock:
-                async for ev_type, ev_data in _execute_agent_loop_events():
+            async for ev_type, ev_data in _iter_events_with_heartbeat(_locked_agent_events()):
+                if ev_type == "__heartbeat__":
+                    yield ": keepalive\n\n"
+                else:
                     yield _sse_pack(ev_type, ev_data)
         except HTTPException as http_exc:
             yield _sse_pack(
