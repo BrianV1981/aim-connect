@@ -396,8 +396,9 @@ def test_ws_spawn_injects_relay_only_and_writes_0600_log_outside_shared_tmp(tmp_
     monkeypatch.setattr(ws_handler.asyncio, "sleep", _fast_sleep)
     monkeypatch.setattr(watchfiles, "awatch", _stall_awatch)
 
+    monkeypatch.setenv("AIM_ENABLE_PUBLIC_TUI_WS", "true")
     payload_b64 = base64.urlsafe_b64encode(
-        json.dumps({"p": "ai-analyst", "e": "alice@example.org", "exp": int(time.time()) + 3600}).encode()
+        json.dumps({"p": "web-session", "e": "alice@example.org", "exp": int(time.time()) + 3600}).encode()
     ).decode().rstrip("=")
     sig_b64 = base64.urlsafe_b64encode(
         hmac.new(TEST_SIGNING_SECRET.encode(), payload_b64.encode(), hashlib.sha256).digest()

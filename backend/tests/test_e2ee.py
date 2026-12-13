@@ -22,8 +22,8 @@ TEST_SIGNING_SECRET = "ld039-test-signing-secret-do-not-use-in-prod"
 TEST_STATIC_E2EE_SECRET = "static-operator-admin-e2ee-secret"
 
 
-def _mint_jwt(email: str, secret: str = TEST_SIGNING_SECRET, ttl: int = 3600) -> str:
-    payload = {"p": "ai-analyst", "e": email, "exp": int(time.time()) + ttl}
+def _mint_jwt(email: str, secret: str = TEST_SIGNING_SECRET, ttl: int = 3600, purpose: str = "ai-analyst") -> str:
+    payload = {"p": purpose, "e": email, "exp": int(time.time()) + ttl}
     body_b64 = base64.urlsafe_b64encode(
         json.dumps(payload, separators=(",", ":")).encode("utf-8")
     ).decode("ascii").rstrip("=")
@@ -79,8 +79,8 @@ def test_invalid_key_fails():
 
 def test_derive_session_transport_key_vector_parity():
     """Verify bit-for-bit HMAC-SHA256 vector parity with LeadDeeds downloadTokens.ts (LD-039)."""
-    token_a = _mint_jwt("tenant_a@example.com")
-    token_b = _mint_jwt("tenant_b@example.com")
+    token_a = _mint_jwt("tenant_a@example.com", purpose="web-session")
+    token_b = _mint_jwt("tenant_b@example.com", purpose="web-session")
 
     expected_a = hmac.new(
         TEST_SIGNING_SECRET.encode("utf-8"),
@@ -165,6 +165,7 @@ def test_public_ws_e2ee_per_jwt_transport_key_and_cross_tenant_rejection(tmp_pat
     from main import app
 
     monkeypatch.setenv("LEADDEED_DOWNLOAD_SIGNING_SECRET", TEST_SIGNING_SECRET)
+    monkeypatch.setenv("AIM_ENABLE_PUBLIC_TUI_WS", "true")
     monkeypatch.setenv("AIM_ADMIN_CLI_EMAILS", "tenant_a@example.com")
     monkeypatch.setattr(ws_handler, "ENABLE_E2EE", True)
     monkeypatch.setattr(ws_handler, "E2EE_SECRET", TEST_STATIC_E2EE_SECRET)
@@ -243,8 +244,8 @@ def test_public_ws_e2ee_per_jwt_transport_key_and_cross_tenant_rejection(tmp_pat
     monkeypatch.setattr(ws_handler.asyncio, "sleep", _fast_sleep)
     monkeypatch.setattr(watchfiles, "awatch", _scripted_awatch)
 
-    token_a = _mint_jwt("tenant_a@example.com")
-    token_b = _mint_jwt("tenant_b@example.com")
+    token_a = _mint_jwt("tenant_a@example.com", purpose="web-session")
+    token_b = _mint_jwt("tenant_b@example.com", purpose="web-session")
     key_a = derive_session_transport_key(token_a, TEST_SIGNING_SECRET)
     key_b = derive_session_transport_key(token_b, TEST_SIGNING_SECRET)
 

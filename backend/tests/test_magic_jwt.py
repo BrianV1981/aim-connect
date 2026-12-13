@@ -39,6 +39,7 @@ def _valid_payload(**overrides) -> dict:
 @pytest.fixture
 def jwt_secret(monkeypatch):
     monkeypatch.setenv("LEADDEED_DOWNLOAD_SIGNING_SECRET", TEST_SIGNING_SECRET)
+    monkeypatch.setenv("AIM_ENABLE_PUBLIC_TUI_WS", "true")
     return TEST_SIGNING_SECRET
 
 

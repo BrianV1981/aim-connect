@@ -51,6 +51,7 @@ class _FakeProc:
 @pytest.fixture
 def jwt_secret(monkeypatch):
     monkeypatch.setenv("LEADDEED_DOWNLOAD_SIGNING_SECRET", TEST_SIGNING_SECRET)
+    monkeypatch.setenv("AIM_ENABLE_PUBLIC_TUI_WS", "true")
     monkeypatch.setenv("AIM_ADMIN_CLI_EMAILS", "tester191@example.com")
     return TEST_SIGNING_SECRET
 
