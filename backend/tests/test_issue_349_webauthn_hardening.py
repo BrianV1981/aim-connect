@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 import main
 import routes_webauthn
+from tests.conftest import TEST_PASSPHRASE
 from webauthn_manager import WebAuthnManager
 
 
@@ -61,7 +62,7 @@ def test_webauthn_rejects_cross_origin_assertion_and_honors_peer_servers(monkeyp
                 "Origin": "https://aim.example.com",
                 "X-Forwarded-Proto": "https",
             },
-            json={"username": "admin", "response": {"id": "cred-1"}},
+            json={"username": "admin", "passphrase": TEST_PASSPHRASE, "response": {"id": "cred-1"}},
         )
         assert ok_primary.status_code == 200
 
@@ -72,7 +73,7 @@ def test_webauthn_rejects_cross_origin_assertion_and_honors_peer_servers(monkeyp
                 "Origin": "https://api.example.com",
                 "X-Forwarded-Proto": "https",
             },
-            json={"username": "admin", "response": {"id": "cred-1"}},
+            json={"username": "admin", "passphrase": TEST_PASSPHRASE, "response": {"id": "cred-1"}},
         )
         assert ok_peer.status_code == 200
 
@@ -189,7 +190,7 @@ def test_webauthn_enforces_allowed_ips_rate_limiting_and_max_tokens(monkeypatch)
             ok = client.post(
                 "/api/webauthn/authenticate/verify",
                 headers={"X-Forwarded-Proto": "https"},
-                json={"username": "admin", "response": {"id": "cred-1"}},
+                json={"username": "admin", "passphrase": TEST_PASSPHRASE, "response": {"id": "cred-1"}},
             )
             assert ok.status_code == 200
             assert len(main.VALID_API_TOKENS) <= 2

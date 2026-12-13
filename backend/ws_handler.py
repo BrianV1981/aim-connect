@@ -181,6 +181,23 @@ def build_public_sandbox_bwrap_argv(
         raise ValueError(f"Unsupported public harness: {clean_harness!r}")
 
     net_flags = ["--unshare-net"] if is_bwrap_unshare_net_enabled() else []
+    # Mask /tmp, HOME_DIR, and AGENT_WORKSPACES_DIR (even on /opt or /app non-$HOME installs)
+    # ordered shallow-to-deep so parent --tmpfs mounts never shadow nested --tmpfs mounts (#374 / P0-4).
+    raw_tmpfs_targets: list[str] = ["/tmp", os.path.abspath(home_dir)]
+    if AGENT_WORKSPACES_DIR:
+        ws_root_abs = os.path.abspath(AGENT_WORKSPACES_DIR)
+        if ws_root_abs != "/":
+            raw_tmpfs_targets.append(ws_root_abs)
+    ws_abs = os.path.abspath(workspace_dir)
+    if os.path.basename(ws_abs).startswith("agent-"):
+        ws_parent = os.path.dirname(ws_abs)
+        if ws_parent and ws_parent != "/":
+            raw_tmpfs_targets.append(ws_parent)
+    ordered_tmpfs = sorted(dict.fromkeys(raw_tmpfs_targets), key=lambda p: (p.count("/"), len(p)))
+    tmpfs_args: list[str] = []
+    for t_dir in ordered_tmpfs:
+        tmpfs_args.extend(["--tmpfs", t_dir])
+
     base_bwrap: list[str] = [
         "bwrap",
         "--unshare-pid",
@@ -189,8 +206,7 @@ def build_public_sandbox_bwrap_argv(
         "--ro-bind", "/", "/",
         "--dev", "/dev",
         "--proc", "/proc",
-        "--tmpfs", "/tmp",
-        "--tmpfs", home_dir,
+        *tmpfs_args,
         "--setenv", "AIM_VESSEL_CLI", clean_harness,
         *smtp_setenv_args,
     ]

@@ -400,11 +400,15 @@ def _resolve_seat_context(
         raise HTTPException(status_code=403, detail="Workspace boundary violation")
 
     if not ws_dir.exists() and not is_ro:
-        # Provision minimal sovereign skeleton on-demand if directory does not exist yet
-        ws_dir.mkdir(parents=True, exist_ok=True)
-        (ws_dir / "shared_database").mkdir(exist_ok=True)
-        (ws_dir / "memory-wiki" / "pages").mkdir(parents=True, exist_ok=True)
-        (ws_dir / "exports").mkdir(exist_ok=True)
+        # Provision minimal sovereign skeleton on-demand if directory does not exist yet (#374: 0750 mode)
+        ws_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
+        try:
+            os.chmod(ws_dir, 0o750)
+        except OSError:
+            pass
+        (ws_dir / "shared_database").mkdir(exist_ok=True, mode=0o750)
+        (ws_dir / "memory-wiki" / "pages").mkdir(parents=True, exist_ok=True, mode=0o750)
+        (ws_dir / "exports").mkdir(exist_ok=True, mode=0o750)
 
     return email, wid, ws_dir, raw_tok
 
@@ -1654,6 +1658,19 @@ def _neutralize_csv_formula_cell(val: Any) -> Any:
     return text
 
 
+def _extract_email_claim_unverified(raw_token: str) -> str:
+    try:
+        parts = (raw_token or "").split(".")
+        if len(parts) != 2:
+            return ""
+        payload = json.loads(base64.urlsafe_b64decode(_pad_b64(parts[0])).decode("utf-8"))
+        if isinstance(payload, dict):
+            return str(payload.get("e") or "").strip().lower()
+    except Exception:
+        pass
+    return ""
+
+
 def _export_rows_to_workspace(
     ws_dir: Path,
     operator_id: str,
@@ -1661,6 +1678,8 @@ def _export_rows_to_workspace(
     rows: list[dict[str, Any]],
     filename_stem: str = "joshua_leads_export",
     fmt: str = "csv",
+    *,
+    seat_email: str = "",
 ) -> dict[str, Any]:
     clean_fmt = "xlsx" if str(fmt or "").lower().strip() == "xlsx" else "csv"
     safe_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", (filename_stem or "joshua_leads_export").strip()).strip("_")[:60]
@@ -1708,10 +1727,19 @@ def _export_rows_to_workspace(
 
     _enforce_exports_dir_quota(full_path.parent, keep_newest=full_path)
 
+    from dashboard_jwt import mint_file_download_ticket
+
+    eff_email = (seat_email or "").strip().lower() or _extract_email_claim_unverified(raw_token) or f"{operator_id}@ticket.local"
+    dl_ticket = mint_file_download_ticket(
+        email=eff_email,
+        filepath=rel_path,
+        agent_id=f"agent-{operator_id}",
+        ttl_seconds=300,
+    )
     download_path = (
         f"/download/agent-{operator_id}"
         f"?filepath={urllib.parse.quote(rel_path)}"
-        f"&token={urllib.parse.quote(raw_token)}"
+        f"&token={urllib.parse.quote(dl_ticket)}"
     )
     public_base = (os.environ.get("AIM_PUBLIC_URL") or "").strip().rstrip("/")
     download_url = f"{public_base}{download_path}" if public_base else download_path
@@ -2279,18 +2307,24 @@ def _resolve_pinned_public_ip(url: str) -> tuple[urllib.parse.ParseResult, str, 
         raise ValueError("Unable to resolve hostname.")
     pinned_ip = ""
     for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
+        raw_ip = ipaddress.ip_address(info[4][0])
+        check_ip = (
+            raw_ip.ipv4_mapped
+            if isinstance(raw_ip, ipaddress.IPv6Address) and raw_ip.ipv4_mapped is not None
+            else raw_ip
+        )
         if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
+            not check_ip.is_global
+            or check_ip.is_private
+            or check_ip.is_loopback
+            or check_ip.is_link_local
+            or check_ip.is_multicast
+            or check_ip.is_reserved
+            or check_ip.is_unspecified
         ):
             raise ValueError("Blocked non-public IP address.")
         if not pinned_ip:
-            pinned_ip = str(ip)
+            pinned_ip = str(check_ip)
     return parsed, pinned_ip, port
 
 
@@ -3256,6 +3290,7 @@ async def dispatch_joshua_tool(
             rows_in,
             stem,
             fmt,
+            seat_email=seat_email,
         )
         ui_meta = {
             "tool": tool_name,
@@ -4643,7 +4678,7 @@ async def export_joshua_table_endpoint(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Zero-turn-cost 1-click CSV / XLSX table export from inline chat table previews."""
-    _, operator_id, ws_dir, raw_token = _resolve_seat_context(
+    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(
         token=token,
         authorization=authorization,
         require_writable=True,
@@ -4671,6 +4706,7 @@ async def export_joshua_table_endpoint(
         rows,
         req.filename_stem,
         req.format,
+        seat_email=seat_email,
     )
     return {"ok": True, "export_file": meta}
 

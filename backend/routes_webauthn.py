@@ -6,10 +6,12 @@ import time
 import urllib.parse
 from pydantic import BaseModel
 from fastapi import APIRouter, Request, HTTPException, Header, Depends
+import bcrypt
 import main
 from main import (
-    verify_token, _get_user_from_token, WEBAUTHN_RP_ID, users_db,
+    verify_token, _get_user_from_token, _get_token_identity, WEBAUTHN_RP_ID, users_db,
     VALID_API_TOKENS, MAX_TOKENS, TOKEN_TTL, save_tokens, get_frontend_build_id,
+    admin_passphrase_hash,
 )
 from webauthn_manager import webauthn_mgr
 
@@ -17,6 +19,7 @@ from webauthn_manager import webauthn_mgr
 router = APIRouter()
 logger = logging.getLogger("aim-connect")
 _HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9.-]{1,253}$")
+_INIT_ADMIN_PASSPHRASE_HASH = admin_passphrase_hash
 
 
 def _effective_request_host(request: Request) -> str:
@@ -117,18 +120,89 @@ class WebAuthnVerifyReq(BaseModel):
 
 class WebAuthnAuthReq(BaseModel):
     username: str = "admin"
+    passphrase: str = ""
 
 
 class WebAuthnAuthVerifyReq(BaseModel):
     username: str = "admin"
+    passphrase: str = ""
     response: dict
+
+
+def _check_bcrypt_secret(secret: str, hashed: str) -> bool:
+    if not secret or not hashed:
+        return False
+    try:
+        return bcrypt.checkpw(secret.encode("utf-8"), hashed.encode("utf-8"))
+    except Exception:
+        return False
+
+
+def _resolve_authenticated_webauthn_user(
+    raw_username: str,
+    raw_passphrase: str,
+    client_ip: str,
+    now: float,
+) -> tuple[str, dict]:
+    """Validate Stealth Passphrase / multi-user identity before returning allowCredentials or minting tokens (#374)."""
+    active_users = users_db if users_db is not None else None
+    uname = (raw_username or "").strip()
+    pphrase = (raw_passphrase or "").strip()
+
+    def _reject() -> None:
+        attempts = main.record_auth_failure(client_ip, now)
+        logger.warning("WebAuthn pre-auth failed for IP %s (attempt %d)", client_ip, attempts)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    if active_users:
+        if uname in active_users and isinstance(active_users[uname], dict):
+            user_cfg = active_users[uname]
+            expected_pp = str(user_cfg.get("passphrase_hash") or "").strip()
+            if expected_pp:
+                candidate = pphrase or uname
+                if not _check_bcrypt_secret(candidate, expected_pp):
+                    _reject()
+            return uname, user_cfg
+
+        # AuthScreen sends the Stealth Passphrase in `username` when logging in with a passkey
+        secret_candidate = pphrase or uname
+        if secret_candidate:
+            for cand_name, cand_cfg in active_users.items():
+                if not isinstance(cand_cfg, dict):
+                    continue
+                expected_pp = str(cand_cfg.get("passphrase_hash") or "").strip()
+                if expected_pp and _check_bcrypt_secret(secret_candidate, expected_pp):
+                    return cand_name, cand_cfg
+        _reject()
+
+    eff_pp_hash = (
+        admin_passphrase_hash
+        if admin_passphrase_hash != _INIT_ADMIN_PASSPHRASE_HASH
+        else main.admin_passphrase_hash
+    )
+    eff_pp_hash = (eff_pp_hash or "").strip()
+    if eff_pp_hash:
+        candidate = pphrase or (uname if uname != "admin" else "") or uname
+        if not _check_bcrypt_secret(candidate, eff_pp_hash):
+            _reject()
+
+    return "admin", {"role": "admin", "prefix": ""}
+
+
+def _resolve_registered_token_username(x_api_token: str | None) -> str:
+    role, _prefix, username = _get_token_identity(x_api_token)
+    if username:
+        return username
+    active_users = users_db if users_db is not None else main.users_db
+    if role == "admin" and not active_users:
+        return "admin"
+    raise HTTPException(status_code=401, detail="Token missing bound username")
 
 
 @router.get("/api/webauthn/register/options", dependencies=[Depends(verify_token)])
 def webauthn_register_options(request: Request, x_api_token: str = Header(None)):
     _enforce_ip_and_lockout(request)
-    role, username = _get_user_from_token(x_api_token)
-    user_key = username or "admin"
+    user_key = _resolve_registered_token_username(x_api_token)
     rp_id = _resolve_rp_id(request)
     options = webauthn_mgr.generate_registration(user_key, rp_id=rp_id)
     return {"options": options}
@@ -137,8 +211,7 @@ def webauthn_register_options(request: Request, x_api_token: str = Header(None))
 @router.post("/api/webauthn/register/verify", dependencies=[Depends(verify_token)])
 def webauthn_register_verify(req: WebAuthnVerifyReq, request: Request, x_api_token: str = Header(None)):
     _enforce_ip_and_lockout(request)
-    role, username = _get_user_from_token(x_api_token)
-    user_key = username or "admin"
+    user_key = _resolve_registered_token_username(x_api_token)
     rp_id = _resolve_rp_id(request)
     origin = _resolve_origin(request, rp_id=rp_id)
     success = webauthn_mgr.verify_registration(user_key, req.response, rp_id=rp_id, origin=origin)
@@ -149,11 +222,10 @@ def webauthn_register_verify(req: WebAuthnVerifyReq, request: Request, x_api_tok
 
 @router.post("/api/webauthn/authenticate/options")
 def webauthn_auth_options(req: WebAuthnAuthReq, request: Request):
-    _enforce_ip_and_lockout(request)
-    active_users = users_db if users_db is not None else None
-    user_name = req.username
-    if not active_users:
-        user_name = "admin"
+    client_ip, now = _enforce_ip_and_lockout(request)
+    user_name, _user_cfg = _resolve_authenticated_webauthn_user(
+        req.username, req.passphrase, client_ip, now
+    )
 
     rp_id = _resolve_rp_id(request)
     options = webauthn_mgr.generate_authentication(user_name, rp_id=rp_id)
@@ -165,13 +237,12 @@ def webauthn_auth_options(req: WebAuthnAuthReq, request: Request):
 @router.post("/api/webauthn/authenticate/verify")
 def webauthn_auth_verify(req: WebAuthnAuthVerifyReq, request: Request):
     client_ip, now = _enforce_ip_and_lockout(request)
-    active_users = users_db if users_db is not None else None
-    user_name = req.username
-    if not active_users:
-        user_name = "admin"
-
     rp_id = _resolve_rp_id(request)
     origin = _resolve_origin(request, rp_id=rp_id)
+    user_name, user_cfg = _resolve_authenticated_webauthn_user(
+        req.username, req.passphrase, client_ip, now
+    )
+    active_users = users_db if users_db is not None else None
     success = webauthn_mgr.verify_authentication(user_name, req.response, rp_id=rp_id, origin=origin)
     if not success:
         attempts = main.record_auth_failure(client_ip, now)
@@ -193,12 +264,14 @@ def webauthn_auth_verify(req: WebAuthnAuthVerifyReq, request: Request):
         )
         del token_store[oldest_token]
 
-    user_cfg = active_users.get(user_name, {}) if active_users else {}
     role = "admin" if not active_users else user_cfg.get("role", "user")
     prefix = "" if role == "admin" else (user_cfg.get("prefix") or user_cfg.get("sessions_prefix") or "")
+    issued_at = time.time()
     token_store[new_token] = {
-        "expires": time.time() + TOKEN_TTL,
+        "expires": issued_at + TOKEN_TTL,
+        "created_at": issued_at,
         "user": user_name,
+        "username": user_name,
         "role": role,
         "prefix": prefix,
     }

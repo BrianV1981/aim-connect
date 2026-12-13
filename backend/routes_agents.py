@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile, File, Request, Query
 from fastapi.responses import HTMLResponse, FileResponse
 from main import (
-    verify_token, require_admin, AGENT_WORKSPACES_DIR, HOME_DIR
+    verify_token, require_admin, AGENT_WORKSPACES_DIR, HOME_DIR, atomic_write_0600,
 )
 from ws_handler import resolve_workspace_id_for_email, legacy_sanitize_email
 from grok_auth import grok_auth_path, grok_auth_ready, grok_auth_state
@@ -28,7 +28,11 @@ from sandbox_smtp import (
     smtp_values,
     verify_sandbox_relay_token,
 )
-from dashboard_jwt import verify_dashboard_jwt
+from dashboard_jwt import (
+    consume_download_ticket_jti,
+    extract_bearer_or_query_token,
+    verify_dashboard_jwt,
+)
 from feature_flags import require_hosted_modules_enabled
 import logging
 
@@ -128,7 +132,12 @@ def save_integrations(agent_id: str, req: IntegrationRequest):
     base_agent_name = agent_id.replace('@', '_').replace('.', '_')
     if not base_agent_name.startswith("agent-"):
         base_agent_name = "agent-" + base_agent_name
-    workspace_dir = f"{AGENT_WORKSPACES_DIR}/{base_agent_name}"
+    if not _AGENT_SLUG_RE.fullmatch(base_agent_name):
+        raise HTTPException(status_code=400, detail="Invalid Agent ID")
+    real_root = os.path.realpath(AGENT_WORKSPACES_DIR)
+    workspace_dir = os.path.realpath(os.path.join(real_root, base_agent_name))
+    if os.path.commonpath([real_root, workspace_dir]) != real_root or workspace_dir == real_root:
+        raise HTTPException(status_code=403, detail="Workspace boundary violation")
     
     if not os.path.exists(workspace_dir):
         raise HTTPException(status_code=404, detail="Agent workspace not found")
@@ -166,8 +175,7 @@ def save_integrations(agent_id: str, req: IntegrationRequest):
         sanitized_pass = req.gmail_app_password.replace('"', '').replace("'", '').replace('\n', '').replace('\r', '').replace('\\', '')
         new_lines.append(f'GMAIL_APP_PASSWORD="{sanitized_pass}"\n')
         
-    with open(env_path, "w", encoding="utf-8") as f:
-        f.writelines(new_lines)
+    atomic_write_0600(env_path, "".join(new_lines))
         
     return {"status": "success"}
 
@@ -580,18 +588,50 @@ def _is_allowed_mode_b_download_relpath(rel_path: str) -> bool:
     return ext in allowed_exts
 
 
+_ALLOWED_DOWNLOAD_PURPOSES = frozenset({
+    "file-download",
+    "ai-analyst",
+    "mcp-access",
+    "web-session",
+    "ai-database",
+})
+_DOWNLOAD_SECURITY_HEADERS: dict[str, str] = {
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "sandbox",
+}
+
+
 @router.get("/download/{agent_id}", dependencies=[Depends(require_hosted_modules_enabled)])
-async def download_file(agent_id: str, filepath: str = Query(...), token: str = Query(None)):
+async def download_file(
+    agent_id: str,
+    filepath: str = Query(...),
+    token: str = Query(None),
+    authorization: str | None = Header(default=None),
+):
     import html as escape_html
 
+    eff_token = extract_bearer_or_query_token(token=token or "", authorization=authorization)
     try:
-        payload = _verify_dashboard_jwt(token)
+        payload = _verify_dashboard_jwt(
+            eff_token,
+            allowed_purposes=_ALLOWED_DOWNLOAD_PURPOSES,
+        )
     except HTTPException as exc:
         safe_detail = escape_html.escape(str(exc.detail or ""), quote=True)
-        return HTMLResponse(f"<h1>{exc.status_code}: {safe_detail}</h1>", status_code=exc.status_code)
+        return HTMLResponse(
+            f"<h1>{exc.status_code}: {safe_detail}</h1>",
+            status_code=exc.status_code,
+            headers=_DOWNLOAD_SECURITY_HEADERS,
+        )
 
     if not _AGENT_SLUG_RE.fullmatch(agent_id or ""):
-        return HTMLResponse("<h1>400 BAD REQUEST: Invalid Agent ID.</h1>", status_code=400)
+        return HTMLResponse(
+            "<h1>400 BAD REQUEST: Invalid Agent ID.</h1>",
+            status_code=400,
+            headers=_DOWNLOAD_SECURITY_HEADERS,
+        )
 
     try:
         email = payload["e"]
@@ -599,25 +639,45 @@ async def download_file(agent_id: str, filepath: str = Query(...), token: str = 
         legacy_id = legacy_sanitize_email(email)
         allowed = list(dict.fromkeys([f"agent-{workspace_id}", f"agent-{legacy_id}"]))
         if not any(agent_id == b or agent_id.startswith(b + "-") for b in allowed):
-            return HTMLResponse("<h1>403 FORBIDDEN: Agent ID Mismatch.</h1>", status_code=403)
+            return HTMLResponse(
+                "<h1>403 FORBIDDEN: Agent ID Mismatch.</h1>",
+                status_code=403,
+                headers=_DOWNLOAD_SECURITY_HEADERS,
+            )
 
         workspace_dir = f"{AGENT_WORKSPACES_DIR}/agent-{workspace_id}"
     except HTTPException:
         raise
     except Exception:
-        return HTMLResponse("<h1>401 UNAUTHORIZED: Token Parsing Failed.</h1>", status_code=401)
+        return HTMLResponse(
+            "<h1>401 UNAUTHORIZED: Token Parsing Failed.</h1>",
+            status_code=401,
+            headers=_DOWNLOAD_SECURITY_HEADERS,
+        )
 
     if not filepath or "\x00" in filepath or "\\" in filepath:
-        return HTMLResponse("<h1>400 BAD REQUEST: Invalid File Path.</h1>", status_code=400)
+        return HTMLResponse(
+            "<h1>400 BAD REQUEST: Invalid File Path.</h1>",
+            status_code=400,
+            headers=_DOWNLOAD_SECURITY_HEADERS,
+        )
 
     if filepath.startswith("/"):
-        return HTMLResponse("<h1>403 FORBIDDEN: Absolute File Paths Blocked.</h1>", status_code=403)
+        return HTMLResponse(
+            "<h1>403 FORBIDDEN: Absolute File Paths Blocked.</h1>",
+            status_code=403,
+            headers=_DOWNLOAD_SECURITY_HEADERS,
+        )
 
     real_base = os.path.realpath(workspace_dir)
     raw_target = os.path.abspath(os.path.join(workspace_dir, filepath))
 
     if _path_has_symlink_component(workspace_dir, raw_target):
-        return HTMLResponse("<h1>403 FORBIDDEN: Symlink Escape Blocked.</h1>", status_code=403)
+        return HTMLResponse(
+            "<h1>403 FORBIDDEN: Symlink Escape Blocked.</h1>",
+            status_code=403,
+            headers=_DOWNLOAD_SECURITY_HEADERS,
+        )
 
     real_target = os.path.realpath(raw_target)
     try:
@@ -626,20 +686,56 @@ async def download_file(agent_id: str, filepath: str = Query(...), token: str = 
         inside_workspace = False
 
     if not inside_workspace:
-        return HTMLResponse("<h1>403 FORBIDDEN: Path Traversal Detected.</h1>", status_code=403)
+        return HTMLResponse(
+            "<h1>403 FORBIDDEN: Path Traversal Detected.</h1>",
+            status_code=403,
+            headers=_DOWNLOAD_SECURITY_HEADERS,
+        )
 
-    rel_target = os.path.relpath(real_target, real_base)
+    rel_target = os.path.relpath(real_target, real_base).replace("\\", "/")
     if not _is_allowed_mode_b_download_relpath(rel_target):
         return HTMLResponse(
             "<h1>403 FORBIDDEN: File path is not in an allowlisted export directory.</h1>",
             status_code=403,
+            headers=_DOWNLOAD_SECURITY_HEADERS,
         )
 
+    purpose = str(payload.get("p") or "").strip()
+    if purpose == "file-download":
+        bound_aid = str(payload.get("aid") or "").strip()
+        if bound_aid and bound_aid != agent_id:
+            return HTMLResponse(
+                "<h1>403 FORBIDDEN: Ticket agent mismatch.</h1>",
+                status_code=403,
+                headers=_DOWNLOAD_SECURITY_HEADERS,
+            )
+        bound_fp = str(payload.get("fp") or "").replace("\\", "/").strip().lstrip("/")
+        if not bound_fp or bound_fp != rel_target:
+            return HTMLResponse(
+                "<h1>403 FORBIDDEN: Ticket file path mismatch.</h1>",
+                status_code=403,
+                headers=_DOWNLOAD_SECURITY_HEADERS,
+            )
+
     if not os.path.isfile(real_target) or os.path.islink(real_target):
-        return HTMLResponse("<h1>404 NOT FOUND: File does not exist.</h1>", status_code=404)
+        return HTMLResponse(
+            "<h1>404 NOT FOUND: File does not exist.</h1>",
+            status_code=404,
+            headers=_DOWNLOAD_SECURITY_HEADERS,
+        )
+
+    if purpose == "file-download":
+        jti = str(payload.get("jti") or "").strip()
+        exp_ts = float(payload.get("exp") or 0.0)
+        if not consume_download_ticket_jti(jti, exp_ts):
+            return HTMLResponse(
+                "<h1>401 UNAUTHORIZED: Download ticket already consumed or expired.</h1>",
+                status_code=401,
+                headers=_DOWNLOAD_SECURITY_HEADERS,
+            )
 
     filename = os.path.basename(real_target)
-    return FileResponse(real_target, filename=filename)
+    return FileResponse(real_target, filename=filename, headers=_DOWNLOAD_SECURITY_HEADERS)
 
 
 class SandboxEmailRelayRequest(BaseModel):

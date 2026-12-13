@@ -101,12 +101,14 @@ def test_piggybacked_build_id_on_sessions_auth_and_webauthn(tmp_path, monkeypatc
     assert main.VALID_API_TOKENS[admin_token]["expires"] == pytest.approx(fixed_exp, abs=0.01)
 
     # 2. POST /api/webauthn/authenticate/verify piggybacks build_id + X-AIM-Build
+    from tests.conftest import TEST_PASSPHRASE
+
     with patch("routes_webauthn.webauthn_mgr.verify_authentication", return_value=True), patch(
         "routes_webauthn.save_tokens"
     ):
         wa_resp = client.post(
             "/api/webauthn/authenticate/verify",
-            json={"username": "admin", "response": {"id": "cred-1"}},
+            json={"username": "admin", "passphrase": TEST_PASSPHRASE, "response": {"id": "cred-1"}},
         )
     assert wa_resp.status_code == 200
     wa_body = wa_resp.json()

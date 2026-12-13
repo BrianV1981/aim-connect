@@ -48,13 +48,15 @@ def test_webauthn_token_schema_includes_prefix_across_admin_and_scoped_users(mon
     client = TestClient(main.app)
 
     # 1. Single-user admin mode (users_db is None) -> prefix == ""
+    from tests.conftest import TEST_PASSPHRASE
+
     monkeypatch.setattr(routes_webauthn, "users_db", None)
     with patch("routes_webauthn.webauthn_mgr.verify_authentication", return_value=True), patch(
         "routes_webauthn.save_tokens"
     ):
         resp = client.post(
             "/api/webauthn/authenticate/verify",
-            json={"username": "admin", "response": {"id": "cred-admin"}},
+            json={"username": "admin", "passphrase": TEST_PASSPHRASE, "response": {"id": "cred-admin"}},
         )
     assert resp.status_code == 200
     tok_admin = resp.json()["token"]

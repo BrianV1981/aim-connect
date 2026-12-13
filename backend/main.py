@@ -383,7 +383,12 @@ async def add_security_headers(request: Request, call_next):
         )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if "Referrer-Policy" not in response.headers:
+        response.headers["Referrer-Policy"] = (
+            "no-referrer"
+            if request.url.path.startswith("/download/")
+            else "strict-origin-when-cross-origin"
+        )
     if request.url.path.startswith("/api/"):
         response.headers["X-AIM-Build"] = get_frontend_build_id()
     return response
@@ -548,18 +553,18 @@ import threading
 _TOKENS_LOCK = threading.RLock()
 
 
-def atomic_write_json_0600(path: str, payload: object, lock: object = None) -> None:
-    """Write JSON atomically via a 0600 sibling tempfile + os.replace (#355)."""
+def atomic_write_0600(path: str, content: str | bytes, lock: object = None) -> None:
+    """Write text/bytes atomically via a 0600 sibling tempfile + os.replace (#374)."""
     guard = lock or _TOKENS_LOCK
     target_path = os.path.abspath(path)
     parent_dir = os.path.dirname(target_path)
     os.makedirs(parent_dir, exist_ok=True)
-    serialized = json.dumps(payload).encode("utf-8")
+    raw_bytes = content.encode("utf-8") if isinstance(content, str) else bytes(content)
     with guard:
-        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_state_", suffix=".json", dir=parent_dir)
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_secret_", suffix=".tmp", dir=parent_dir)
         try:
             os.fchmod(fd, 0o600)
-            os.write(fd, serialized)
+            os.write(fd, raw_bytes)
             try:
                 os.fsync(fd)
             except OSError:
@@ -582,6 +587,11 @@ def atomic_write_json_0600(path: str, payload: object, lock: object = None) -> N
                     os.unlink(tmp_path)
                 except OSError:
                     pass
+
+
+def atomic_write_json_0600(path: str, payload: object, lock: object = None) -> None:
+    """Write JSON atomically via a 0600 sibling tempfile + os.replace (#355)."""
+    atomic_write_0600(path, json.dumps(payload).encode("utf-8"), lock=lock)
 
 
 TOKEN_FILE = os.path.join(AUTH_STATE_DIR, "tokens.json")
@@ -674,7 +684,9 @@ def touch_api_token(token: str, force_save: bool = False, tokens_store: dict | N
     else:
         store[token] = {
             "expires": new_expires,
+            "created_at": now,
             "user": "admin",
+            "username": "admin",
             "role": "admin",
             "prefix": "",
         }
@@ -708,6 +720,21 @@ def _get_user_from_token(x_api_token: str = Header(None)):
     if isinstance(token_data, (int, float)):
         return ("admin", "")  # Legacy token format
     return (token_data.get("role", "user"), token_data.get("prefix", ""))
+
+
+def _get_token_identity(x_api_token: str | None = None) -> tuple[str, str, str]:
+    """Extract `(role, prefix, username)` from `VALID_API_TOKENS` (#374 / P0-1)."""
+    if not x_api_token or x_api_token not in VALID_API_TOKENS:
+        return ("anonymous", "", "")
+    token_data = VALID_API_TOKENS[x_api_token]
+    if isinstance(token_data, (int, float)):
+        return ("admin", "", "admin")
+    role = str(token_data.get("role") or "user")
+    prefix = str(token_data.get("prefix") or "")
+    username = str(token_data.get("username") or token_data.get("user") or "").strip()
+    if not username and role == "admin" and not users_db:
+        username = "admin"
+    return (role, prefix, username)
 
 def require_admin(x_api_token: str = Header(None)):
     """Dependency that rejects non-admin users with 403."""

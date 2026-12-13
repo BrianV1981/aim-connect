@@ -72,6 +72,13 @@ def is_bwrap_unshare_net_enabled(env: Mapping[str, str] | None = None) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def is_jwt_purpose_required(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when AIM_REQUIRE_JWT_PURPOSE=true rejects gateway JWTs missing a `p` claim (#374)."""
+    source = os.environ if env is None else env
+    raw = (source.get("AIM_REQUIRE_JWT_PURPOSE") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def require_hosted_modules_enabled() -> None:
     if not is_hosted_modules_enabled():
         raise HTTPException(

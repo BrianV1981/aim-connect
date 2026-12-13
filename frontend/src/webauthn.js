@@ -36,7 +36,7 @@ export async function authenticateWebAuthn(username) {
     const resp = await fetch('/api/webauthn/authenticate/options', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username })
+      body: JSON.stringify({ username, passphrase: username })
     });
     
     if (!resp.ok) {
@@ -50,7 +50,7 @@ export async function authenticateWebAuthn(username) {
     const verifyResp = await fetch('/api/webauthn/authenticate/verify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, response: asseResp })
+      body: JSON.stringify({ username, passphrase: username, response: asseResp })
     });
     
     if (!verifyResp.ok) throw new Error("Authentication failed on server");

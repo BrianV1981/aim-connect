@@ -91,9 +91,12 @@ def auth_api(req: AuthRequest, request: Request) -> dict:
                 else VALID_API_TOKENS[k].get("expires", 0)
             ))
             del VALID_API_TOKENS[oldest_token]
+        issued_at = time.time()
         VALID_API_TOKENS[api_token] = {
-            "expires": time.time() + TOKEN_TTL,
+            "expires": issued_at + TOKEN_TTL,
+            "created_at": issued_at,
             "user": matched_username,
+            "username": matched_username,
             "role": matched_user.get("role", "user"),
             "prefix": matched_user.get("sessions_prefix", "")
         }
@@ -131,9 +134,12 @@ def auth_api(req: AuthRequest, request: Request) -> dict:
             else VALID_API_TOKENS[k].get("expires", 0)
         ))
         del VALID_API_TOKENS[oldest_token]
+    issued_at = time.time()
     VALID_API_TOKENS[api_token] = {
-        "expires": time.time() + TOKEN_TTL,
+        "expires": issued_at + TOKEN_TTL,
+        "created_at": issued_at,
         "user": "admin",
+        "username": "admin",
         "role": "admin",
         "prefix": ""
     }
