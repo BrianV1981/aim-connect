@@ -1,0 +1,14 @@
+# Cloudflare Email Routing Worker Configuration Template (#378)
+# Copy to wrangler.toml (gitignored for live secrets), set AIM_INBOUND_WEBHOOK_URL,
+# and store AIM_INBOUND_EMAIL_WEBHOOK_SECRET via:
+#   npx wrangler secret put AIM_INBOUND_EMAIL_WEBHOOK_SECRET
+
+name = "aim-inbound-email-worker"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+
+[vars]
+AIM_INBOUND_WEBHOOK_URL = "https://api.example.com/api/joshua/inbound-email"
+# Keep false (default) to silently drop/quarantine unverified senders without SMTP bounce backscatter;
+# set to "true" only if you want 550 SMTP-level rejection on unverified senders.
+REJECT_UNVERIFIED_AT_SMTP = "false"

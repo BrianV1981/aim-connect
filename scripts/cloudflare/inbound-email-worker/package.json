@@ -1,0 +1,17 @@
+{
+  "name": "aim-connect-inbound-email-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Email Routing Worker forwarding verified subdomain agent emails to AIM-Connect over HMAC-SHA256 HTTPS webhook (#378)",
+  "scripts": {
+    "test": "node --test worker.test.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "postal-mime": "^2.4.7"
+  },
+  "devDependencies": {
+    "wrangler": "^3.99.0"
+  }
+}

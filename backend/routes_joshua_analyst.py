@@ -43,12 +43,12 @@ from email.mime.text import MIMEText
 from email.utils import formatdate, make_msgid, parseaddr
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from xml.sax.saxutils import escape as xml_escape
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from main import AGENT_WORKSPACES_DIR, HOME_DIR
@@ -2872,6 +2872,7 @@ async def dispatch_joshua_tool(
     operator_id: str,
     seat_email: str,
     raw_token: str,
+    email_thread_headers: Mapping[str, str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Execute one native JOSHUA tool inside `ws_dir` and return (llm_json_str, ui_event_meta)."""
     db_path = ws_dir / "shared_database" / "joshua.db"
@@ -3531,11 +3532,26 @@ async def dispatch_joshua_tool(
         else:
             msg = alt_part
 
-        msg["Subject"] = subject
+        from inbound_email import build_seat_inbound_address
+
+        msg["Subject"] = (
+            str(email_thread_headers.get("Subject"))
+            if (email_thread_headers and email_thread_headers.get("Subject") and not args.get("subject"))
+            else subject
+        )
         msg["From"] = from_addr
+        # Hard-locked strictly to verified seat_email (never untrusted Reply-To or tool arg) (#233, #378)
         msg["To"] = seat_email
         msg["Date"] = formatdate(localtime=True)
         msg["Message-ID"] = make_msgid(domain=msg_domain)
+        seat_inbox = build_seat_inbound_address(operator_id)
+        if seat_inbox:
+            msg["Reply-To"] = seat_inbox
+        if email_thread_headers:
+            for th_key in ("In-Reply-To", "References", "Auto-Submitted"):
+                th_val = str(email_thread_headers.get(th_key) or "").strip()
+                if th_val and th_key not in msg:
+                    msg[th_key] = th_val
 
         try:
             await asyncio.to_thread(_send_sandbox_relay_mime, msg, seat_email, smtp_cfg)
@@ -5329,5 +5345,431 @@ async def joshua_chat_turn(
         headers={
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
+        },
+    )
+
+
+MAX_INBOUND_WEBHOOK_BODY_BYTES = 256 * 1024
+
+
+@router.post("/api/joshua/inbound-email")
+async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
+    """Receive HMAC-signed inbound emails from the Cloudflare Email Worker on @agents.<domain> (#378)."""
+    import main as _main
+    import inbound_email as _ie
+
+    raw_body = await request.body()
+    if len(raw_body) > MAX_INBOUND_WEBHOOK_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Inbound email webhook payload exceeds 256 KB.")
+
+    # Guardrail 1: Dedicated HMAC-SHA256 verification + 300s timestamp skew
+    _ie.verify_webhook_hmac_signature(
+        raw_body=raw_body,
+        timestamp_header=request.headers.get("x-aim-email-timestamp", ""),
+        signature_header=request.headers.get("x-aim-email-signature", ""),
+    )
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook body.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook payload.")
+
+    raw_headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
+    headers: dict[str, str] = {
+        str(k).lower().strip(): str(v or "").strip() for k, v in raw_headers.items()
+    }
+    envelope_from = str(payload.get("envelope_from") or "").strip()
+    envelope_to = str(payload.get("envelope_to") or "").strip()
+    auth_results = str(
+        payload.get("authentication_results") or headers.get("authentication-results") or ""
+    ).strip()
+    text_body = str(payload.get("text_body") or "").strip()[:32000]
+    msg_sha256 = (
+        (request.headers.get("x-aim-message-sha256") or "").strip()
+        or str(payload.get("message_sha256") or "").strip()
+        or hashlib.sha256(raw_body).hexdigest()
+    )
+    message_id = headers.get("message-id", "")
+    recipient = envelope_to or headers.get("to", "")
+
+    # Guardrail 1b: SQLite replay deduplication on (message_sha256, recipient + Message-ID)
+    if not _ie.check_and_record_replay_dedup(
+        _main.AUTH_STATE_DIR,
+        message_sha256=msg_sha256,
+        message_id=message_id,
+        recipient=recipient,
+    ):
+        raise HTTPException(status_code=409, detail="Duplicate inbound email replay detected.")
+
+    # Guardrail 4: Mail-loop & DSN bounce storm breaker (zero LLM invocation, zero reply)
+    loop_reason = _ie.detect_mail_loop_or_bounce(
+        envelope_from=envelope_from,
+        headers=headers,
+    )
+    if loop_reason:
+        return JSONResponse(
+            status_code=202,
+            content={"ok": False, "action": "dropped_loop_guard", "reason": loop_reason},
+        )
+
+    def _reject_or_quarantine(reason: str) -> JSONResponse:
+        policy = (os.environ.get("AIM_INBOUND_EMAIL_UNVERIFIED_POLICY") or "reject").strip().lower()
+        if policy == "quarantine":
+            _ie.quarantine_unverified_email(
+                _main.AUTH_STATE_DIR,
+                envelope_from=envelope_from,
+                header_from=headers.get("from", ""),
+                recipient=recipient,
+                subject=headers.get("subject", ""),
+                auth_results=auth_results,
+                reason=reason,
+                plain_body=text_body,
+            )
+            return JSONResponse(
+                status_code=202,
+                content={"ok": False, "action": "quarantined", "reason": reason},
+            )
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "action": "rejected", "reason": reason},
+        )
+
+    # Guardrail 2 & 3: Single RFC 5322 From + From-domain-aligned DMARC/DKIM/SPF + verified seat_email lock
+    header_from_email = _ie.parse_single_rfc5322_address(headers.get("from", ""))
+    if not header_from_email:
+        return _reject_or_quarantine("invalid_or_multiple_header_from")
+
+    auth_ok, auth_reason = _ie.verify_aligned_email_authentication(
+        header_from_email=header_from_email,
+        envelope_from=envelope_from,
+        authentication_results=auth_results,
+    )
+    if not auth_ok:
+        return _reject_or_quarantine(auth_reason)
+
+    resolved_seat = _ie.resolve_verified_target_seat(
+        recipient_address=recipient,
+        verified_from_email=header_from_email,
+        workspaces_root=Path(AGENT_WORKSPACES_DIR),
+        auth_state_dir=_main.AUTH_STATE_DIR,
+        resolve_wid_fn=resolve_workspace_id_for_email,
+    )
+    if resolved_seat is None:
+        return _reject_or_quarantine("sender_not_authorized_for_target_seat")
+
+    operator_id, ws_dir, seat_email = resolved_seat
+
+    # Guardrail 2.3: Per-seat hourly inbound email rate limit & monthly turn quota
+    if not _ie.check_and_increment_inbound_rate_limit(_main.AUTH_STATE_DIR, seat_email):
+        raise HTTPException(status_code=429, detail="Hourly inbound email limit reached for seat.")
+
+    api_key, base_url, active_model, _is_byok = _resolve_llm_credentials(byok_key="")
+    reserve_or_increment_turn(
+        ws_dir,
+        operator_id,
+        seat_email,
+        is_byok=False,
+        check_only=True,
+    )
+
+    clean_subject = _ie.sanitize_header_value(headers.get("subject", ""), max_len=220) or "Email Inquiry"
+    effective_body = text_body or clean_subject
+    if not effective_body.strip():
+        return JSONResponse(
+            status_code=202,
+            content={"ok": False, "action": "dropped_empty_body"},
+        )
+
+    thread_headers = _ie.build_threaded_reply_headers(
+        operator_id=operator_id,
+        incoming_subject=clean_subject,
+        incoming_message_id=message_id,
+        incoming_references=headers.get("references", ""),
+    )
+    user_text = f"[EMAIL INBOUND · Subject: {clean_subject}]\n\n{effective_body}".strip()
+
+    seat_lock = _get_seat_turn_lock(operator_id)
+    async with seat_lock:
+        now = time.time()
+        conn = _open_conversations_db(ws_dir)
+        try:
+            active_row = _ensure_seat_generation_chain(conn, operator_id, seat_email, now=now, auto_create=True)
+            tid = str(active_row["thread_id"])
+            gen_number = int(active_row.get("gen_number") or 1)
+            handoff_armed_at_start = bool(int(active_row.get("handoff_armed") or 0))
+            prior_prompt_tokens = int(active_row.get("last_prompt_tokens") or 0)
+            prior_rows = conn.execute(
+                "SELECT role, content FROM messages WHERE thread_id = ? ORDER BY created_at ASC",
+                (tid,),
+            ).fetchall()
+            prior_history = [
+                {"role": "assistant" if r["role"] == "assistant" else "user", "content": r["content"]}
+                for r in prior_rows
+                if r["role"] in ("user", "assistant")
+            ]
+
+            user_msg_id = "msg_" + uuid.uuid4().hex[:16]
+            conn.execute(
+                """
+                INSERT INTO messages (message_id, thread_id, role, content, tool_events_json, spoken_summary, model, created_at)
+                VALUES (?, ?, 'user', ?, '[]', '', 'email-inbound', ?)
+                """,
+                (user_msg_id, tid, user_text, now),
+            )
+            _index_message_fts(
+                conn,
+                message_id=user_msg_id,
+                thread_id=tid,
+                operator_id=operator_id,
+                seat_email=seat_email,
+                gen_number=gen_number,
+                role="user",
+                content=user_text,
+            )
+            conn.execute(
+                """
+                UPDATE threads
+                SET updated_at = ?, message_count = message_count + 1, char_count = char_count + ?, last_preview = ?
+                WHERE thread_id = ?
+                """,
+                (now, len(user_text), user_text[:140], tid),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        system_prompt = (
+            _build_joshua_system_prompt(
+                ws_dir,
+                seat_email,
+                operator_id,
+                handoff_armed=handoff_armed_at_start,
+                gen_number=gen_number,
+                last_prompt_tokens=prior_prompt_tokens,
+            )
+            + "\n\n[CHANNEL: VERIFIED INBOUND SUBSCRIBER EMAIL — Your final reply will be delivered "
+            "automatically as a threaded email reply to the verified seat owner, with any exported CSV/XLSX "
+            "attached automatically.]"
+        )
+        llm_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            *prior_history,
+            {"role": "user", "content": _expand_slash_skill_directive(effective_body)},
+        ]
+
+        tool_events: list[dict[str, Any]] = []
+        tokens_in = 0
+        tokens_out = 0
+        last_round_prompt_tokens = 0
+        final_text = ""
+        already_emailed_in_tool = False
+        latest_export_relpath = ""
+
+        async with httpx.AsyncClient() as http_client:
+            for _round_idx in range(MAX_TOOL_ROUNDS):
+                completion = await _call_openai_chat(
+                    http_client,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=active_model,
+                    messages=llm_messages,
+                    tools=JOSHUA_TOOLS_SCHEMA,
+                )
+                usage_block = completion.get("usage") or {}
+                round_pt = int(usage_block.get("prompt_tokens") or 0)
+                round_ct = int(usage_block.get("completion_tokens") or 0)
+                if round_pt > 0:
+                    last_round_prompt_tokens = round_pt
+                tokens_in += round_pt
+                tokens_out += round_ct
+
+                choices = completion.get("choices") or []
+                if not choices:
+                    break
+                msg_obj = choices[0].get("message") or {}
+                tool_calls = msg_obj.get("tool_calls") or []
+                msg_content = str(msg_obj.get("content") or "")
+                if not tool_calls and "DSML" in msg_content:
+                    msg_content, tool_calls = _extract_dsml_tool_calls(msg_content)
+                if not tool_calls:
+                    final_text = msg_content.strip()
+                    break
+
+                llm_messages.append({"role": "assistant", "content": msg_content, "tool_calls": tool_calls})
+                for tc in tool_calls:
+                    tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
+                    fn = tc.get("function") or {}
+                    t_name = str(fn.get("name") or "")
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except Exception:
+                        parsed_args = {}
+
+                    tool_json, ui_meta = await dispatch_joshua_tool(
+                        t_name,
+                        parsed_args,
+                        ws_dir=ws_dir,
+                        operator_id=operator_id,
+                        seat_email=seat_email,
+                        raw_token="",
+                        email_thread_headers=thread_headers,
+                    )
+                    if t_name == "email_lead_report":
+                        try:
+                            if json.loads(tool_json).get("ok"):
+                                already_emailed_in_tool = True
+                        except Exception:
+                            pass
+                    if isinstance(ui_meta.get("export_file"), dict):
+                        latest_export_relpath = str(ui_meta["export_file"].get("relative_path") or "")
+                    ui_meta["id"] = tc_id
+                    client_evs = sanitize_client_tool_events([ui_meta])
+                    if client_evs:
+                        tool_events.append(client_evs[0])
+                    llm_messages.append({"role": "tool", "tool_call_id": tc_id, "content": tool_json})
+            else:
+                completion = await _call_openai_chat(
+                    http_client,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=active_model,
+                    messages=llm_messages,
+                    tools=None,
+                )
+                choices = completion.get("choices") or []
+                if choices:
+                    final_text = str((choices[0].get("message") or {}).get("content") or "").strip()
+
+        final_text, spoken = _ensure_spoken_summary_block(final_text or "Completed your territory request.")
+        reserve_or_increment_turn(
+            ws_dir,
+            operator_id,
+            seat_email,
+            is_byok=False,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            check_only=False,
+        )
+
+        asst_msg_id = "msg_" + uuid.uuid4().hex[:16]
+        done_ts = time.time()
+        conn2 = _open_conversations_db(ws_dir)
+        try:
+            conn2.execute(
+                """
+                INSERT INTO messages (message_id, thread_id, role, content, tool_events_json, spoken_summary, model, created_at)
+                VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)
+                """,
+                (asst_msg_id, tid, final_text, json.dumps(tool_events), spoken, active_model, done_ts),
+            )
+            _index_message_fts(
+                conn2,
+                message_id=asst_msg_id,
+                thread_id=tid,
+                operator_id=operator_id,
+                seat_email=seat_email,
+                gen_number=gen_number,
+                role="assistant",
+                content=final_text,
+            )
+            est_turn_tokens = max(tokens_in + tokens_out, (len(user_text) + len(final_text)) // 4)
+            live_ctx_tokens = (
+                last_round_prompt_tokens + max(0, len(final_text) // 4)
+                if last_round_prompt_tokens > 0
+                else 0
+            )
+            conn2.execute(
+                """
+                UPDATE threads
+                SET updated_at = ?,
+                    message_count = message_count + 1,
+                    char_count = char_count + ?,
+                    tokens_est = tokens_est + ?,
+                    last_prompt_tokens = CASE WHEN ? > 0 THEN ? ELSE last_prompt_tokens END,
+                    last_preview = ?
+                WHERE thread_id = ?
+                """,
+                (done_ts, len(final_text), est_turn_tokens, live_ctx_tokens, live_ctx_tokens, spoken[:160], tid),
+            )
+            conn2.commit()
+        finally:
+            conn2.close()
+
+        # Guardrail 5: Hard-locked outbound threaded reply strictly to verified seat_email (ignoring incoming Reply-To)
+        reply_sent = already_emailed_in_tool
+        attached_name = ""
+        if not already_emailed_in_tool and smtp_configured():
+            smtp_cfg = smtp_values()
+            from_addr = (smtp_cfg.get("LEADDEED_MAIL_FROM") or smtp_cfg["LEADDEED_SMTP_USER"]).strip()
+            parsed_from = parseaddr(from_addr)[1] or smtp_cfg["LEADDEED_SMTP_USER"]
+            msg_domain = parsed_from.rsplit("@", 1)[-1].strip() if "@" in parsed_from else None
+
+            clean_email_md = re.sub(r"\n*🔊[\s\S]*$", "", final_text).strip() or final_text
+            rendered_html = _markdown_to_email_html(clean_email_md)
+            alt_part = MIMEMultipart("alternative")
+            alt_part.attach(MIMEText(clean_email_md, "plain", "utf-8"))
+            alt_part.attach(MIMEText(rendered_html, "html", "utf-8"))
+
+            validated_att: Path | None = None
+            if latest_export_relpath:
+                try:
+                    validated_att = _resolve_allowed_email_export_attachment(ws_dir, latest_export_relpath)
+                except ValueError:
+                    validated_att = None
+
+            if validated_att is not None:
+                outer = MIMEMultipart("mixed")
+                outer.attach(alt_part)
+                part = MIMEBase("application", "octet-stream")
+                part.set_payload(validated_att.read_bytes())
+                encoders.encode_base64(part)
+                part.add_header("Content-Disposition", "attachment", filename=validated_att.name)
+                outer.attach(part)
+                mime_msg = outer
+                attached_name = validated_att.name
+            else:
+                mime_msg = alt_part
+
+            mime_msg["Subject"] = thread_headers["Subject"]
+            mime_msg["From"] = from_addr
+            mime_msg["To"] = seat_email
+            mime_msg["Date"] = formatdate(localtime=True)
+            mime_msg["Message-ID"] = make_msgid(domain=msg_domain)
+            for hdr_name in ("Reply-To", "In-Reply-To", "References", "Auto-Submitted"):
+                hdr_val = thread_headers.get(hdr_name)
+                if hdr_val:
+                    mime_msg[hdr_name] = hdr_val
+
+            await asyncio.to_thread(_send_sandbox_relay_mime, mime_msg, seat_email, smtp_cfg)
+            reply_sent = True
+            try:
+                await asyncio.to_thread(
+                    _archive_sent_email_report,
+                    ws_dir,
+                    to_email=seat_email,
+                    from_addr=from_addr,
+                    subject=thread_headers["Subject"],
+                    md_body=clean_email_md,
+                    html_body=rendered_html,
+                    message_id=str(mime_msg["Message-ID"] or ""),
+                    attachment_name=attached_name,
+                )
+            except Exception as arch_exc:
+                logger.warning("Inbound email reply archive warning for %s: %s", seat_email, arch_exc)
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "action": "processed",
+            "operator_id": operator_id,
+            "to": seat_email,
+            "thread_id": tid,
+            "message_id": asst_msg_id,
+            "reply_sent": reply_sent,
+            "attachment": attached_name,
         },
     )
