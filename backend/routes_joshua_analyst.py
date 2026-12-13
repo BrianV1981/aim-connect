@@ -1853,10 +1853,11 @@ def read_rep_profile_data(ws_dir: Path) -> dict[str, str]:
     return default_data
 
 
-async def _commit_workspace_memory(ws_dir: Path, paths: list[str], message: str) -> None:
+async def _commit_workspace_memory(ws_dir: Path, paths: list[str], message: str) -> bool:
     git_dir = ws_dir / ".git"
     if not git_dir.is_dir() or not paths:
-        return
+        return False
+    safe_dir_cfg = f"safe.directory={ws_dir.resolve()}"
     env = {
         **os.environ,
         "GIT_AUTHOR_NAME": "J.O.S.H.U.A.",
@@ -1867,6 +1868,8 @@ async def _commit_workspace_memory(ws_dir: Path, paths: list[str], message: str)
     try:
         p_add = await asyncio.create_subprocess_exec(
             "git",
+            "-c",
+            safe_dir_cfg,
             "add",
             "--",
             *paths,
@@ -1878,6 +1881,8 @@ async def _commit_workspace_memory(ws_dir: Path, paths: list[str], message: str)
         await p_add.communicate()
         p_commit = await asyncio.create_subprocess_exec(
             "git",
+            "-c",
+            safe_dir_cfg,
             "commit",
             "-m",
             message[:120],
@@ -1887,8 +1892,9 @@ async def _commit_workspace_memory(ws_dir: Path, paths: list[str], message: str)
             env=env,
         )
         await p_commit.communicate()
+        return p_commit.returncode == 0
     except Exception:
-        pass
+        return False
 
 
 async def save_rep_profile_data(ws_dir: Path, payload: RepProfilePayload) -> dict[str, str]:
