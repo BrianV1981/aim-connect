@@ -74,6 +74,7 @@ def test_p1_1_validate_e2ee_secret_rejects_shell_expansion_and_startup_sh_never_
     # up to load_dotenv_safe via awk extraction
     probe_script = f"""
 set -euo pipefail
+unset E2EE_SECRET AIM_APP_NAME AIM_CLAUDE_HOME AIM_PORT AIM_NODE_LABEL
 export HOME={str(fake_home)!r}
 eval "$(awk '/^load_dotenv_safe\\(\\)/{{flag=1}} flag{{print}} /^\\}}$/ && flag{{exit}}' {str(startup_path)!r})"
 load_dotenv_safe {str(hostile_env)!r}

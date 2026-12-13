@@ -85,14 +85,15 @@ def auth_api(req: AuthRequest, request: Request) -> dict:
         _last_used_totp = req.token
         
         api_token = secrets.token_hex(32)
-        if len(VALID_API_TOKENS) >= MAX_TOKENS:
-            oldest_token = min(VALID_API_TOKENS.keys(), key=lambda k: (
-                VALID_API_TOKENS[k] if isinstance(VALID_API_TOKENS[k], (int, float))
-                else VALID_API_TOKENS[k].get("expires", 0)
+        token_store = main.VALID_API_TOKENS
+        if len(token_store) >= MAX_TOKENS and token_store:
+            oldest_token = min(token_store.keys(), key=lambda k: (
+                token_store[k] if isinstance(token_store[k], (int, float))
+                else token_store[k].get("expires", 0)
             ))
-            del VALID_API_TOKENS[oldest_token]
+            del token_store[oldest_token]
         issued_at = time.time()
-        VALID_API_TOKENS[api_token] = {
+        token_store[api_token] = {
             "expires": issued_at + TOKEN_TTL,
             "created_at": issued_at,
             "user": matched_username,
@@ -128,14 +129,15 @@ def auth_api(req: AuthRequest, request: Request) -> dict:
     _last_used_totp = req.token
 
     api_token = secrets.token_hex(32)
-    if len(VALID_API_TOKENS) >= MAX_TOKENS:
-        oldest_token = min(VALID_API_TOKENS.keys(), key=lambda k: (
-            VALID_API_TOKENS[k] if isinstance(VALID_API_TOKENS[k], (int, float))
-            else VALID_API_TOKENS[k].get("expires", 0)
+    token_store = main.VALID_API_TOKENS
+    if len(token_store) >= MAX_TOKENS and token_store:
+        oldest_token = min(token_store.keys(), key=lambda k: (
+            token_store[k] if isinstance(token_store[k], (int, float))
+            else token_store[k].get("expires", 0)
         ))
-        del VALID_API_TOKENS[oldest_token]
+        del token_store[oldest_token]
     issued_at = time.time()
-    VALID_API_TOKENS[api_token] = {
+    token_store[api_token] = {
         "expires": issued_at + TOKEN_TTL,
         "created_at": issued_at,
         "user": "admin",
@@ -149,8 +151,8 @@ def auth_api(req: AuthRequest, request: Request) -> dict:
 
 @router.post("/api/logout", dependencies=[Depends(verify_token)])
 def logout(x_api_token: str = Header(None)):
-    if x_api_token in VALID_API_TOKENS:
-        del VALID_API_TOKENS[x_api_token]
+    if x_api_token in main.VALID_API_TOKENS:
+        del main.VALID_API_TOKENS[x_api_token]
         save_tokens()
     return {"message": "Logged out"}
 

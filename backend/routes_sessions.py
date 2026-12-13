@@ -2065,7 +2065,7 @@ def update_e2ee_settings(req: E2EESettingsRequest):
     found_enable = False
     found_secret = False
     enable_line = "ENABLE_E2EE=true\n" if clean_secret else "ENABLE_E2EE=false\n"
-    secret_line = f"E2EE_SECRET='{clean_secret}'\n"
+    secret_line = f'E2EE_SECRET="{clean_secret}"\n'
 
     for line in lines:
         if line.startswith("ENABLE_E2EE="):
