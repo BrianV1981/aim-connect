@@ -9,11 +9,40 @@
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [ -f "$DIR/.env" ]; then
-    set -a
-    source "$DIR/.env"
-    set +a
-fi
+load_dotenv_safe() {
+    local env_file="$1"
+    [ -f "$env_file" ] || return 0
+    local line key val
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        [ -z "$line" ] && continue
+        [[ "$line" == \#* ]] && continue
+        if [[ "$line" == export[[:space:]]* ]]; then
+            line="${line#export}"
+            line="${line#"${line%%[![:space:]]*}"}"
+        fi
+        if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+            key="${BASH_REMATCH[1]}"
+            val="${BASH_REMATCH[2]}"
+            if [[ "$val" =~ ^\"(.*)\"[[:space:]]*$ ]]; then
+                val="${BASH_REMATCH[1]}"
+            elif [[ "$val" =~ ^\'(.*)\'[[:space:]]*$ ]]; then
+                val="${BASH_REMATCH[1]}"
+            else
+                val="${val%%[[:space:]]#*}"
+                val="${val%"${val##*[![:space:]]}"}"
+            fi
+            val="${val//\$\{HOME\}/$HOME}"
+            val="${val//\$HOME/$HOME}"
+            if [ -z "${!key:-}" ]; then
+                export "$key=$val"
+            fi
+        fi
+    done < "$env_file"
+}
+
+load_dotenv_safe "$DIR/.env"
 
 AIM_HOST="${AIM_HOST:-0.0.0.0}"
 AIM_PORT="${AIM_PORT:-8000}"

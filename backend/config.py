@@ -15,14 +15,16 @@ E2EE_SECRET: str = os.getenv("E2EE_SECRET", "")
 
 
 def validate_e2ee_secret_value(secret: str) -> str:
-    """Validate E2EE secret before persisting to .env (#352).
+    """Validate E2EE secret before persisting to .env (#352, #376).
 
-    Rejects CR/LF/NUL control characters, quotes, and backslashes to prevent
-    `.env` line-injection or quoting escapes.
+    Rejects CR/LF/NUL control characters, quotes, backslashes, `$`, and backticks
+    to prevent `.env` line-injection, quoting escapes, or shell expansion.
     """
     val = "" if secret is None else str(secret)
-    if any(ch in val for ch in ("\r", "\n", "\x00", '"', "\\")):
-        raise ValueError("E2EE secret cannot contain newline, NUL, quote, or backslash characters.")
+    if any(ch in val for ch in ("\r", "\n", "\x00", '"', "'", "\\", "$", "`")):
+        raise ValueError(
+            "E2EE secret cannot contain newline, NUL, quote, backslash, '$', or backtick characters."
+        )
     if len(val) > 512:
         raise ValueError("E2EE secret must be 512 characters or fewer.")
     return val

@@ -1755,6 +1755,37 @@ def _export_rows_to_workspace(
     }
 
 
+_ALLOWED_EMAIL_ATTACHMENT_EXTS = frozenset({".csv", ".xlsx"})
+
+
+def _resolve_allowed_email_export_attachment(ws_dir: Path, raw_att: str) -> Path:
+    """Strictly scope email_lead_report attachments to non-symlink `exports/*.{csv,xlsx}` (#376 / P1-3)."""
+    norm = (raw_att or "").replace("\\", "/").strip()
+    if norm.startswith("file://"):
+        norm = norm[7:].strip()
+    norm = norm.lstrip("/")
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) != 2 or parts[0] != "exports" or parts[1].startswith(".") or ".." in parts:
+        raise ValueError("Attachment must reside under exports/*.csv or exports/*.xlsx.")
+    ext = Path(parts[1]).suffix.lower()
+    if ext not in _ALLOWED_EMAIL_ATTACHMENT_EXTS:
+        raise ValueError("Attachment extension must be .csv or .xlsx.")
+    exports_dir = ws_dir / "exports"
+    if exports_dir.is_symlink():
+        raise ValueError("Symlinked exports directory is not permitted.")
+    candidate = exports_dir / parts[1]
+    if candidate.is_symlink() or not candidate.is_file():
+        raise ValueError("Attachment file does not exist or is a symlink.")
+    real_ws = ws_dir.resolve()
+    real_exports = (real_ws / "exports").resolve()
+    real_cand = candidate.resolve()
+    if not real_cand.is_relative_to(real_exports):
+        raise ValueError("Attachment path escaped exports boundary.")
+    if real_cand.stat().st_size > 8_000_000:
+        raise ValueError("Attachment exceeds 8 MB limit.")
+    return real_cand
+
+
 def _archive_sent_email_report(
     ws_dir: Path,
     *,
@@ -3449,6 +3480,17 @@ async def dispatch_joshua_tool(
                 "summary": "Email skipped (empty body)",
             }
 
+        raw_att = str(args.get("attachment_path") or "").strip()
+        validated_att_file: Path | None = None
+        if raw_att:
+            try:
+                validated_att_file = _resolve_allowed_email_export_attachment(ws_dir, raw_att)
+            except ValueError as att_err:
+                return json.dumps({"ok": False, "error": str(att_err)}), {
+                    "tool": tool_name,
+                    "summary": "Blocked disallowed attachment path",
+                }
+
         now = time.time()
         recent = [ts for ts in _analyst_email_timestamps.get(seat_email, []) if ts > now - EMAIL_RATE_WINDOW_S]
         if len(recent) >= EMAIL_RATE_LIMIT_PER_HOUR:
@@ -3475,29 +3517,17 @@ async def dispatch_joshua_tool(
         alt_part.attach(MIMEText(md_body, "plain", "utf-8"))
         alt_part.attach(MIMEText(rendered_html, "html", "utf-8"))
 
-        raw_att = str(args.get("attachment_path") or "").strip()
         attached_name = ""
-        if raw_att:
-            try:
-                att_file = _secure_ws_path(ws_dir, raw_att)
-                if (
-                    att_file.is_file()
-                    and att_file.suffix.lower() in (".csv", ".xlsx", ".md")
-                    and att_file.stat().st_size <= 8_000_000
-                ):
-                    outer = MIMEMultipart("mixed")
-                    outer.attach(alt_part)
-                    part = MIMEBase("application", "octet-stream")
-                    part.set_payload(att_file.read_bytes())
-                    encoders.encode_base64(part)
-                    part.add_header("Content-Disposition", "attachment", filename=att_file.name)
-                    outer.attach(part)
-                    msg = outer
-                    attached_name = att_file.name
-                else:
-                    msg = alt_part
-            except Exception:
-                msg = alt_part
+        if validated_att_file is not None:
+            outer = MIMEMultipart("mixed")
+            outer.attach(alt_part)
+            part = MIMEBase("application", "octet-stream")
+            part.set_payload(validated_att_file.read_bytes())
+            encoders.encode_base64(part)
+            part.add_header("Content-Disposition", "attachment", filename=validated_att_file.name)
+            outer.attach(part)
+            msg = outer
+            attached_name = validated_att_file.name
         else:
             msg = alt_part
 

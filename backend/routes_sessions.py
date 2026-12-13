@@ -1916,7 +1916,7 @@ def update_e2ee_settings(req: E2EESettingsRequest):
     found_enable = False
     found_secret = False
     enable_line = "ENABLE_E2EE=true\n" if clean_secret else "ENABLE_E2EE=false\n"
-    secret_line = f'E2EE_SECRET="{clean_secret}"\n'
+    secret_line = f"E2EE_SECRET='{clean_secret}'\n"
 
     for line in lines:
         if line.startswith("ENABLE_E2EE="):
@@ -2594,7 +2594,7 @@ def list_tts_voices() -> dict:
     return {"voices": list_installed_tts_voices()}
 
 
-@router.post("/api/tts", dependencies=[Depends(verify_token)])
+@router.post("/api/tts", dependencies=[Depends(verify_token), Depends(require_admin)])
 async def synthesize_tts(req: TTSRequest) -> Response:
     """Synthesize spoken summary audio via offline Piper ONNX or Edge Neural TTS with automatic offline fallback (#223, #224)."""
     return await synthesize_speech_response(req.text, req.voice, max_chars=4000)
@@ -2628,10 +2628,14 @@ def get_recent_sessions(x_api_token: str = Header(None)) -> dict:
 
 @router.post("/api/recent-sessions", dependencies=[Depends(verify_token)])
 def record_recent_session(req: RecentVisitRequest, x_api_token: str = Header(None)) -> dict:
-    """Move a session the Operator just opened to the top of the RECENT list (#320)."""
+    """Move a session the Operator just opened to the top of the RECENT list (#320, #376)."""
     name = (req.session or "").strip()
     if not SESSION_NAME_RE.match(name):
         raise HTTPException(status_code=400, detail="Invalid session name")
+    role, prefix = _get_user_from_token(x_api_token)
+    if role != "admin":
+        if not prefix or not name.startswith(prefix):
+            raise HTTPException(status_code=403, detail="Session outside user prefix")
     return recent_store.record_visit(_recent_user_key(x_api_token), name)
 
 

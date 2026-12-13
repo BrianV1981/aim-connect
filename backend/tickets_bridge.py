@@ -13,6 +13,9 @@ VALID_CATEGORIES = frozenset(
 )
 MAX_TICKETS_PER_HOUR = 10
 MAX_COMMENTS_PER_HOUR = 30
+_SAFE_TICKET_ID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 _STRIP_INTERNAL_KEYS = frozenset(
     {
         "github_issue_number",
@@ -282,6 +285,8 @@ async def edit_ticket_comment(
     cid = (comment_id or "").strip()
     if not cid or not clean_body:
         raise ValueError("Both 'comment_id' and 'body' are required.")
+    if not _SAFE_TICKET_ID_RE.fullmatch(cid):
+        raise ValueError("Invalid 'comment_id' UUID format.")
 
     c_resp = await _rest_request(
         "GET",
@@ -299,13 +304,16 @@ async def edit_ticket_comment(
     if not rows:
         raise LookupError("Comment not found or owned by another seat.")
     comment_row = rows[0]
+    parent_tid = str(comment_row.get("ticket_id") or "").strip()
+    if not _SAFE_TICKET_ID_RE.fullmatch(parent_tid):
+        raise ValueError("Invalid parent 'ticket_id' UUID format.")
 
     t_resp = await _rest_request(
         "GET",
         "client_tickets",
         params={
             "select": "id",
-            "id": f"eq.{comment_row['ticket_id']}",
+            "id": f"eq.{parent_tid}",
             "submitter_email": f"eq.{clean_email}",
             "limit": "1",
         },

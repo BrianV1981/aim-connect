@@ -1,5 +1,6 @@
 import os
 import glob
+import hmac
 import shutil
 import json
 import mimetypes
@@ -13,7 +14,26 @@ from routes_sessions import _get_git_branch
 
 router = APIRouter()
 
-PROTECTED_HOME_SUBDIRS = (".ssh", ".gnupg", ".aws", ".kube", ".cloudflared", ".docker", ".netrc")
+PROTECTED_HOME_SUBDIRS = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".cloudflared",
+    ".docker",
+    ".netrc",
+    ".grok",
+    ".config/gh",
+    ".local/share/opencode/auth.json",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".tmux.conf",
+)
 PROTECTED_SECRET_FILENAMES = frozenset({
     "totp.secret",
     "password.hash",
@@ -22,11 +42,35 @@ PROTECTED_SECRET_FILENAMES = frozenset({
     "users.json",
     "webauthn.json",
     "loopback.token",
+    "node_identity.json",
+    "macros.json",
     "aim_connect_forensics_fts.db",
     "aim_connect_forensics_fts.db-wal",
     "aim_connect_forensics_fts.db-shm",
 })
 SAFE_ENV_FILENAMES = frozenset({".env.example", ".env.sample", ".env.template"})
+
+
+def _is_host_code_writes_allowed() -> bool:
+    return (os.environ.get("AIM_ALLOW_HOST_CODE_WRITES") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _is_protected_host_code_path(abs_path: str) -> bool:
+    real_repo = os.path.realpath(AIM_CONNECT_ROOT)
+    protected_targets = (
+        os.path.join(real_repo, "backend"),
+        os.path.join(real_repo, "scripts"),
+        os.path.join(real_repo, "startup.sh"),
+    )
+    for target in protected_targets:
+        if abs_path == target or abs_path.startswith(target + os.sep):
+            return True
+    return False
 
 
 def _is_forbidden_secret_file(abs_path: str) -> bool:
@@ -172,7 +216,19 @@ def _infer_language(path: str) -> str:
     return LANGUAGE_BY_EXT.get(ext, "plaintext")
 
 
-def secure_path(p: str, base_dir: str = None, allow_home: bool = False) -> str:
+def _enforce_protected_home_and_write_guards(abs_path: str, *, for_write: bool = False) -> None:
+    real_home = os.path.realpath(HOME_DIR)
+    for sub in PROTECTED_HOME_SUBDIRS:
+        prot = os.path.realpath(os.path.join(real_home, sub))
+        if abs_path == prot or abs_path.startswith(prot + os.sep):
+            raise ValueError(f"Access denied: Path traversal into protected directory ({sub}).")
+    if for_write and not _is_host_code_writes_allowed() and _is_protected_host_code_path(abs_path):
+        raise ValueError(
+            "Access denied: Path traversal into protected server runtime code (set AIM_ALLOW_HOST_CODE_WRITES=true to override)."
+        )
+
+
+def secure_path(p: str, base_dir: str = None, allow_home: bool = False, *, for_write: bool = False) -> str:
     eff_base = base_dir if base_dir is not None else DEFAULT_WORKSPACE
     base = os.path.realpath(eff_base)
     if not os.path.isabs(p):
@@ -181,6 +237,7 @@ def secure_path(p: str, base_dir: str = None, allow_home: bool = False) -> str:
             raise ValueError(f"Access denied: Path traversal detected outside of workspace ({eff_base}).")
         if _is_forbidden_secret_file(abs_path):
             raise ValueError("Access denied: Path traversal into protected secret file.")
+        _enforce_protected_home_and_write_guards(abs_path, for_write=for_write)
         return abs_path
 
     abs_path = os.path.realpath(p)
@@ -200,13 +257,7 @@ def secure_path(p: str, base_dir: str = None, allow_home: bool = False) -> str:
     if _is_forbidden_secret_file(abs_path):
         raise ValueError("Access denied: Path traversal into protected secret file.")
 
-    if allow_home:
-        real_home = os.path.realpath(HOME_DIR)
-        for sub in PROTECTED_HOME_SUBDIRS:
-            prot = os.path.join(real_home, sub)
-            if abs_path == prot or abs_path.startswith(prot + os.sep):
-                raise ValueError(f"Access denied: Path traversal into protected directory ({sub}).")
-
+    _enforce_protected_home_and_write_guards(abs_path, for_write=for_write)
     return abs_path
 
 
@@ -601,7 +652,7 @@ class FileSaveRequest(BaseModel):
 @router.put("/api/file", dependencies=[Depends(verify_token), Depends(require_admin)])
 def save_file(req: FileSaveRequest):
     try:
-        safe_path = secure_path(req.path, allow_home=True)
+        safe_path = secure_path(req.path, allow_home=True, for_write=True)
         if req.expected_mtime is not None and os.path.exists(safe_path):
             current_mtime = os.path.getmtime(safe_path)
             if abs(current_mtime - req.expected_mtime) > 0.001:
@@ -627,7 +678,7 @@ class FileCreateRequest(BaseModel):
 @router.post("/api/file", dependencies=[Depends(verify_token), Depends(require_admin)])
 def create_file_or_dir(req: FileCreateRequest):
     try:
-        safe_path = secure_path(req.path, allow_home=True)
+        safe_path = secure_path(req.path, allow_home=True, for_write=True)
         if req.is_dir:
             os.makedirs(safe_path, exist_ok=True)
         else:
@@ -641,7 +692,7 @@ def create_file_or_dir(req: FileCreateRequest):
 def delete_file(path: str):
     import shutil
     try:
-        safe_path = secure_path(path, allow_home=True)
+        safe_path = secure_path(path, allow_home=True, for_write=True)
         if os.path.isdir(safe_path):
             shutil.rmtree(safe_path)
         else:
@@ -694,8 +745,11 @@ def save_macros(req: MacroSaveRequest):
 
 
 def verify_upload_webhook_secret(aim_connect_webhook_secret: str = Header(None)):
-    expected_secret = os.environ.get("UPLOAD_WEBHOOK_SECRET")
-    if not expected_secret or aim_connect_webhook_secret != expected_secret:
+    expected_secret = (os.environ.get("UPLOAD_WEBHOOK_SECRET") or "").strip()
+    supplied = (aim_connect_webhook_secret or "").strip()
+    if not expected_secret or not supplied or not hmac.compare_digest(
+        supplied.encode("utf-8"), expected_secret.encode("utf-8")
+    ):
         raise HTTPException(status_code=401, detail="Unauthorized Webhook Access")
 
 @router.post("/api/upload", dependencies=[Depends(verify_upload_webhook_secret)])
@@ -704,7 +758,7 @@ async def upload_file(file: UploadFile = File(...), path: str = ""):
 
     tmp_path = ""
     try:
-        target = secure_path(path or file.filename)
+        target = secure_path(path or file.filename, for_write=True)
         max_bytes = get_max_upload_bytes()
         os.makedirs(os.path.dirname(target), exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(prefix=".upload_", dir=os.path.dirname(target))

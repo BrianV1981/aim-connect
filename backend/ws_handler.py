@@ -1460,30 +1460,28 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
     is_new_session = False
     has_rc, _, _ = await _run_tmux_cmd("has-session", "-t", target_session)
     if has_rc != 0:
-        if ws_role == "admin":
-            # Never auto-spawn a ghost admin tmux session in Uvicorn's backend/ CWD when a stale
-            # browser tab reconnects to a vanished session name or Safe-Boot has 0 sessions (#362).
-            logger.info(
-                "Admin WS requested missing tmux session %r; declining implicit backend/ spawn",
-                target_session,
-            )
-            await ws_send_control_json(
-                websocket,
-                {
-                    "type": "session_missing",
-                    "session": target_session,
-                    "message": (
-                        f"Session '{target_session}' is not running. "
-                        "Use Safe-Boot Restore or + New Session to launch it in its workspace."
-                    ),
-                },
-            )
-            try:
-                await websocket.close(code=4004, reason="Session not running")
-            except Exception:
-                pass
-            return
-        is_new_session = True
+        # Never auto-spawn a ghost admin or non-admin host tmux session via /ws (#362, #376).
+        logger.info(
+            "WS role=%r requested missing tmux session %r; declining implicit host tmux spawn",
+            ws_role,
+            target_session,
+        )
+        await ws_send_control_json(
+            websocket,
+            {
+                "type": "session_missing",
+                "session": target_session,
+                "message": (
+                    f"Session '{target_session}' is not running. "
+                    "Use Safe-Boot Restore or + New Session to launch it in its workspace."
+                ),
+            },
+        )
+        try:
+            await websocket.close(code=4004, reason="Session not running")
+        except Exception:
+            pass
+        return
         
     pid, fd = pty.fork()
     if pid == 0:
