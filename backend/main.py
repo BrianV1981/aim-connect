@@ -79,6 +79,7 @@ app.add_middleware(
     allow_credentials=(_cors_origins != ["*"]),
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Joshua-Turn-Id"],
 )
 
 # --- HTTPS & Trusted Proxy Transport Helpers (#338, #354) ---

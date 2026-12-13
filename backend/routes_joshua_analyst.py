@@ -19,7 +19,10 @@ import asyncio
 import base64
 import csv
 import datetime as dt
+import functools
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 import hmac
 import html
 import io
@@ -81,9 +84,24 @@ DEFAULT_EXPORT_RATE_LIMIT_PER_MIN = 20
 EXPORT_RATE_WINDOW_S = 60.0
 DEFAULT_MAX_EXPORT_FILES = 50
 DEFAULT_MAX_EXPORT_BYTES = 50 * 1024 * 1024
+DEFAULT_IO_POOL_WORKERS = 6
+DEFAULT_TURN_MAX_WALL_S = 180.0
+TURN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+ORPHANED_TURN_ERROR_MSG = "Turn interrupted by server restart — please resend your prompt."
 _analyst_email_timestamps: dict[str, list[float]] = {}
 _analyst_export_timestamps: dict[str, list[float]] = {}
 _SEAT_TURN_LOCKS: dict[str, asyncio.Lock] = {}
+
+_JOSHUA_IO_POOL = ThreadPoolExecutor(
+    max_workers=max(2, min(16, int(os.environ.get("AIM_JOSHUA_IO_THREADS") or DEFAULT_IO_POOL_WORKERS))),
+    thread_name_prefix="joshua-io",
+)
+
+
+async def _run_joshua_io(fn, *args, **kwargs):
+    """Execute synchronous SQLite or filesystem work on the bounded JOSHUA IO threadpool (#381)."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_JOSHUA_IO_POOL, functools.partial(fn, *args, **kwargs))
 
 
 def _get_seat_turn_lock(operator_id: str) -> asyncio.Lock:
@@ -710,6 +728,28 @@ def _open_conversations_db(ws_dir: Path) -> sqlite3.Connection:
             updated_at REAL NOT NULL,
             PRIMARY KEY (operator_id, seat_email, billing_month)
         );
+
+        CREATE TABLE IF NOT EXISTS turns (
+            turn_id TEXT PRIMARY KEY,
+            operator_id TEXT NOT NULL,
+            seat_email TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            gen_number INTEGER NOT NULL DEFAULT 1,
+            user_message_id TEXT NOT NULL DEFAULT '',
+            assistant_message_id TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'running',
+            step_message TEXT NOT NULL DEFAULT '',
+            partial_content TEXT NOT NULL DEFAULT '',
+            final_content TEXT NOT NULL DEFAULT '',
+            spoken_summary TEXT NOT NULL DEFAULT '',
+            tool_events_json TEXT NOT NULL DEFAULT '[]',
+            error_message TEXT NOT NULL DEFAULT '',
+            done_payload_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_turns_seat_created
+            ON turns(operator_id, seat_email, created_at DESC);
         """
     )
     t_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
@@ -2878,54 +2918,57 @@ async def dispatch_joshua_tool(
     db_path = ws_dir / "shared_database" / "joshua.db"
 
     if tool_name == "describe_workspace_data":
-        tables_info: dict[str, Any] = {}
-        if db_path.is_file() and db_path.stat().st_size > 0:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            try:
-                existing_tables = [
-                    r[0]
-                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-                    if r[0] in ALLOWED_TABLES
-                ]
-                for tbl in existing_tables:
-                    raw_cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
-                    raw_cols_lower = {c.lower() for c in raw_cols}
-                    if tbl == "master_leads":
-                        where_parts: list[str] = []
-                        if "muted" in raw_cols_lower:
-                            where_parts.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
-                        if "priority_class" in raw_cols_lower:
-                            where_parts.append("COALESCE(priority_class, '') NOT LIKE 'MUTED%'")
-                            where_parts.append("COALESCE(priority_class, '') NOT LIKE 'ARCHIVED_%'")
-                        w_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
-                        cnt = conn.execute(f"SELECT COUNT(*) FROM master_leads{w_sql}").fetchone()[0]
-                        safe_cols = [c for c in raw_cols if c.lower() in SAFE_MASTER_COLUMNS_SET]
-                    elif tbl == "daily_dossiers":
-                        cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
-                        safe_cols = [c for c in raw_cols if c.lower() in SAFE_DOSSIER_COLUMNS_SET]
-                    elif tbl == "water_crm_organizations":
-                        cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
-                        safe_cols = [c for c in raw_cols if c.lower() in SAFE_WATER_ORG_COLUMNS_SET]
-                    else:
-                        cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
-                        safe_cols = [c for c in raw_cols if c.lower() in SAFE_WATER_CONTACT_COLUMNS_SET]
-                    tables_info[tbl] = {"row_count": cnt, "columns": safe_cols}
-            finally:
-                conn.close()
-        dossiers_dir = ws_dir / "dossiers"
-        dossier_files = (
-            sorted([p.name for p in dossiers_dir.glob("*.md")], reverse=True)[:10]
-            if dossiers_dir.is_dir()
-            else []
-        )
-        out = {
-            "pipeline_type": _detect_workspace_pipeline(ws_dir),
-            "database_present": db_path.is_file(),
-            "tables": tables_info,
-            "has_todays_briefing": (ws_dir / "shared_database" / "todays_briefing.md").is_file(),
-            "recent_dossier_files": dossier_files,
-            "generation_telemetry": _get_generation_telemetry_list(ws_dir, operator_id, seat_email),
-        }
+        def _describe_workspace_data_sync() -> dict[str, Any]:
+            tables_info: dict[str, Any] = {}
+            if db_path.is_file() and db_path.stat().st_size > 0:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                try:
+                    existing_tables = [
+                        r[0]
+                        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                        if r[0] in ALLOWED_TABLES
+                    ]
+                    for tbl in existing_tables:
+                        raw_cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+                        raw_cols_lower = {c.lower() for c in raw_cols}
+                        if tbl == "master_leads":
+                            where_parts: list[str] = []
+                            if "muted" in raw_cols_lower:
+                                where_parts.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
+                            if "priority_class" in raw_cols_lower:
+                                where_parts.append("COALESCE(priority_class, '') NOT LIKE 'MUTED%'")
+                                where_parts.append("COALESCE(priority_class, '') NOT LIKE 'ARCHIVED_%'")
+                            w_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+                            cnt = conn.execute(f"SELECT COUNT(*) FROM master_leads{w_sql}").fetchone()[0]
+                            safe_cols = [c for c in raw_cols if c.lower() in SAFE_MASTER_COLUMNS_SET]
+                        elif tbl == "daily_dossiers":
+                            cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                            safe_cols = [c for c in raw_cols if c.lower() in SAFE_DOSSIER_COLUMNS_SET]
+                        elif tbl == "water_crm_organizations":
+                            cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                            safe_cols = [c for c in raw_cols if c.lower() in SAFE_WATER_ORG_COLUMNS_SET]
+                        else:
+                            cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                            safe_cols = [c for c in raw_cols if c.lower() in SAFE_WATER_CONTACT_COLUMNS_SET]
+                        tables_info[tbl] = {"row_count": cnt, "columns": safe_cols}
+                finally:
+                    conn.close()
+            dossiers_dir = ws_dir / "dossiers"
+            dossier_files = (
+                sorted([p.name for p in dossiers_dir.glob("*.md")], reverse=True)[:10]
+                if dossiers_dir.is_dir()
+                else []
+            )
+            return {
+                "pipeline_type": _detect_workspace_pipeline(ws_dir),
+                "database_present": db_path.is_file(),
+                "tables": tables_info,
+                "has_todays_briefing": (ws_dir / "shared_database" / "todays_briefing.md").is_file(),
+                "recent_dossier_files": dossier_files,
+                "generation_telemetry": _get_generation_telemetry_list(ws_dir, operator_id, seat_email),
+            }
+
+        out = await _run_joshua_io(_describe_workspace_data_sync)
         return json.dumps(out), {"tool": tool_name, "summary": "Inspected territory workspace schema"}
 
     if tool_name == "search_leads":
@@ -3029,7 +3072,7 @@ async def dispatch_joshua_tool(
         params.append(limit)
         sql = f"SELECT {projection} FROM master_leads{where_sql}{order_sql} LIMIT ?"
 
-        res = await asyncio.to_thread(
+        res = await _run_joshua_io(
             execute_safe_joshua_sql,
             db_path,
             sql,
@@ -3055,7 +3098,7 @@ async def dispatch_joshua_tool(
 
     if tool_name == "query_leads_sql":
         raw_q = str(args.get("query") or "")
-        res = await asyncio.to_thread(
+        res = await _run_joshua_io(
             execute_safe_joshua_sql,
             db_path,
             raw_q,
@@ -3100,7 +3143,7 @@ async def dispatch_joshua_tool(
         if days_count > 1 and not req_date:
             collected: list[dict[str, str]] = []
             if db_path.is_file() and _get_table_columns(db_path, "daily_dossiers"):
-                res = await asyncio.to_thread(
+                res = await _run_joshua_io(
                     execute_safe_joshua_sql,
                     db_path,
                     "SELECT date, markdown_content FROM daily_dossiers ORDER BY date DESC LIMIT ?",
@@ -3136,7 +3179,7 @@ async def dispatch_joshua_tool(
             t for t in ("daily_dossiers",) if _get_table_columns(db_path, t)
         }:
             if req_date:
-                res = await asyncio.to_thread(
+                res = await _run_joshua_io(
                     execute_safe_joshua_sql,
                     db_path,
                     "SELECT date, markdown_content FROM daily_dossiers WHERE date = ? LIMIT 1",
@@ -3145,7 +3188,7 @@ async def dispatch_joshua_tool(
                     table_hint="daily_dossiers",
                 )
             else:
-                res = await asyncio.to_thread(
+                res = await _run_joshua_io(
                     execute_safe_joshua_sql,
                     db_path,
                     "SELECT date, markdown_content FROM daily_dossiers ORDER BY date DESC LIMIT 1",
@@ -3292,7 +3335,7 @@ async def dispatch_joshua_tool(
         q = str(args.get("query") or "").strip()
         u = str(args.get("url") or "").strip()
         try:
-            res = await asyncio.to_thread(_run_public_web_recon_sync, q, u)
+            res = await _run_joshua_io(_run_public_web_recon_sync, q, u)
             return json.dumps({"ok": True, **res}), {
                 "tool": tool_name,
                 "summary": f"Web recon: {u or q}"[:80],
@@ -3309,7 +3352,7 @@ async def dispatch_joshua_tool(
         sql_query = str(args.get("sql_query") or "").strip()
         rows_in = args.get("rows") if isinstance(args.get("rows"), list) else []
         if sql_query:
-            sql_res = await asyncio.to_thread(
+            sql_res = await _run_joshua_io(
                 execute_safe_joshua_sql,
                 db_path,
                 sql_query,
@@ -3320,7 +3363,7 @@ async def dispatch_joshua_tool(
                 return json.dumps(sql_res), {"tool": tool_name, "summary": "Export SQL failed"}
             rows_in = sql_res.get("rows") or []
 
-        export_meta = await asyncio.to_thread(
+        export_meta = await _run_joshua_io(
             _export_rows_to_workspace,
             ws_dir,
             operator_id,
@@ -3554,10 +3597,10 @@ async def dispatch_joshua_tool(
                     msg[th_key] = th_val
 
         try:
-            await asyncio.to_thread(_send_sandbox_relay_mime, msg, seat_email, smtp_cfg)
+            await _run_joshua_io(_send_sandbox_relay_mime, msg, seat_email, smtp_cfg)
             archived_receipt: dict[str, Any] = {}
             try:
-                archived_receipt = await asyncio.to_thread(
+                archived_receipt = await _run_joshua_io(
                     _archive_sent_email_report,
                     ws_dir,
                     to_email=seat_email,
@@ -3676,7 +3719,7 @@ async def dispatch_joshua_tool(
     if tool_name == "search_conversation_history":
         q = str(args.get("query") or "").strip()
         lim = int(args.get("limit") or 15)
-        hits = await asyncio.to_thread(
+        hits = await _run_joshua_io(
             _search_seat_history_fts,
             ws_dir,
             operator_id,
@@ -3684,7 +3727,7 @@ async def dispatch_joshua_tool(
             q,
             lim,
         )
-        gen_stats = await asyncio.to_thread(
+        gen_stats = await _run_joshua_io(
             _get_generation_telemetry_list,
             ws_dir,
             operator_id,
@@ -3943,6 +3986,7 @@ class ExportTableRequest(BaseModel):
 class ChatTurnRequest(BaseModel):
     message: str
     thread_id: str = ""
+    turn_id: str = ""
     stream: bool = True
     model: str = ""
     byok_api_key: str = ""
@@ -4407,15 +4451,14 @@ async def _execute_auto_baton_handoff(
     }
 
 
-@router.get("/api/joshua/bootstrap")
-async def joshua_bootstrap(
-    token: str = Query(""),
-    authorization: str | None = Header(default=None),
+def _build_bootstrap_payload_sync(
+    ws_dir: Path,
+    operator_id: str,
+    seat_email: str,
+    *,
+    signed_quota_limit: int | None,
+    is_ro: bool,
 ) -> dict[str, Any]:
-    """<50ms zero-tmux subscriber bootstrap returning workspace edition, quota, profile & 5-gen stream."""
-    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
-    is_ro = _is_token_read_only(raw_token)
-    signed_quota_limit = _extract_signed_quota_limit(raw_token)
     pipeline_type = _detect_workspace_pipeline(ws_dir)
     usage = get_seat_usage(
         ws_dir,
@@ -4448,6 +4491,27 @@ async def joshua_bootstrap(
     }
 
 
+@router.get("/api/joshua/bootstrap")
+async def joshua_bootstrap(
+    token: str = Query(""),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """<50ms zero-tmux subscriber bootstrap returning workspace edition, quota, profile & 5-gen stream."""
+    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    is_ro = _is_token_read_only(raw_token)
+    signed_quota_limit = _extract_signed_quota_limit(raw_token)
+    payload = await _run_joshua_io(
+        _build_bootstrap_payload_sync,
+        ws_dir,
+        operator_id,
+        seat_email,
+        signed_quota_limit=signed_quota_limit,
+        is_ro=is_ro,
+    )
+    payload["active_turn"] = _get_active_turn_summary_for_seat(operator_id, seat_email)
+    return payload
+
+
 @router.get("/api/joshua/stream")
 async def get_joshua_continuous_stream(
     limit_generations: int = Query(5, ge=1, le=20),
@@ -4456,7 +4520,8 @@ async def get_joshua_continuous_stream(
 ) -> dict[str, Any]:
     """Return the last N baton-pass generations stitched chronologically for seamless scroll-up."""
     seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
-    return _get_stream_payload(
+    return await _run_joshua_io(
+        _get_stream_payload,
         ws_dir,
         operator_id,
         seat_email,
@@ -4472,7 +4537,13 @@ async def get_joshua_history_vault(
 ) -> dict[str, Any]:
     """Return full Baton-Relay chain and all recorded generations for the History Vault."""
     seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
-    return _get_history_vault_payload(ws_dir, operator_id, seat_email, read_only=_is_token_read_only(raw_token))
+    return await _run_joshua_io(
+        _get_history_vault_payload,
+        ws_dir,
+        operator_id,
+        seat_email,
+        read_only=_is_token_read_only(raw_token),
+    )
 
 
 @router.get("/api/joshua/history/search")
@@ -4484,7 +4555,7 @@ async def search_joshua_history_vault(
 ) -> dict[str, Any]:
     """Full-text FTS5 search across all active and sealed generations for this subscriber."""
     seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
-    hits = await asyncio.to_thread(_search_seat_history_fts, ws_dir, operator_id, seat_email, q, limit)
+    hits = await _run_joshua_io(_search_seat_history_fts, ws_dir, operator_id, seat_email, q, limit)
     return {"query": q, "results": hits}
 
 
@@ -4496,7 +4567,7 @@ async def get_joshua_history_generation_turns(
 ) -> dict[str, Any]:
     """Return paired Operator/Agent turns for any generation card in the History Vault."""
     seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
-    return _get_generation_turns(ws_dir, operator_id, seat_email, thread_id)
+    return await _run_joshua_io(_get_generation_turns, ws_dir, operator_id, seat_email, thread_id)
 
 
 @router.get("/api/joshua/threads")
@@ -4710,7 +4781,7 @@ async def put_joshua_macros(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization, require_writable=True)
-    saved = await asyncio.to_thread(save_seat_macros, ws_dir, req.macros)
+    saved = await _run_joshua_io(save_seat_macros, ws_dir, req.macros)
     return {"ok": True, "macros": saved}
 
 
@@ -4739,7 +4810,7 @@ async def export_joshua_table_endpoint(
     rows = req.rows
     if req.sql_query.strip():
         db_path = ws_dir / "shared_database" / "joshua.db"
-        sql_res = await asyncio.to_thread(
+        sql_res = await _run_joshua_io(
             execute_safe_joshua_sql,
             db_path,
             req.sql_query.strip(),
@@ -4750,7 +4821,7 @@ async def export_joshua_table_endpoint(
             raise HTTPException(status_code=400, detail=sql_res.get("error") or "Invalid SQL export query")
         rows = sql_res.get("rows") or []
 
-    meta = await asyncio.to_thread(
+    meta = await _run_joshua_io(
         _export_rows_to_workspace,
         ws_dir,
         operator_id,
@@ -4791,7 +4862,354 @@ def _sse_pack(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
 
 
-DEFAULT_SSE_HEARTBEAT_S = 5.0
+DEFAULT_SSE_HEARTBEAT_S = 15.0
+
+
+def _resolve_sse_heartbeat_interval_s(override: float | None = None) -> float:
+    raw_env = (os.environ.get("AIM_JOSHUA_SSE_HEARTBEAT_S") or "").strip()
+    base_interval = float(raw_env) if raw_env else DEFAULT_SSE_HEARTBEAT_S
+    return max(0.04, float(override if override is not None else base_interval))
+
+
+def _resolve_turn_timeout_s() -> float:
+    raw_env = (os.environ.get("AIM_JOSHUA_TURN_TIMEOUT_S") or "").strip()
+    try:
+        return max(15.0, float(raw_env)) if raw_env else DEFAULT_TURN_MAX_WALL_S
+    except ValueError:
+        return DEFAULT_TURN_MAX_WALL_S
+
+
+@dataclass
+class _ActiveTurnRun:
+    turn_id: str
+    operator_id: str
+    seat_email: str
+    thread_id: str
+    gen_number: int
+    created_at: float
+    updated_at: float = 0.0
+    status: str = "running"
+    step_message: str = "Analyzing territory intelligence..."
+    partial_content: str = ""
+    tool_events: list[dict[str, Any]] = field(default_factory=list)
+    done_payload: dict[str, Any] | None = None
+    error: tuple[int, str] | None = None
+    events: list[tuple[int, str, dict[str, Any]]] = field(default_factory=list)
+    finished: bool = False
+    cond: asyncio.Condition = field(default_factory=asyncio.Condition)
+    task: asyncio.Task[None] | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        clean_tools = sanitize_client_tool_events(self.tool_events)
+        done_copy: dict[str, Any] | None = None
+        if isinstance(self.done_payload, dict):
+            done_copy = dict(self.done_payload)
+            if "tool_events" in done_copy:
+                done_copy["tool_events"] = sanitize_client_tool_events(done_copy.get("tool_events") or [])
+        return {
+            "ok": True,
+            "turn_id": self.turn_id,
+            "thread_id": self.thread_id,
+            "gen_number": self.gen_number,
+            "status": self.status,
+            "step_message": self.step_message,
+            "partial_content": self.partial_content,
+            "tool_events": clean_tools,
+            "error_message": self.error[1] if self.error else "",
+            "done": done_copy,
+            "next_seq": len(self.events),
+            "created_at": self.created_at,
+            "updated_at": self.updated_at or self.created_at,
+        }
+
+
+_ACTIVE_TURN_RUNS: dict[tuple[str, str], _ActiveTurnRun] = {}
+
+
+def _get_active_turn_summary_for_seat(operator_id: str, seat_email: str) -> dict[str, Any] | None:
+    """Return live running turn metadata for `(operator_id, seat_email)` if one is currently active (#381)."""
+    matches = [
+        run
+        for (op_id, _), run in list(_ACTIVE_TURN_RUNS.items())
+        if op_id == operator_id and run.seat_email == seat_email and not run.finished
+    ]
+    if not matches:
+        return None
+    newest = max(matches, key=lambda r: r.created_at)
+    return newest.snapshot()
+
+
+def _load_turn_status_sync(
+    ws_dir: Path,
+    operator_id: str,
+    seat_email: str,
+    turn_id: str,
+    *,
+    read_only: bool,
+    is_live_in_memory: bool,
+) -> dict[str, Any] | None:
+    db_path = ws_dir / "conversations.db"
+    if not db_path.is_file() or db_path.stat().st_size == 0:
+        return None
+    if read_only:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+    else:
+        conn = _open_conversations_db(ws_dir)
+    try:
+        has_turns = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='turns'"
+        ).fetchone()
+        if not has_turns:
+            return None
+        row = conn.execute(
+            """
+            SELECT * FROM turns
+            WHERE turn_id = ? AND operator_id = ? AND seat_email = ?
+            """,
+            (turn_id, operator_id, seat_email),
+        ).fetchone()
+        if not row:
+            return None
+
+        status = str(row["status"] or "running")
+        err_msg = str(row["error_message"] or "")
+        updated_at = float(row["updated_at"] or row["created_at"] or 0.0)
+        if status == "running" and not is_live_in_memory:
+            status = "error"
+            err_msg = err_msg or ORPHANED_TURN_ERROR_MSG
+            if not read_only:
+                now = time.time()
+                conn.execute(
+                    """
+                    UPDATE turns
+                    SET status = 'error', error_message = ?, updated_at = ?
+                    WHERE turn_id = ?
+                    """,
+                    (err_msg, now, turn_id),
+                )
+                conn.commit()
+                updated_at = now
+
+        try:
+            raw_tools = json.loads(row["tool_events_json"] or "[]")
+        except Exception:
+            raw_tools = []
+        clean_tools = sanitize_client_tool_events(raw_tools)
+
+        done_obj: dict[str, Any] | None = None
+        if status == "completed":
+            try:
+                parsed_done = json.loads(row["done_payload_json"] or "{}")
+                if isinstance(parsed_done, dict) and parsed_done:
+                    parsed_done["tool_events"] = sanitize_client_tool_events(
+                        parsed_done.get("tool_events") or raw_tools
+                    )
+                    done_obj = parsed_done
+            except Exception:
+                done_obj = None
+
+        return {
+            "ok": True,
+            "turn_id": str(row["turn_id"]),
+            "thread_id": str(row["thread_id"]),
+            "gen_number": int(row["gen_number"] or 1),
+            "status": status,
+            "step_message": str(row["step_message"] or ""),
+            "partial_content": str(row["partial_content"] or ""),
+            "tool_events": clean_tools,
+            "error_message": err_msg,
+            "done": done_obj,
+            "created_at": float(row["created_at"] or 0.0),
+            "updated_at": updated_at,
+        }
+    finally:
+        conn.close()
+
+
+def _update_turn_progress_sync(
+    ws_dir: Path,
+    turn_id: str,
+    *,
+    step_message: str | None = None,
+    tool_events: list[dict[str, Any]] | None = None,
+    partial_content: str | None = None,
+) -> None:
+    conn = _open_conversations_db(ws_dir)
+    try:
+        sets = ["updated_at = ?"]
+        params: list[Any] = [time.time()]
+        if step_message is not None:
+            sets.append("step_message = ?")
+            params.append(step_message[:300])
+        if tool_events is not None:
+            sets.append("tool_events_json = ?")
+            params.append(json.dumps(tool_events, separators=(",", ":")))
+        if partial_content is not None:
+            sets.append("partial_content = ?")
+            params.append(partial_content)
+        params.append(turn_id)
+        conn.execute(f"UPDATE turns SET {', '.join(sets)} WHERE turn_id = ?", tuple(params))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _mark_turn_error_sync(ws_dir: Path, turn_id: str, error_message: str) -> None:
+    conn = _open_conversations_db(ws_dir)
+    try:
+        conn.execute(
+            """
+            UPDATE turns
+            SET status = 'error', error_message = ?, updated_at = ?
+            WHERE turn_id = ?
+            """,
+            (error_message[:1000], time.time(), turn_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def _stream_active_turn_sse(
+    run: _ActiveTurnRun,
+    *,
+    after_seq: int = 0,
+    heartbeat_interval_s: float | None = None,
+):
+    """Subscribe to `_ActiveTurnRun` events without coupling background turn execution to client socket (#381)."""
+    interval = _resolve_sse_heartbeat_interval_s(heartbeat_interval_s)
+    cursor = max(0, int(after_seq))
+    while True:
+        batch: list[tuple[int, str, dict[str, Any]]] = []
+        is_done = False
+        async with run.cond:
+            if cursor < len(run.events):
+                batch = run.events[cursor:]
+                cursor = len(run.events)
+            elif run.finished:
+                is_done = True
+            else:
+                try:
+                    await asyncio.wait_for(run.cond.wait(), timeout=interval)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                if cursor < len(run.events):
+                    batch = run.events[cursor:]
+                    cursor = len(run.events)
+                elif run.finished:
+                    is_done = True
+
+        for _seq, ev_type, ev_data in batch:
+            yield _sse_pack(ev_type, ev_data)
+
+        if is_done and cursor >= len(run.events):
+            break
+
+
+@router.get("/api/joshua/turns/{turn_id}")
+async def get_joshua_turn_status(
+    turn_id: str,
+    token: str = Query(""),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Lightweight (~150-byte) turn status & completion resume endpoint (#381 / aim-ld#665)."""
+    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(
+        token=token,
+        authorization=authorization,
+    )
+    clean_tid = (turn_id or "").strip()
+    if not TURN_ID_RE.fullmatch(clean_tid):
+        raise HTTPException(status_code=400, detail="Invalid turn_id format")
+
+    live = _ACTIVE_TURN_RUNS.get((operator_id, clean_tid))
+    if live is not None and live.seat_email == seat_email:
+        return live.snapshot()
+
+    is_ro = _is_token_read_only(raw_token)
+    row = await _run_joshua_io(
+        _load_turn_status_sync,
+        ws_dir,
+        operator_id,
+        seat_email,
+        clean_tid,
+        read_only=is_ro,
+        is_live_in_memory=False,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Turn not found")
+    return row
+
+
+@router.get("/api/joshua/turns/{turn_id}/stream")
+async def stream_joshua_turn_events(
+    turn_id: str,
+    after_seq: int = Query(0, ge=0),
+    token: str = Query(""),
+    authorization: str | None = Header(default=None),
+):
+    """Re-attach an SSE consumer to an in-flight or completed `turn_id` from `after_seq` (#381)."""
+    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(
+        token=token,
+        authorization=authorization,
+    )
+    clean_tid = (turn_id or "").strip()
+    if not TURN_ID_RE.fullmatch(clean_tid):
+        raise HTTPException(status_code=400, detail="Invalid turn_id format")
+
+    live = _ACTIVE_TURN_RUNS.get((operator_id, clean_tid))
+    if live is not None and live.seat_email == seat_email:
+        return StreamingResponse(
+            _stream_active_turn_sse(live, after_seq=after_seq),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "X-Joshua-Turn-Id": clean_tid,
+            },
+        )
+
+    is_ro = _is_token_read_only(raw_token)
+    row = await _run_joshua_io(
+        _load_turn_status_sync,
+        ws_dir,
+        operator_id,
+        seat_email,
+        clean_tid,
+        read_only=is_ro,
+        is_live_in_memory=False,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Turn not found")
+
+    async def _terminal_replay():
+        yield _sse_pack(
+            "turn",
+            {
+                "turn_id": clean_tid,
+                "thread_id": row["thread_id"],
+                "gen_number": row["gen_number"],
+                "status": row["status"],
+            },
+        )
+        if row["status"] == "completed" and row.get("done"):
+            yield _sse_pack("done", row["done"])
+        elif row["status"] == "error":
+            yield _sse_pack(
+                "error",
+                {"status_code": 500, "message": row.get("error_message") or "Turn failed."},
+            )
+
+    return StreamingResponse(
+        _terminal_replay(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "X-Joshua-Turn-Id": clean_tid,
+        },
+    )
 
 
 async def _iter_events_with_heartbeat(
@@ -4800,13 +5218,8 @@ async def _iter_events_with_heartbeat(
     heartbeat_interval_s: float | None = None,
     shield_on_disconnect_s: float = 90.0,
 ):
-    """Yield (ev_type, ev_data) from async iterator, emitting ('__heartbeat__', {}) on idle waits (#379)."""
-    raw_env = (os.environ.get("AIM_JOSHUA_SSE_HEARTBEAT_S") or "").strip()
-    base_interval = float(raw_env) if raw_env else DEFAULT_SSE_HEARTBEAT_S
-    interval = max(
-        0.04,
-        float(heartbeat_interval_s if heartbeat_interval_s is not None else base_interval),
-    )
+    """Yield (ev_type, ev_data) from async iterator, emitting ('__heartbeat__', {}) on idle waits (#379, #381)."""
+    interval = _resolve_sse_heartbeat_interval_s(heartbeat_interval_s)
     q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
 
     async def _producer() -> None:
@@ -4838,8 +5251,6 @@ async def _iter_events_with_heartbeat(
     finally:
         if not prod_task.done():
             if not completed_cleanly and shield_on_disconnect_s > 0:
-                # Client disconnected mid-turn (e.g. mobile app switch): allow producer to finish
-                # persisting the completed reply to conversations.db up to shield_on_disconnect_s.
                 async def _drain_detached(task: asyncio.Task[None], cap_s: float) -> None:
                     try:
                         await asyncio.wait_for(asyncio.shield(task), timeout=cap_s)
@@ -4863,12 +5274,106 @@ async def joshua_chat_turn(
     authorization: str | None = Header(default=None),
     x_joshua_byok_key: str | None = Header(default=None),
 ):
-    """Execute a native zero-tmux JOSHUA analyst turn (SSE streaming or JSON)."""
+    """Execute a native zero-tmux JOSHUA analyst turn backed by persistent `turn_id` Async Run state (#381)."""
     seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(
         token=token,
         authorization=authorization,
         require_writable=True,
     )
+    raw_turn_id = (req.turn_id or "").strip()
+    if raw_turn_id:
+        if not TURN_ID_RE.fullmatch(raw_turn_id):
+            raise HTTPException(status_code=400, detail="Invalid turn_id format")
+        turn_id = raw_turn_id
+        has_client_turn_id = True
+    else:
+        turn_id = "turn_" + uuid.uuid4().hex[:20]
+        has_client_turn_id = False
+
+    # Idempotent turn_id handling (#381): re-submitting an existing turn_id attaches or replays without double-billing
+    if has_client_turn_id:
+        live_existing = _ACTIVE_TURN_RUNS.get((operator_id, turn_id))
+        if live_existing is not None and live_existing.seat_email == seat_email:
+            if not req.stream:
+                async with live_existing.cond:
+                    while not live_existing.finished:
+                        await live_existing.cond.wait()
+                if live_existing.error:
+                    raise HTTPException(status_code=live_existing.error[0], detail=live_existing.error[1])
+                return live_existing.done_payload or {}
+            return StreamingResponse(
+                _stream_active_turn_sse(live_existing, after_seq=0),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache, no-transform",
+                    "X-Accel-Buffering": "no",
+                    "X-Joshua-Turn-Id": turn_id,
+                },
+            )
+
+        existing_row = await _run_joshua_io(
+            _load_turn_status_sync,
+            ws_dir,
+            operator_id,
+            seat_email,
+            turn_id,
+            read_only=False,
+            is_live_in_memory=((operator_id, turn_id) in _ACTIVE_TURN_RUNS),
+        )
+        if existing_row is not None:
+            if existing_row["status"] == "completed" and existing_row.get("done"):
+                done_cached = existing_row["done"]
+                if not req.stream:
+                    return done_cached
+
+                async def _replay_completed():
+                    yield _sse_pack(
+                        "turn",
+                        {
+                            "turn_id": turn_id,
+                            "thread_id": existing_row["thread_id"],
+                            "gen_number": existing_row["gen_number"],
+                            "status": "completed",
+                        },
+                    )
+                    yield _sse_pack("done", done_cached)
+
+                return StreamingResponse(
+                    _replay_completed(),
+                    media_type="text/event-stream",
+                    headers={
+                        "Cache-Control": "no-cache, no-transform",
+                        "X-Accel-Buffering": "no",
+                        "X-Joshua-Turn-Id": turn_id,
+                    },
+                )
+            if existing_row["status"] == "error":
+                err_cached = existing_row.get("error_message") or "Turn failed."
+                if not req.stream:
+                    raise HTTPException(status_code=500, detail=err_cached)
+
+                async def _replay_error():
+                    yield _sse_pack(
+                        "turn",
+                        {
+                            "turn_id": turn_id,
+                            "thread_id": existing_row["thread_id"],
+                            "gen_number": existing_row["gen_number"],
+                            "status": "error",
+                        },
+                    )
+                    yield _sse_pack("error", {"status_code": 500, "message": err_cached})
+
+                return StreamingResponse(
+                    _replay_error(),
+                    media_type="text/event-stream",
+                    headers={
+                        "Cache-Control": "no-cache, no-transform",
+                        "X-Accel-Buffering": "no",
+                        "X-Joshua-Turn-Id": turn_id,
+                    },
+                )
+
     signed_quota_limit = _extract_signed_quota_limit(raw_token)
     user_text = (req.message or "").strip()
     if not user_text:
@@ -4883,7 +5388,8 @@ async def joshua_chat_turn(
             "Please summarize our current session takeaways and prepare for generation baton handoff."
         )
 
-    supplied_byok = (x_joshua_byok_key or req.byok_api_key or "").strip()
+    hdr_byok = x_joshua_byok_key if isinstance(x_joshua_byok_key, str) else ""
+    supplied_byok = (hdr_byok or req.byok_api_key or "").strip()
     if supplied_byok and not is_subscriber_byok_allowed():
         raise HTTPException(
             status_code=403,
@@ -4897,141 +5403,173 @@ async def joshua_chat_turn(
         else:
             active_model = req.model
 
-    # Pre-check monthly quota before starting turn (raises 429 cleanly if cap reached without BYOK)
-    reserve_or_increment_turn(
-        ws_dir,
-        operator_id,
-        seat_email,
-        is_byok=is_byok,
-        check_only=True,
-        signed_quota_limit=signed_quota_limit,
-    )
-
-    # Single-Stream Baton Relay: always bind turns to the seat's single ACTIVE generation
     now = time.time()
     auto_title = re.sub(r"\s+", " ", user_text).strip()[:64]
-    conn = _open_conversations_db(ws_dir)
-    try:
-        active_gen = _ensure_seat_generation_chain(conn, operator_id, seat_email, now=now, auto_create=True)
-        requested_tid = (req.thread_id or "").strip()
-        is_new_thread = False
-        if requested_tid:
-            existing_t = conn.execute(
-                "SELECT * FROM threads WHERE thread_id = ? AND operator_id = ? AND seat_email = ?",
-                (requested_tid, operator_id, seat_email),
-            ).fetchone()
-            if not existing_t:
-                raise HTTPException(status_code=404, detail="Thread not found")
-            if str(existing_t["status"] or "ACTIVE").upper() == "ACTIVE":
-                active_row = dict(existing_t)
+    requested_tid = (req.thread_id or "").strip()
+
+    def _prepare_turn_sync() -> tuple[str, int, bool, str, bool, list[dict[str, str]], str, str]:
+        reserve_or_increment_turn(
+            ws_dir,
+            operator_id,
+            seat_email,
+            is_byok=is_byok,
+            check_only=True,
+            signed_quota_limit=signed_quota_limit,
+        )
+        conn = _open_conversations_db(ws_dir)
+        try:
+            active_gen = _ensure_seat_generation_chain(conn, operator_id, seat_email, now=now, auto_create=True)
+            local_is_new = False
+            if requested_tid:
+                existing_t = conn.execute(
+                    "SELECT * FROM threads WHERE thread_id = ? AND operator_id = ? AND seat_email = ?",
+                    (requested_tid, operator_id, seat_email),
+                ).fetchone()
+                if not existing_t:
+                    raise HTTPException(status_code=404, detail="Thread not found")
+                if str(existing_t["status"] or "ACTIVE").upper() == "ACTIVE":
+                    active_row = dict(existing_t)
+                else:
+                    active_row = active_gen or dict(existing_t)
             else:
-                # Never write into a SEALED generation; seamlessly continue on the ACTIVE generation
-                active_row = active_gen or dict(existing_t)
-        else:
-            active_row = active_gen
+                active_row = active_gen
 
-        tid = str(active_row["thread_id"])
-        gen_number = int(active_row.get("gen_number") or 1)
-        handoff_armed_at_start = bool(int(active_row.get("handoff_armed") or 0))
-        prior_prompt_tokens = int(active_row.get("last_prompt_tokens") or 0)
-        thread_title = str(active_row.get("title") or f"Generation #{gen_number} · Territory Stream")
-        if int(active_row.get("message_count") or 0) == 0:
-            is_new_thread = True
-            if thread_title.startswith("New Territory Chat") or thread_title.endswith("· Territory Stream"):
-                thread_title = f"GEN {gen_number} · {auto_title}"
-                conn.execute("UPDATE threads SET title = ? WHERE thread_id = ?", (thread_title, tid))
+            local_tid = str(active_row["thread_id"])
+            local_gen = int(active_row.get("gen_number") or 1)
+            local_handoff_armed = bool(int(active_row.get("handoff_armed") or 0))
+            local_prior_pt = int(active_row.get("last_prompt_tokens") or 0)
+            local_title = str(active_row.get("title") or f"Generation #{local_gen} · Territory Stream")
+            if int(active_row.get("message_count") or 0) == 0:
+                local_is_new = True
+                if local_title.startswith("New Territory Chat") or local_title.endswith("· Territory Stream"):
+                    local_title = f"GEN {local_gen} · {auto_title}"
+                    conn.execute("UPDATE threads SET title = ? WHERE thread_id = ?", (local_title, local_tid))
 
-        # Immediate Post-Handoff Awareness Bridge (#342): seed GEN #N with the full verbatim final
-        # user+assistant exchange from sealed GEN #(N-1) so GEN #N has zero cold-start blindness.
-        bridge_history: list[dict[str, str]] = []
-        if gen_number > 1:
-            prev_t = conn.execute(
-                """
-                SELECT thread_id FROM threads
-                WHERE operator_id = ? AND seat_email = ? AND gen_number = ?
-                ORDER BY created_at DESC LIMIT 1
-                """,
-                (operator_id, seat_email, gen_number - 1),
-            ).fetchone()
-            if prev_t:
-                prev_msgs = conn.execute(
+            bridge_history: list[dict[str, str]] = []
+            if local_gen > 1:
+                prev_t = conn.execute(
                     """
-                    SELECT role, content FROM messages
-                    WHERE thread_id = ?
-                    ORDER BY created_at ASC
+                    SELECT thread_id FROM threads
+                    WHERE operator_id = ? AND seat_email = ? AND gen_number = ?
+                    ORDER BY created_at DESC LIMIT 1
                     """,
-                    (prev_t["thread_id"],),
-                ).fetchall()
-                last_u = next(
-                    (str(r["content"] or "") for r in reversed(prev_msgs) if r["role"] == "user"),
-                    "",
+                    (operator_id, seat_email, local_gen - 1),
+                ).fetchone()
+                if prev_t:
+                    prev_msgs = conn.execute(
+                        "SELECT role, content FROM messages WHERE thread_id = ? ORDER BY created_at ASC",
+                        (prev_t["thread_id"],),
+                    ).fetchall()
+                    last_u = next(
+                        (str(r["content"] or "") for r in reversed(prev_msgs) if r["role"] == "user"),
+                        "",
+                    )
+                    last_a = next(
+                        (str(r["content"] or "") for r in reversed(prev_msgs) if r["role"] == "assistant"),
+                        "",
+                    )
+                    if last_u and last_a:
+                        bridge_history = [
+                            {"role": "user", "content": last_u},
+                            {"role": "assistant", "content": last_a},
+                        ]
+
+            prior_rows = conn.execute(
+                "SELECT role, content FROM messages WHERE thread_id = ? ORDER BY created_at ASC",
+                (local_tid,),
+            ).fetchall()
+            local_prior_history = [
+                *bridge_history,
+                *[
+                    {"role": "assistant" if r["role"] == "assistant" else "user", "content": r["content"]}
+                    for r in prior_rows
+                    if r["role"] in ("user", "assistant")
+                ],
+            ]
+
+            local_user_msg_id = "msg_" + uuid.uuid4().hex[:16]
+            conn.execute(
+                """
+                INSERT INTO messages (message_id, thread_id, role, content, tool_events_json, spoken_summary, model, created_at)
+                VALUES (?, ?, 'user', ?, '[]', '', '', ?)
+                """,
+                (local_user_msg_id, local_tid, user_text, now),
+            )
+            _index_message_fts(
+                conn,
+                message_id=local_user_msg_id,
+                thread_id=local_tid,
+                operator_id=operator_id,
+                seat_email=seat_email,
+                gen_number=local_gen,
+                role="user",
+                content=user_text,
+            )
+            conn.execute(
+                """
+                UPDATE threads
+                SET updated_at = ?, message_count = message_count + 1, char_count = char_count + ?, last_preview = ?
+                WHERE thread_id = ?
+                """,
+                (now, len(user_text), user_text[:140], local_tid),
+            )
+            conn.execute(
+                """
+                INSERT INTO turns (
+                    turn_id, operator_id, seat_email, thread_id, gen_number,
+                    user_message_id, status, step_message, created_at, updated_at
                 )
-                last_a = next(
-                    (str(r["content"] or "") for r in reversed(prev_msgs) if r["role"] == "assistant"),
-                    "",
-                )
-                if last_u and last_a:
-                    bridge_history = [
-                        {"role": "user", "content": last_u},
-                        {"role": "assistant", "content": last_a},
-                    ]
+                VALUES (?, ?, ?, ?, ?, ?, 'running', 'Analyzing territory intelligence...', ?, ?)
+                """,
+                (turn_id, operator_id, seat_email, local_tid, local_gen, local_user_msg_id, now, now),
+            )
+            # Keep turns table bounded to latest 200 terminal turn receipts per seat (never touches messages)
+            conn.execute(
+                """
+                DELETE FROM turns
+                WHERE operator_id = ? AND seat_email = ? AND status != 'running'
+                  AND turn_id NOT IN (
+                      SELECT turn_id FROM turns
+                      WHERE operator_id = ? AND seat_email = ?
+                      ORDER BY created_at DESC LIMIT 200
+                  )
+                """,
+                (operator_id, seat_email, operator_id, seat_email),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
-        # Full chronological history of active generation (no legacy 24-message truncation on 1M window)
-        prior_rows = conn.execute(
-            """
-            SELECT role, content FROM messages
-            WHERE thread_id = ?
-            ORDER BY created_at ASC
-            """,
-            (tid,),
-        ).fetchall()
-        prior_history = [
-            *bridge_history,
-            *[
-                {"role": "assistant" if r["role"] == "assistant" else "user", "content": r["content"]}
-                for r in prior_rows
-                if r["role"] in ("user", "assistant")
-            ],
-        ]
+        built_prompt = _build_joshua_system_prompt(
+            ws_dir,
+            seat_email,
+            operator_id,
+            handoff_armed=local_handoff_armed or force_handoff,
+            gen_number=local_gen,
+            last_prompt_tokens=local_prior_pt,
+        )
+        return (
+            local_tid,
+            local_gen,
+            local_is_new,
+            local_title,
+            local_handoff_armed,
+            local_prior_history,
+            local_user_msg_id,
+            built_prompt,
+        )
 
-        user_msg_id = "msg_" + uuid.uuid4().hex[:16]
-        conn.execute(
-            """
-            INSERT INTO messages (message_id, thread_id, role, content, tool_events_json, spoken_summary, model, created_at)
-            VALUES (?, ?, 'user', ?, '[]', '', '', ?)
-            """,
-            (user_msg_id, tid, user_text, now),
-        )
-        _index_message_fts(
-            conn,
-            message_id=user_msg_id,
-            thread_id=tid,
-            operator_id=operator_id,
-            seat_email=seat_email,
-            gen_number=gen_number,
-            role="user",
-            content=user_text,
-        )
-        conn.execute(
-            """
-            UPDATE threads
-            SET updated_at = ?, message_count = message_count + 1, char_count = char_count + ?, last_preview = ?
-            WHERE thread_id = ?
-            """,
-            (now, len(user_text), user_text[:140], tid),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    (
+        tid,
+        gen_number,
+        is_new_thread,
+        thread_title,
+        handoff_armed_at_start,
+        prior_history,
+        _user_msg_id,
+        system_prompt,
+    ) = await _run_joshua_io(_prepare_turn_sync)
 
-    system_prompt = _build_joshua_system_prompt(
-        ws_dir,
-        seat_email,
-        operator_id,
-        handoff_armed=handoff_armed_at_start or force_handoff,
-        gen_number=gen_number,
-        last_prompt_tokens=prior_prompt_tokens,
-    )
     effective_llm_user_text = _expand_slash_skill_directive(user_text)
     llm_messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
@@ -5121,7 +5659,6 @@ async def joshua_chat_turn(
                         }
                     )
             else:
-                # Final synthesis call without tools if MAX_TOOL_ROUNDS was reached
                 completion = await _call_openai_chat(
                     client,
                     base_url=base_url,
@@ -5163,116 +5700,121 @@ async def joshua_chat_turn(
 
         final_text, spoken = _ensure_spoken_summary_block(final_text)
 
-        # Stream chunks cleanly for responsive progressive UI rendering
         chunk_size = 96
         for i in range(0, len(final_text), chunk_size):
             yield ("delta", {"text": final_text[i : i + chunk_size]})
 
-        updated_usage = reserve_or_increment_turn(
-            ws_dir,
-            operator_id,
-            seat_email,
-            is_byok=is_byok,
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            check_only=False,
-            signed_quota_limit=signed_quota_limit,
-        )
-
         asst_msg_id = "msg_" + uuid.uuid4().hex[:16]
         done_ts = time.time()
-        conn2 = _open_conversations_db(ws_dir)
-        updated_msg_cnt = 0
-        updated_char_cnt = 0
-        try:
-            conn2.execute(
-                """
-                INSERT INTO messages (message_id, thread_id, role, content, tool_events_json, spoken_summary, model, created_at)
-                VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)
-                """,
-                (
-                    asst_msg_id,
-                    tid,
-                    final_text,
-                    json.dumps(tool_events),
-                    spoken,
-                    active_model,
-                    done_ts,
-                ),
-            )
-            _index_message_fts(
-                conn2,
-                message_id=asst_msg_id,
-                thread_id=tid,
-                operator_id=operator_id,
-                seat_email=seat_email,
-                gen_number=gen_number,
-                role="assistant",
-                content=final_text,
-            )
-            est_turn_tokens = max(tokens_in + tokens_out, (len(user_text) + len(final_text)) // 4)
-            live_ctx_tokens = (
-                last_round_prompt_tokens + max(0, len(final_text) // 4)
-                if last_round_prompt_tokens > 0
-                else 0
-            )
-            conn2.execute(
-                """
-                UPDATE threads
-                SET updated_at = ?,
-                    message_count = message_count + 1,
-                    char_count = char_count + ?,
-                    tokens_est = tokens_est + ?,
-                    last_prompt_tokens = CASE WHEN ? > 0 THEN ? ELSE last_prompt_tokens END,
-                    last_preview = ?
-                WHERE thread_id = ?
-                """,
-                (
-                    done_ts,
-                    len(final_text),
-                    est_turn_tokens,
-                    live_ctx_tokens,
-                    live_ctx_tokens,
-                    spoken[:160],
-                    tid,
-                ),
-            )
-            conn2.commit()
-            t_state = conn2.execute(
-                "SELECT message_count, char_count, last_prompt_tokens FROM threads WHERE thread_id = ?",
-                (tid,),
-            ).fetchone()
-            effective_prompt_tokens = live_ctx_tokens
-            if t_state:
-                updated_msg_cnt = int(t_state["message_count"] or 0)
-                updated_char_cnt = int(t_state["char_count"] or 0)
-                effective_prompt_tokens = int(t_state["last_prompt_tokens"] or (updated_char_cnt // 4))
 
-            warn_tokens = _get_handoff_warn_tokens()
-            cliff_tokens = _get_handoff_cliff_tokens()
-            should_seal_now = (
-                force_handoff
-                or handoff_armed_at_start
-                or effective_prompt_tokens >= cliff_tokens
-                or updated_char_cnt >= _get_handoff_char_budget()
-                or updated_msg_cnt >= _get_handoff_max_messages()
+        def _persist_assistant_completion_sync() -> tuple[dict[str, Any], bool, dict[str, Any] | None, dict[str, str]]:
+            local_usage = reserve_or_increment_turn(
+                ws_dir,
+                operator_id,
+                seat_email,
+                is_byok=is_byok,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                check_only=False,
+                signed_quota_limit=signed_quota_limit,
             )
-            context_warning_meta: dict[str, Any] | None = None
-            if not should_seal_now and effective_prompt_tokens >= warn_tokens:
+            conn2 = _open_conversations_db(ws_dir)
+            updated_msg_cnt = 0
+            updated_char_cnt = 0
+            try:
                 conn2.execute(
-                    "UPDATE threads SET handoff_armed = 1 WHERE thread_id = ?",
-                    (tid,),
+                    """
+                    INSERT INTO messages (message_id, thread_id, role, content, tool_events_json, spoken_summary, model, created_at)
+                    VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        asst_msg_id,
+                        tid,
+                        final_text,
+                        json.dumps(tool_events),
+                        spoken,
+                        active_model,
+                        done_ts,
+                    ),
+                )
+                _index_message_fts(
+                    conn2,
+                    message_id=asst_msg_id,
+                    thread_id=tid,
+                    operator_id=operator_id,
+                    seat_email=seat_email,
+                    gen_number=gen_number,
+                    role="assistant",
+                    content=final_text,
+                )
+                est_turn_tokens = max(tokens_in + tokens_out, (len(user_text) + len(final_text)) // 4)
+                live_ctx_tokens = (
+                    last_round_prompt_tokens + max(0, len(final_text) // 4)
+                    if last_round_prompt_tokens > 0
+                    else 0
+                )
+                conn2.execute(
+                    """
+                    UPDATE threads
+                    SET updated_at = ?,
+                        message_count = message_count + 1,
+                        char_count = char_count + ?,
+                        tokens_est = tokens_est + ?,
+                        last_prompt_tokens = CASE WHEN ? > 0 THEN ? ELSE last_prompt_tokens END,
+                        last_preview = ?
+                    WHERE thread_id = ?
+                    """,
+                    (
+                        done_ts,
+                        len(final_text),
+                        est_turn_tokens,
+                        live_ctx_tokens,
+                        live_ctx_tokens,
+                        spoken[:160],
+                        tid,
+                    ),
                 )
                 conn2.commit()
-                context_warning_meta = {
-                    "armed_for_next_turn": True,
-                    "prompt_tokens": effective_prompt_tokens,
-                    "warn_tokens": warn_tokens,
-                    "cliff_tokens": cliff_tokens,
-                    "context_window_tokens": _get_context_window_tokens(),
-                }
-        finally:
-            conn2.close()
+                t_state = conn2.execute(
+                    "SELECT message_count, char_count, last_prompt_tokens FROM threads WHERE thread_id = ?",
+                    (tid,),
+                ).fetchone()
+                effective_prompt_tokens = live_ctx_tokens
+                if t_state:
+                    updated_msg_cnt = int(t_state["message_count"] or 0)
+                    updated_char_cnt = int(t_state["char_count"] or 0)
+                    effective_prompt_tokens = int(t_state["last_prompt_tokens"] or (updated_char_cnt // 4))
+
+                warn_tokens = _get_handoff_warn_tokens()
+                cliff_tokens = _get_handoff_cliff_tokens()
+                local_should_seal = (
+                    force_handoff
+                    or handoff_armed_at_start
+                    or effective_prompt_tokens >= cliff_tokens
+                    or updated_char_cnt >= _get_handoff_char_budget()
+                    or updated_msg_cnt >= _get_handoff_max_messages()
+                )
+                local_ctx_warn: dict[str, Any] | None = None
+                if not local_should_seal and effective_prompt_tokens >= warn_tokens:
+                    conn2.execute(
+                        "UPDATE threads SET handoff_armed = 1 WHERE thread_id = ?",
+                        (tid,),
+                    )
+                    conn2.commit()
+                    local_ctx_warn = {
+                        "armed_for_next_turn": True,
+                        "prompt_tokens": effective_prompt_tokens,
+                        "warn_tokens": warn_tokens,
+                        "cliff_tokens": cliff_tokens,
+                        "context_window_tokens": _get_context_window_tokens(),
+                    }
+            finally:
+                conn2.close()
+            return local_usage, local_should_seal, local_ctx_warn, read_rep_profile_data(ws_dir)
+
+        updated_usage, should_seal_now, context_warning_meta, latest_profile = await _run_joshua_io(
+            _persist_assistant_completion_sync
+        )
 
         handoff_meta: dict[str, Any] | None = None
         if should_seal_now:
@@ -5286,65 +5828,173 @@ async def joshua_chat_turn(
             )
             yield ("handoff", handoff_meta)
 
-        yield (
-            "done",
-            {
-                "message_id": asst_msg_id,
-                "thread_id": handoff_meta["new_thread_id"] if handoff_meta else tid,
-                "gen_number": gen_number,
-                "active_gen_number": handoff_meta["to_gen"] if handoff_meta else gen_number,
-                "title": thread_title,
-                "content": final_text,
-                "spoken_summary": spoken,
-                "tool_events": tool_events,
-                "model": active_model,
-                "usage": updated_usage,
-                "profile": read_rep_profile_data(ws_dir),
-                "context_warning": context_warning_meta,
-                "handoff": handoff_meta,
-            },
-        )
+        done_payload_out = {
+            "turn_id": turn_id,
+            "message_id": asst_msg_id,
+            "thread_id": handoff_meta["new_thread_id"] if handoff_meta else tid,
+            "gen_number": gen_number,
+            "active_gen_number": handoff_meta["to_gen"] if handoff_meta else gen_number,
+            "title": thread_title,
+            "content": final_text,
+            "spoken_summary": spoken,
+            "tool_events": tool_events,
+            "model": active_model,
+            "usage": updated_usage,
+            "profile": latest_profile,
+            "context_warning": context_warning_meta,
+            "handoff": handoff_meta,
+        }
+
+        def _finalize_turn_row_sync() -> None:
+            conn3 = _open_conversations_db(ws_dir)
+            try:
+                conn3.execute(
+                    """
+                    UPDATE turns
+                    SET assistant_message_id = ?,
+                        status = 'completed',
+                        step_message = 'Completed',
+                        partial_content = ?,
+                        final_content = ?,
+                        spoken_summary = ?,
+                        tool_events_json = ?,
+                        done_payload_json = ?,
+                        updated_at = ?
+                    WHERE turn_id = ?
+                    """,
+                    (
+                        asst_msg_id,
+                        final_text,
+                        final_text,
+                        spoken,
+                        json.dumps(tool_events, separators=(",", ":")),
+                        json.dumps(done_payload_out, separators=(",", ":")),
+                        done_ts,
+                        turn_id,
+                    ),
+                )
+                conn3.commit()
+            finally:
+                conn3.close()
+
+        await _run_joshua_io(_finalize_turn_row_sync)
+        yield ("done", done_payload_out)
 
     seat_lock = _get_seat_turn_lock(operator_id)
+    turn_run = _ActiveTurnRun(
+        turn_id=turn_id,
+        operator_id=operator_id,
+        seat_email=seat_email,
+        thread_id=tid,
+        gen_number=gen_number,
+        created_at=now,
+        updated_at=now,
+    )
+    turn_run.events.append(
+        (
+            0,
+            "turn",
+            {
+                "turn_id": turn_id,
+                "thread_id": tid,
+                "gen_number": gen_number,
+                "status": "running",
+            },
+        )
+    )
+    _ACTIVE_TURN_RUNS[(operator_id, turn_id)] = turn_run
+    turn_wall_timeout_s = _resolve_turn_timeout_s()
+
+    async def _drive_turn_in_background() -> None:
+        async def _locked_work() -> None:
+            async with seat_lock:
+                async for ev_type, ev_data in _execute_agent_loop_events():
+                    now_ev = time.time()
+                    turn_run.updated_at = now_ev
+                    if ev_type == "status":
+                        msg_s = str(ev_data.get("message") or "Analyzing territory intelligence...")
+                        turn_run.step_message = msg_s
+                        await _run_joshua_io(_update_turn_progress_sync, ws_dir, turn_id, step_message=msg_s)
+                    elif ev_type == "tool_call":
+                        step_s = "Querying territory intelligence..."
+                        turn_run.step_message = step_s
+                        await _run_joshua_io(_update_turn_progress_sync, ws_dir, turn_id, step_message=step_s)
+                    elif ev_type == "tool_result":
+                        turn_run.tool_events.append(dict(ev_data))
+                        step_s = str(ev_data.get("summary") or "Synthesizing territory insights...")
+                        turn_run.step_message = step_s
+                        await _run_joshua_io(
+                            _update_turn_progress_sync,
+                            ws_dir,
+                            turn_id,
+                            step_message=step_s,
+                            tool_events=turn_run.tool_events,
+                        )
+                    elif ev_type == "delta":
+                        turn_run.partial_content += str(ev_data.get("text") or "")
+                    elif ev_type == "done":
+                        turn_run.status = "completed"
+                        turn_run.step_message = "Completed"
+                        turn_run.done_payload = dict(ev_data)
+
+                    async with turn_run.cond:
+                        seq_n = len(turn_run.events)
+                        turn_run.events.append((seq_n, ev_type, ev_data))
+                        turn_run.cond.notify_all()
+
+        try:
+            await asyncio.wait_for(_locked_work(), timeout=turn_wall_timeout_s)
+        except HTTPException as http_exc:
+            err_msg = str(http_exc.detail)
+            turn_run.status = "error"
+            turn_run.error = (http_exc.status_code, err_msg)
+            await _run_joshua_io(_mark_turn_error_sync, ws_dir, turn_id, err_msg)
+            async with turn_run.cond:
+                seq_n = len(turn_run.events)
+                turn_run.events.append((seq_n, "error", {"status_code": http_exc.status_code, "message": err_msg}))
+                turn_run.cond.notify_all()
+        except asyncio.TimeoutError:
+            err_msg = "J.O.S.H.U.A. turn timed out while querying upstream intelligence."
+            turn_run.status = "error"
+            turn_run.error = (504, err_msg)
+            await _run_joshua_io(_mark_turn_error_sync, ws_dir, turn_id, err_msg)
+            async with turn_run.cond:
+                seq_n = len(turn_run.events)
+                turn_run.events.append((seq_n, "error", {"status_code": 504, "message": err_msg}))
+                turn_run.cond.notify_all()
+        except Exception as exc:
+            logger.error("Unhandled JOSHUA background turn error for %s (%s): %s", operator_id, turn_id, exc)
+            err_msg = "J.O.S.H.U.A. encountered an unexpected error."
+            turn_run.status = "error"
+            turn_run.error = (500, err_msg)
+            await _run_joshua_io(_mark_turn_error_sync, ws_dir, turn_id, err_msg)
+            async with turn_run.cond:
+                seq_n = len(turn_run.events)
+                turn_run.events.append((seq_n, "error", {"status_code": 500, "message": err_msg}))
+                turn_run.cond.notify_all()
+        finally:
+            _ACTIVE_TURN_RUNS.pop((operator_id, turn_id), None)
+            async with turn_run.cond:
+                turn_run.finished = True
+                turn_run.cond.notify_all()
+
+    turn_run.task = asyncio.create_task(_drive_turn_in_background())
 
     if not req.stream:
-        done_payload: dict[str, Any] = {}
-        async with seat_lock:
-            async for ev_type, ev_data in _execute_agent_loop_events():
-                if ev_type == "done":
-                    done_payload = ev_data
-        return done_payload
-
-    async def _locked_agent_events():
-        async with seat_lock:
-            async for ev in _execute_agent_loop_events():
-                yield ev
-
-    async def _sse_generator():
-        try:
-            async for ev_type, ev_data in _iter_events_with_heartbeat(_locked_agent_events()):
-                if ev_type == "__heartbeat__":
-                    yield ": keepalive\n\n"
-                else:
-                    yield _sse_pack(ev_type, ev_data)
-        except HTTPException as http_exc:
-            yield _sse_pack(
-                "error",
-                {"status_code": http_exc.status_code, "message": str(http_exc.detail)},
-            )
-        except Exception as exc:
-            logger.error("Unhandled JOSHUA stream error for %s: %s", operator_id, exc)
-            yield _sse_pack(
-                "error",
-                {"status_code": 500, "message": "J.O.S.H.U.A. encountered an unexpected error."},
-            )
+        async with turn_run.cond:
+            while not turn_run.finished:
+                await turn_run.cond.wait()
+        if turn_run.error:
+            raise HTTPException(status_code=turn_run.error[0], detail=turn_run.error[1])
+        return turn_run.done_payload or {}
 
     return StreamingResponse(
-        _sse_generator(),
+        _stream_active_turn_sse(turn_run, after_seq=0),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
+            "X-Joshua-Turn-Id": turn_id,
         },
     )
 
@@ -5743,10 +6393,10 @@ async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
                 if hdr_val:
                     mime_msg[hdr_name] = hdr_val
 
-            await asyncio.to_thread(_send_sandbox_relay_mime, mime_msg, seat_email, smtp_cfg)
+            await _run_joshua_io(_send_sandbox_relay_mime, mime_msg, seat_email, smtp_cfg)
             reply_sent = True
             try:
-                await asyncio.to_thread(
+                await _run_joshua_io(
                     _archive_sent_email_report,
                     ws_dir,
                     to_email=seat_email,
