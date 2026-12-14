@@ -1406,7 +1406,12 @@ async def open_browser_tab(req: OpenTabRequest):
         raise HTTPException(status_code=503, detail=f"CDP daemon unreachable: {exc}")
 
     tid = created.get("id", "")
-    if lease and tid:
+    if not lease:
+        _write_json_atomic(
+            os.path.join(_get_state_dir(), "operator_activity.json"),
+            {"operatorActiveAt": int(time.time() * 1000)},
+        )
+    elif tid:
         entry = {
             "lease": lease,
             "targetId": tid,

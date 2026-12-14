@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  describeBlankBrowserTabState,
+  isBlankBrowserTabUrl,
   resolveScreencastFrameSrc,
   shouldAutoEnableOperatorControl,
 } from './browserFrameUtils.js';
@@ -61,4 +63,33 @@ test('shouldAutoEnableOperatorControl enables interactive control for unleased O
   assert.equal(shouldAutoEnableOperatorControl(null), true);
   assert.equal(shouldAutoEnableOperatorControl({ id: 'TAB1', lease: '' }), true);
   assert.equal(shouldAutoEnableOperatorControl({ id: 'TAB2', lease: 'phase0-poc' }), false);
+});
+
+test('isBlankBrowserTabUrl & describeBlankBrowserTabState distinguish parked about:blank tabs from live pages (#384)', () => {
+  assert.equal(isBlankBrowserTabUrl(''), true);
+  assert.equal(isBlankBrowserTabUrl('about:blank'), true);
+  assert.equal(isBlankBrowserTabUrl('ABOUT:BLANK'), true);
+  assert.equal(isBlankBrowserTabUrl('chrome://newtab/'), true);
+  assert.equal(isBlankBrowserTabUrl('http://127.0.0.1:5173/'), false);
+  assert.equal(isBlankBrowserTabUrl('https://example.com'), false);
+
+  assert.equal(
+    describeBlankBrowserTabState({ id: 'T0', url: 'https://example.com', lease: 'agent' }, { agentKey: 'aim-connect' }),
+    null
+  );
+
+  const leasedBlank = describeBlankBrowserTabState(
+    { id: 'T1', url: 'about:blank', lease: 'phase0-poc' },
+    { agentKey: 'baseball-mmo' }
+  );
+  assert.equal(leasedBlank?.isBlank, true);
+  assert.equal(leasedBlank?.isLeased, true);
+  assert.equal(leasedBlank?.title, 'PARKED ON about:blank');
+  assert.match(leasedBlank?.detail || '', /baseball-mmo/i);
+  assert.match(leasedBlank?.detail || '', /phase0-poc/i);
+
+  const operatorBlank = describeBlankBrowserTabState({ id: 'T2', url: 'about:blank', lease: '' }, null);
+  assert.equal(operatorBlank?.isBlank, true);
+  assert.equal(operatorBlank?.isLeased, false);
+  assert.equal(operatorBlank?.title, 'NEW BLANK TAB // about:blank');
 });

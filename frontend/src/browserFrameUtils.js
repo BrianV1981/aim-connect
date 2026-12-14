@@ -34,3 +34,47 @@ export function resolveScreencastFrameSrc(rawData) {
 export function shouldAutoEnableOperatorControl(tab) {
   return !tab?.lease;
 }
+
+const BLANK_BROWSER_TAB_URLS = new Set([
+  '',
+  'about:blank',
+  'chrome://newtab',
+  'chrome://newtab/',
+  'chrome://new-tab-page',
+  'chrome://new-tab-page/',
+  'edge://newtab',
+  'edge://newtab/',
+]);
+
+/**
+ * Return true when a CDP tab is sitting on an empty placeholder URL (`about:blank`)
+ * rather than an actual loaded webpage (#384).
+ */
+export function isBlankBrowserTabUrl(rawUrl) {
+  const norm = String(rawUrl ?? '').trim().toLowerCase();
+  return BLANK_BROWSER_TAB_URLS.has(norm);
+}
+
+/**
+ * Build a plain-English status descriptor for `about:blank` canvases so parked
+ * or newly opened blank tabs never masquerade as broken white screencast views (#384).
+ */
+export function describeBlankBrowserTabState(tab, agentInfo = null) {
+  if (!tab || !isBlankBrowserTabUrl(tab.url)) return null;
+  const lease = String(tab.lease ?? '').trim();
+  if (lease) {
+    const owner = String(agentInfo?.agentKey || tab.session || tab.actor || lease).trim();
+    return {
+      isBlank: true,
+      isLeased: true,
+      title: 'PARKED ON about:blank',
+      detail: `Leased by ${owner} (${lease}) — no page loaded. Release & close this tab to free browser RAM.`,
+    };
+  }
+  return {
+    isBlank: true,
+    isLeased: false,
+    title: 'NEW BLANK TAB // about:blank',
+    detail: 'Enter a URL above or pick a ★ Favorite to navigate.',
+  };
+}

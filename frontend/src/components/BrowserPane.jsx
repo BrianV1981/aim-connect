@@ -12,6 +12,8 @@ import {
   pushRecentlyClosedTab,
 } from '../browserTabHistoryUtils';
 import {
+  describeBlankBrowserTabState,
+  isBlankBrowserTabUrl,
   resolveScreencastFrameSrc,
   shouldAutoEnableOperatorControl,
 } from '../browserFrameUtils';
@@ -1518,6 +1520,8 @@ export default function BrowserPane({
       ? Math.min(96, Math.max(4, (hudOverlay.y / (viewportMetaRef.current.deviceHeight || 800)) * 100))
       : null;
   const activeAgentInfo = resolveTabAgentInfo(activeTabObj, hudOverlay, fleet);
+  const blankTabState = describeBlankBrowserTabState(activeTabObj, activeAgentInfo);
+  const allTabsBlank = tabs.length > 0 && tabs.every((t) => isBlankBrowserTabUrl(t?.url));
   const hudColor = hudOverlay
     ? getAgentColor(hudOverlay.session || hudOverlay.actor || hudOverlay.lease)
     : null;
@@ -2841,6 +2845,90 @@ export default function BrowserPane({
               onKeyDown={handleCanvasKeyDown}
               onPaste={handleCanvasPaste}
             />
+
+            {blankTabState && activeTabObj && (
+              <div
+                className="browser-blank-tab-overlay"
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: '20px',
+                  pointerEvents: 'none',
+                  background: 'rgba(5, 5, 5, 0.72)',
+                }}
+              >
+                <div
+                  style={{
+                    pointerEvents: 'auto',
+                    maxWidth: '460px',
+                    padding: '16px 18px',
+                    borderRadius: '10px',
+                    border: '1px solid var(--border-accent, rgba(0, 255, 163, 0.35))',
+                    background: 'rgba(10, 14, 18, 0.94)',
+                    boxShadow: '0 12px 32px rgba(0, 0, 0, 0.55)',
+                    textAlign: 'center',
+                    fontFamily: 'var(--font-mono)',
+                  }}
+                >
+                  <div
+                    style={{
+                      fontSize: '11.5px',
+                      fontWeight: 700,
+                      letterSpacing: '0.08em',
+                      color: blankTabState.isLeased ? '#fbbf24' : 'var(--accent)',
+                      marginBottom: '6px',
+                    }}
+                  >
+                    {blankTabState.title}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: '11px',
+                      lineHeight: 1.5,
+                      color: 'var(--text-secondary)',
+                      marginBottom: '12px',
+                    }}
+                  >
+                    {blankTabState.detail}
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', flexWrap: 'wrap' }}>
+                    {blankTabState.isLeased ? (
+                      <button
+                        type="button"
+                        className="neon-cta-btn"
+                        onClick={(e) => handleCloseTab(e, activeTabObj.id)}
+                      >
+                        <Icon name="close" size={13} />
+                        <span>RELEASE & CLOSE TAB</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="subbar-util-btn active"
+                        onClick={() => urlInputRef.current?.focus()}
+                      >
+                        <Icon name="globe" size={13} />
+                        <span>FOCUS ADDRESS BAR</span>
+                      </button>
+                    )}
+                    {allTabsBlank && (
+                      <button
+                        type="button"
+                        className="subbar-util-btn"
+                        disabled={stoppingDaemon}
+                        onClick={handleStopBrowser}
+                      >
+                        <Icon name="power" size={13} />
+                        <span>QUIT BROWSER (:9222)</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {hudLeftPct !== null && hudTopPct !== null && (
               <div
