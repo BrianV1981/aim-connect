@@ -183,3 +183,25 @@ export function shouldShowRawTermHopBottom({
   return Boolean(xtermScrolledUp || optimisticCopyMode || serverInCopyMode);
 }
 
+/**
+ * Return action-oriented button metadata for the `.node-subbar` Chat/Terminal switch pill (#383).
+ * When currently viewing `chat`, the button offers `RAW TERM`; when viewing `pty`, it offers `CHAT VIEW`.
+ */
+export function resolveAgentStageToggleMeta(currentMode = 'chat') {
+  if (currentMode === 'chat') {
+    return {
+      label: 'RAW TERM',
+      icon: 'terminal',
+      nextMode: 'pty',
+      title: 'Switch to Raw Interactive Terminal (RAW TERM)',
+    };
+  }
+  return {
+    label: 'CHAT VIEW',
+    icon: 'message',
+    nextMode: 'chat',
+    title: 'Switch to Structured Chat View (CHAT VIEW)',
+  };
+}
+
+

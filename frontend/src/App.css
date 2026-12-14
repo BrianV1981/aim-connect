@@ -788,7 +788,6 @@ svg.lucide {
   background: var(--bg-panel);
   display: flex;
   align-items: center;
-  justify-content: space-between;
   font-family: var(--font-mono);
   font-size: 11px;
   flex-shrink: 0;
@@ -813,6 +812,7 @@ svg.lucide {
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
+  margin: 0 auto;
 }
 
 /* Sovereign Homepage */

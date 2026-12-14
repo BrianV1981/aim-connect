@@ -3511,7 +3511,7 @@ function App() {
                   ) : (
                     <button
                       type="button"
-                      className={`subbar-util-btn ${agentStageMode === 'chat' ? 'active' : ''}`}
+                      className="subbar-util-btn"
                       onClick={() => {
                         const next = agentStageMode === 'chat' ? 'pty' : 'chat';
                         setAgentStageMode(next);
@@ -3524,10 +3524,16 @@ function App() {
                           }, 60);
                         }
                       }}
-                      title="Toggle Live Structured Chat Bubbles (Operator Highlight/Dot) vs Raw Interactive Xterm"
+                      title={
+                        agentStageMode === 'chat'
+                          ? 'Switch to Raw Interactive Terminal (RAW TERM)'
+                          : 'Switch to Structured Chat View (CHAT VIEW)'
+                      }
                     >
-                      <Icon name={agentStageMode === 'chat' ? 'message' : 'terminal'} size={12} />
-                      <span>{agentStageMode === 'chat' ? 'CHAT VIEW' : 'RAW TERM'}</span>
+                      <Icon name={agentStageMode === 'chat' ? 'terminal' : 'message'} size={12} />
+                      <span key={agentStageMode}>
+                        {agentStageMode === 'chat' ? 'RAW TERM' : 'CHAT VIEW'}
+                      </span>
                     </button>
                   )}
                   {!isRawTmux && agentStageMode === 'chat' && (
