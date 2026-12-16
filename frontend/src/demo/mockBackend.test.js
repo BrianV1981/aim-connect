@@ -110,3 +110,15 @@ test('demo PATCH /api/sessions/{name} and renameSessionLayout migrate session st
   assert.equal(map1[originalName], undefined);
   assert.equal(map1['renamed-demo-node']?.pane, 'browser');
 });
+
+test('demo mockBackend exposes an AGY AskQuestionModel Prompt Cards gate fixture (#308)', async () => {
+  const state = createDemoState();
+  const sessRes = await handleDemoApiRequest(state, '/api/sessions', 'GET');
+  const cardNode = sessRes.body.fleet.find((f) => f.gate_info?.kind === 'agy_question');
+  assert.equal(Boolean(cardNode), true);
+  assert.equal(cardNode.status, 'WAITING');
+  assert.equal(Array.isArray(cardNode.gate_info.options), true);
+  assert.equal(cardNode.gate_info.options.length >= 3, true);
+  assert.equal(cardNode.gate_info.options.some((o) => o.is_write_in), true);
+  assert.equal(cardNode.gate_info.direct_digit, true);
+});

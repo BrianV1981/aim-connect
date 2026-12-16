@@ -65,9 +65,9 @@ Ensure the core host packages are installed before running `./scripts/quickstart
 
 | What You Need | How AIM-Connect Handles It |
 | :--- | :--- |
-| **Safe over public HTTPS or Tailscale** | 3FA (Passphrase + Password + TOTP), FIDO2 Passkeys (**FaceID / TouchID / YubiKey**), trusted-proxy client IP rate limiting, IP allowlists, and optional client-side `PBKDF2` + `AES-256-GCM` WebSocket E2EE. |
+| **Safe over public HTTPS or Tailscale** | 3FA (Passphrase + Password + TOTP), FIDO2 Passkeys (**FaceID / TouchID / YubiKey**) with passwordless 1-tap single-user login by default, trusted-proxy client IP rate limiting, IP allowlists, and optional client-side `PBKDF2` + `AES-256-GCM` WebSocket E2EE. |
 | **Survives reboots without RAM stampedes** | Supervised `systemd --user` Safe-Boot comes online in `<2s` without auto-spawning 15 heavy CLIs at once; reopen everything or pick specific saved sessions in `SelectiveRestoreModal`, resuming each pane's **exact** conversation (`claude -r`, `codex resume`, `opencode -s`, `grok -r`, `agy --conversation`). |
-| **Clean LLM Chat View + Raw `tmux` Terminal** | Opens AI agent sessions (`Claude Code`, `Codex`, `OpenCode`, `Grok`, `Antigravity`) in formatted Markdown **Chat View** with smart stick-to-bottom autoscroll and inline permission-gate buttons—or flip to interactive `xterm.js` **Raw Terminal** anytime. |
+| **Clean LLM Chat View + Raw `tmux` Terminal** | Opens AI agent sessions (`Claude Code`, `Codex`, `OpenCode`, `Grok`, `Antigravity`) in formatted Markdown **Chat View** with smart stick-to-bottom autoscroll, live step checklist HUD, interactive **Prompt Cards**, and inline permission-gate buttons—or flip to interactive `xterm.js` **Raw Terminal** anytime. |
 | **Built-in Offline-Ready IDE, Diffs & Co-Pilot Browser** | Locally bundled Monaco code editor (`script-src 'self'`, zero CDN dependency) + side-by-side Git **Diff** viewer (`HTTP 409` `mtime` conflict guard), SQLite `FTS5` **Forensics** search, and an embedded `--headless=new` Chromium Co-Pilot Browser with isolated background agent tabs and human 2FA takeover. |
 | **Works comfortably on a phone** | Standalone installable PWA with mutual multi-server scope (`scope_extensions`), `🔊` **Neural TTS** spoken summaries (offline `piper` ONNX or Edge Neural voices), `✋ Waiting` audio chimes, multi-row composer, and a developer keybar (`Tab`, `Esc`, sticky `Ctrl`) that suppresses mobile autocorrect ghosting. |
 
@@ -77,11 +77,13 @@ Ensure the core host packages are installed before running `./scripts/quickstart
 
 *   **Multi-Session AI Fleet Cockpit (`Fleet Sidebar`):** Monitor concurrent `Claude Code`, `Codex`, `OpenCode`, `Grok`, `Antigravity`, and plain `tmux` sessions with live state detection (`THINKING`, `✋ Waiting` chimes, `ERROR`, `IDLE`), inline `⋮` session rename/delete actions, `RECENT` MRU filtering, context-window meters, and `Cmd+K` instant search.
 *   **Cold-Boot Safe Mode & Exact Conversation Restore:** Snapshot your `tmux` layout (protected by an Empty-Save Guardrail). On restore, every pane resumes its own saved conversation ID—even when two agents run in the same folder—paired with reversible WSL2 Always-On keepalive (`./scripts/wsl-keepalive.sh on | off | status`).
-*   **Co-Pilot Browser V2 (`CDP :9222`):** Stream isolated subagent Chrome tabs inside a resizable split pane with zero focus theft, `<5ms` zero-VLM self-healing site maps, `🎯` Pick Element + console/network error injection to chat, favorites folders (`OPEN ALL`), file uploads, and clean Google 2FA sign-in handoff.
+*   **Co-Pilot Browser V2 (`CDP :9222`):** Stream lease-isolated subagent Chrome tabs (`--tab <lease>`) inside a resizable split pane with zero focus theft, live `🤖` cursor HUD, `<5ms` zero-VLM self-healing site maps, `🎯` Pick Element + console/network error injection to chat, favorites folders (`OPEN ALL`), file uploads, and clean Google 2FA sign-in handoff. When the last lease closes it performs an idle `:9222` auto-shutdown (freeing Chrome RAM to `0 MB`), and unleased blank tabs show an explicit `about:blank` overlay with `RELEASE & CLOSE TAB` instead of parking silently.
+*   **Live Agent Telemetry HUD & Interactive Prompt Cards:** `CHAT VIEW` extracts Antigravity CLI's active tool call, step progress, elapsed timer, and `update_steps` checklist live without extra subprocesses (`#377`), and turns `AskQuestionModel` / `ToolConfirmationModel` gates into **Prompt Cards** with `1`–`9` direct-digit choices, multi-select checkboxes, write-in answer input, and one-tap `SUBMIT` / `NEXT` / `SKIP` controls (`#308`).
+*   **Cross-OS A-Mail & Swarm Dispatch:** Built-in **A-Mail** (`amail` / `aim-mailbox`) inbox plus `/api/swarm/dispatch` hands tasks across Windows desktop harnesses and WSL2/Linux CLI agents with bounded one-hop closeouts and zero cloud relays; pair it with the companion **`aim-office`** 2.5D pixel command floor and optional local voice narrator.
 *   **Split-Pane Monaco IDE & Git Diff:** Browse files, read project docs in 1-tab reader mode, preview audio/video/images inline, edit code safely offline or over Tailscale, and inspect working-tree Git diffs side-by-side with your terminal.
 *   **Cross-Fleet Forensics, History & Token Grabber:** Search tool calls and transcripts across sessions via read-only SQLite `FTS5`, browse multi-session `HISTORY` with `.md` Flight Record export, and grab URLs (with automatic secret-query redaction), paths, IPs, and git SHAs from `2,000`-line scrollback.
 *   **`🔊` Offline & Cloud Neural TTS:** Listen to spoken agent completion summaries hands-free via local offline `piper-tts` ONNX models, Microsoft Edge Neural voices, or browser Web Speech fallback.
-*   **Multi-Server Switcher & Optional Sandbox Gateway:** Jump between paired AIM-Connect machines (`Workstation`, `Cloud VPS`, `Lab`) in 1 tap via `AIM_PEER_SERVERS`, or opt into **Mode B** (`AIM_ENABLE_HOSTED_MODULES=true`) to serve `bwrap` sandbox seats signed by `AIM_GATEWAY_SIGNING_SECRET`.
+*   **Multi-Server Switcher & Optional Sandbox Gateway:** Jump between paired AIM-Connect machines (`Workstation`, `Cloud VPS`, `Lab`) in 1 tap via `AIM_PEER_SERVERS`, or opt into **Mode B** (`AIM_ENABLE_HOSTED_MODULES=true`) to serve `bwrap` sandbox seats signed by `AIM_GATEWAY_SIGNING_SECRET`, including threaded `@agents.<domain>` inbound agent email via a Cloudflare Email Worker with From-aligned DMARC/DKIM/SPF sender lock and SQLite replay protection (see `docs/INBOUND_AGENT_EMAIL.md`).
 
 ---
 
@@ -164,10 +166,10 @@ Out of the box, `./startup.sh` listens locally on `http://localhost:8000`. Pick 
 ## 📖 How to Use the UI
 
 *   **Fleet Sidebar, Repo Launcher & Workspace Save/Restore:** Open the **Fleet Sidebar** to switch `tmux` sessions, rename or terminate a running session via its `⋮` menu, filter by `THINKING` / `NEW` / `RECENT`, launch local Git repositories via **`REPOS`**, resume an agent in an idle shell via **`RESUME`**, or save and selectively restore workspaces via **`SAVE` / `RESTORE`**.
-*   **`CHAT VIEW` vs. `RAW TERM`:** Agent sessions default to **`CHAT VIEW`** with formatted Markdown, tool pills, inline permission-gate buttons, and smart stick-to-bottom autoscroll (scroll up anytime to pause; tap `↓` to jump back). Click **`CHAT VIEW`** in the subbar to switch to interactive **`RAW TERM`** (`xterm.js`), where scrolling up into `tmux copy-mode` surfaces a 1-tap `↓` button to exit scrollback cleanly.
+*   **`CHAT VIEW` vs. `RAW TERM`:** Agent sessions default to **`CHAT VIEW`** with formatted Markdown, tool pills, live step checklist HUD, interactive **Prompt Cards** for consent/question gates, and smart stick-to-bottom autoscroll (scroll up anytime to pause; tap `↓` to jump back). Click **`CHAT VIEW`** in the subbar to switch to interactive **`RAW TERM`** (`xterm.js`), where scrolling up into `tmux copy-mode` surfaces a 1-tap `↓` button to exit scrollback cleanly.
 *   **`Cmd+K` Command Palette & Token Grabber:** Press `Cmd+K` (`Ctrl+K`) to jump across sessions, run macros, switch servers, or open **GRAB** to copy URLs (secrets redacted), file paths, IPs, and git SHAs from scrollback.
 *   **Split-Pane Files, Docs & Git Diff:** Tap `FILES` to browse your repo side-by-side with your chat/terminal, read Markdown docs in `1-TAB` mode, preview media, edit in Monaco, or inspect side-by-side Git diffs.
-*   **Co-Pilot Browser (`🌐 BROWSER`):** Select `BROWSER` in the `[TERMINAL | BROWSER | FILES]` bar (or mobile dock) to view the embedded `--headless=new` Chrome session (`127.0.0.1:9222`). Follow color-coded leased agent tabs in `WATCH ONLY` mode, toggle `CONTROL ON` + `TYPE / 2FA` (or `CLEAN LOGIN` / `POPOUT LIVE`) to complete sign-in gates, inspect DOM nodes with `🎯`, manage favorites folders, and use `📷+` **Screenshot-to-Conversation** (with canvas markup) or `⬇` Downloads.
+*   **Co-Pilot Browser (`🌐 BROWSER`):** Select `BROWSER` in the `[TERMINAL | BROWSER | FILES]` bar (or mobile dock) to view the embedded `--headless=new` Chrome session (`127.0.0.1:9222`). Follow color-coded leased agent tabs (`--tab <lease>`) in `WATCH ONLY` mode, toggle `CONTROL ON` + `TYPE / 2FA` (or `CLEAN LOGIN` / `POPOUT LIVE`) to complete sign-in gates, inspect DOM nodes with `🎯`, manage favorites folders, use `📷+` **Screenshot-to-Conversation** (with canvas markup) or `⬇` Downloads, release blank tabs from the `about:blank` overlay, and rely on idle `:9222` auto-shutdown when no leases remain.
 *   **Forensics, Voice & Mobile Keybar:** Open **FORENSICS** for SQLite `FTS5` transcript search and swarm activity, tap `🎤` / `🔊` for voice dictation and Neural TTS readback, or toggle `KB ON` (`STANDARD ABC` sticky-`Ctrl` vs `HACKER KEYS` quick-deck; see [`docs/TERMINAL_SHORTCUTS.md`](docs/TERMINAL_SHORTCUTS.md)).
 *   **Settings (`⚙️`):** Configure appearance themes, plain-English `?` help bubbles on every control, `TMUX & BOOT` safe-boot/WSL2 keepalive switches, **FaceID / TouchID** passkeys, server badges, and `PBKDF2` + `AES-256-GCM` E2EE.
 
@@ -194,7 +196,20 @@ cd ../frontend
 npm ci && npm test && npm run lint && npm run build:demo
 ```
 
-**560+ automated tests (170+ core backend/security assertions + Mode B sandbox, Claude/Codex/OpenCode/Grok/AGY parity, restore, browser, frontend unit, and shareability contracts)** run locally and on GitHub Actions CI on every push and pull request.
+**618+ automated tests (170+ core backend/security assertions + Mode B sandbox, Claude/Codex/OpenCode/Grok/AGY parity, restore, browser, frontend unit, and shareability contracts)** run locally and on GitHub Actions CI on every push and pull request.
+
+---
+
+## 🧩 A.I.M. Ecosystem Companions
+
+AIM-Connect is the cockpit hub for a set of companion tools that plug into the same supervised fleet:
+
+*   **[`aim-browser`](https://github.com/BrianV1981/aim-browser):** Shared Chromium CDP engine + CLI powering lease-isolated tabs, zero-VLM self-healing Website Maps, and the live cursor HUD.
+*   **[`aim-joshua`](https://github.com/BrianV1981/aim-joshua):** Cross-harness project brain with worktree gates, handoff batons, and the `aim-memory` LanceDB hybrid memory + `aim-skill-library` packs.
+*   **[`aim-mailbox`](https://github.com/BrianV1981/aim-mailbox):** Cross-OS, cross-harness **A-Mail** (`amail`) transport used for swarm dispatch and bounded one-hop closeouts.
+*   **[`aim-office`](https://github.com/BrianV1981/aim-office):** Optional 2.5D pixel command floor that visualizes A-Mail courier walks, agent wake states, and live telemetry.
+*   **[`aim-tmux-dashboard`](https://github.com/BrianV1981/aim-tmux-dashboard) (`aim-dash`) & [`aim-cron-dashboard`](https://github.com/BrianV1981/aim-cron-dashboard) (`aim-cron`):** Pure-terminal TUI twin pack for fleet popups, token-redacting scrollback grabs, plain-English cron review, and crontab time-machine backups.
+*   **[`aim-ecosystem`](https://github.com/BrianV1981/aim-ecosystem):** Directory and architecture hub for the full open-source suite.
 
 ---
 
