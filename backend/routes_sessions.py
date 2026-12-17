@@ -18,7 +18,7 @@ from main import (
     SESSION_NAME_RE, AGENT_WORKSPACES_DIR, AIM_CONNECT_ROOT,
     ENABLE_E2EE, E2EE_SECRET, HOME_DIR, get_frontend_build_id,
 )
-from ws_handler import is_single_slash_command, pane_still_holds_slash_command
+from ws_handler import is_single_slash_command, pane_still_holds_prompt, pane_still_holds_slash_command
 import pane_sessions
 import tmux_workspace_manager as twm
 from harness_registry import (
@@ -1914,6 +1914,7 @@ def send_session_command(name: str, req: SessionCommandRequest) -> dict:
     if not cmd_text:
         raise HTTPException(status_code=400, detail="Command cannot be empty.")
 
+    translated_skill_prompt = False
     if cmd_text.startswith("/"):
         from opencode_skills import inspect_tmux_pane_context, translate_opencode_skill_slash
 
@@ -1927,6 +1928,7 @@ def send_session_command(name: str, req: SessionCommandRequest) -> dict:
             det_vessel, pane_cwd, proc_start_ts = inspect_tmux_pane_context(name)
             if not eff_vessel:
                 eff_vessel = det_vessel
+        original_cmd = cmd_text
         cmd_text = translate_opencode_skill_slash(
             cmd_text,
             vessel=eff_vessel,
@@ -1934,6 +1936,7 @@ def send_session_command(name: str, req: SessionCommandRequest) -> dict:
             cwd_path=pane_cwd,
             proc_start_ts=proc_start_ts,
         )
+        translated_skill_prompt = cmd_text != original_cmd and not is_single_slash_command(cmd_text)
 
     buf_name = f"aim_cmd_{uuid.uuid4().hex[:10]}"
     try:
@@ -1952,14 +1955,14 @@ def send_session_command(name: str, req: SessionCommandRequest) -> dict:
         )
         time.sleep(0.25)
         subprocess.run(["tmux", "send-keys", "-t", name, "Enter"], capture_output=True, text=True, check=True)
-        if is_single_slash_command(cmd_text):
+        if is_single_slash_command(cmd_text) or translated_skill_prompt:
             time.sleep(0.15)
             cap = subprocess.run(
-                ["tmux", "capture-pane", "-t", name, "-S", "-8", "-p"],
+                ["tmux", "capture-pane", "-t", name, "-S", "-12", "-p"],
                 capture_output=True,
                 text=True,
             )
-            if cap.returncode == 0 and pane_still_holds_slash_command(cap.stdout, cmd_text):
+            if cap.returncode == 0 and pane_still_holds_prompt(cap.stdout, cmd_text):
                 subprocess.run(["tmux", "send-keys", "-t", name, "Enter"], capture_output=True, text=True, check=True)
         return {"status": "sent", "session": name, "command": cmd_text}
     except subprocess.CalledProcessError as e:

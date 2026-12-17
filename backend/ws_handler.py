@@ -678,15 +678,81 @@ def is_single_slash_command(text: str) -> bool:
     return bool(_SINGLE_SLASH_CMD_RE.match((text or "").strip()))
 
 
+_PANE_BOX_PREFIX_CHARS = "┃│║|"
+_PANE_PROMPT_PREFIX_CHARS = ">›❯$#"
+_PANE_TRAILING_GLYPHS = " \t┃│║|█▌▍▎▏▋▊▉▐▔▁▂▃▄▅▆▇░▒▓"
+_PANE_PASTE_PLACEHOLDER_RE = re.compile(r"\s*\[Pasted[^\]]*\]\s*$")
+
+
+def _strip_pane_line_prefix(line: str) -> str:
+    s = (line or "").strip()
+    strip_chars = " \t" + _PANE_BOX_PREFIX_CHARS + _PANE_PROMPT_PREFIX_CHARS
+    prev = None
+    while prev != s:
+        prev = s
+        s = s.lstrip(strip_chars)
+    return s
+
+
+def _clean_pane_composer_content(line: str) -> str:
+    return _strip_pane_line_prefix(line).rstrip(_PANE_TRAILING_GLYPHS)
+
+
+def _is_composer_prefixed_line(line: str) -> bool:
+    raw = (line or "").lstrip()
+    return bool(raw) and raw[0] in (_PANE_BOX_PREFIX_CHARS + _PANE_PROMPT_PREFIX_CHARS)
+
+
+def _matches_unsubmitted_slash(content: str, cmd: str) -> bool:
+    if content == cmd:
+        return True
+    without_placeholder = _PANE_PASTE_PLACEHOLDER_RE.sub("", content).rstrip()
+    return without_placeholder == cmd
+
+
 def pane_still_holds_slash_command(pane_text: str, slash_cmd: str) -> bool:
-    """Return True if the CLI prompt still holds the unsubmitted /slash command after Enter 1."""
+    """Return True if the CLI prompt still holds the unsubmitted /slash command after Enter 1 (#288, #386)."""
     clean_cmd = (slash_cmd or "").strip()
     if not clean_cmd:
         return False
     lines = [ln.rstrip() for ln in (pane_text or "").splitlines() if ln.strip()]
     tail = lines[-8:]
-    pat = re.compile(rf"^(?:[>›❯$#]\s*)?{re.escape(clean_cmd)}\s*$")
-    return any(pat.match(ln.strip()) for ln in tail)
+    for ln in tail:
+        if _matches_unsubmitted_slash(_clean_pane_composer_content(ln), clean_cmd):
+            return True
+    return False
+
+
+def pane_still_holds_prompt(pane_text: str, sent_text: str) -> bool:
+    """Return True if the pasted command or OpenCode skill prompt still sits unsubmitted in the composer (#386)."""
+    clean = (sent_text or "").strip()
+    if not clean:
+        return False
+    if is_single_slash_command(clean):
+        return pane_still_holds_slash_command(pane_text, clean)
+
+    lines = [ln for ln in (pane_text or "").splitlines() if ln.strip()]
+    tail = lines[-12:]
+    composer_contents: list[str] = []
+    for ln in tail:
+        if not _is_composer_prefixed_line(ln):
+            continue
+        content = _clean_pane_composer_content(ln)
+        if content:
+            composer_contents.append(content)
+    if not composer_contents:
+        return False
+
+    joined = " ".join(" ".join(composer_contents).split())
+    target = " ".join(clean.split())
+    if target in joined:
+        return True
+    prefix_len = min(len(target), 32)
+    if prefix_len >= 16 and joined.startswith(target[:prefix_len]):
+        return True
+    if len(clean) > 40 and re.search(r"\[Pasted[^\]]*\]", joined):
+        return True
+    return False
 
 
 def read_jsonl_lines_from_offset(file_path: str, start_offset: int) -> tuple[int, list[str]]:
@@ -750,9 +816,11 @@ async def execute_bracketed_paste(
         await proc2.wait()
         return proc2.returncode == 0
 
+    translated_skill_prompt = False
     if normalized.startswith("/"):
         det_vessel, pane_cwd, proc_start_ts = inspect_tmux_pane_context(session_name)
         if det_vessel == "opencode":
+            original = normalized
             normalized = translate_opencode_skill_slash(
                 normalized,
                 vessel="opencode",
@@ -760,6 +828,7 @@ async def execute_bracketed_paste(
                 cwd_path=pane_cwd,
                 proc_start_ts=proc_start_ts,
             )
+            translated_skill_prompt = normalized != original and not is_single_slash_command(normalized)
 
     buf_name = f"aim_ws_{uuid.uuid4().hex[:10]}"
     proc1 = await asyncio.create_subprocess_exec(
@@ -801,7 +870,7 @@ async def execute_bracketed_paste(
     if proc_enter.returncode != 0:
         return False
 
-    if is_single_slash_command(normalized):
+    if is_single_slash_command(normalized) or translated_skill_prompt:
         await asyncio.sleep(0.15)
         proc_cap = await asyncio.create_subprocess_exec(
             "tmux",
@@ -809,13 +878,13 @@ async def execute_bracketed_paste(
             "-t",
             session_name,
             "-S",
-            "-8",
+            "-12",
             "-p",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         cap_out, _ = await proc_cap.communicate()
-        if proc_cap.returncode == 0 and pane_still_holds_slash_command(
+        if proc_cap.returncode == 0 and pane_still_holds_prompt(
             (cap_out or b"").decode("utf-8", errors="replace"),
             normalized,
         ):
