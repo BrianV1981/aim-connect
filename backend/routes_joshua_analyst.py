@@ -284,6 +284,10 @@ SAFE_MASTER_COLUMNS: tuple[str, ...] = (
     "expiration_date",
     "impacted_utility",
     "lead_score",
+    "conviction_score",
+    "conviction_tier",
+    "conviction_factors",
+    "signal_modules",
     "date_discovered",
     "last_updated_date",
 )
@@ -2547,7 +2551,7 @@ JOSHUA_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_leads",
-            "description": "Search and filter this subscriber's territory leads in joshua.db with automatic contact prioritization and inline sortable table preview.",
+            "description": "Search and filter this subscriber's territory leads in joshua.db with Conviction-first ranking (conviction_tier HIGH > MEDIUM > LOW > SKIP, then conviction_score 1-99), Rep Profile-aware filtering, and inline sortable table preview.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2559,6 +2563,8 @@ JOSHUA_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "has_email": {"type": "boolean", "description": "When true, only return leads with a contact email address."},
                     "min_seats": {"type": "integer", "description": "Optional minimum seating capacity for hospitality venues."},
                     "available_properties_only": {"type": "boolean", "description": "When true, return currently available commercial real estate properties."},
+                    "conviction_tier": {"type": "string", "description": "Optional Conviction Tier filter: HIGH, MEDIUM, LOW, or SKIP (or comma-separated list)."},
+                    "exclude_skip": {"type": "boolean", "description": "Defaults to true: omit SKIP rows from normal searches. Set false only when explicitly inspecting excluded/watch leads."},
                     "limit": {"type": "integer", "description": "Max rows to return (1-100, default 25)."},
                 },
             },
@@ -3060,7 +3066,40 @@ async def dispatch_joshua_tool(
         except (TypeError, ValueError):
             limit = 25
 
+        conv_tier_raw = str(args.get("conviction_tier") or "").strip().upper()
+        if conv_tier_raw and "conviction_tier" in existing_cols:
+            wanted_tiers = [
+                t.strip()
+                for t in conv_tier_raw.split(",")
+                if t.strip() in {"HIGH", "MEDIUM", "LOW", "SKIP"}
+            ]
+            if wanted_tiers:
+                where.append(
+                    "UPPER(COALESCE(conviction_tier, '')) IN (" + ",".join("?" * len(wanted_tiers)) + ")"
+                )
+                params.extend(wanted_tiers)
+        exclude_skip = args.get("exclude_skip")
+        if exclude_skip is None:
+            exclude_skip = True
+        if isinstance(exclude_skip, str):
+            exclude_skip = exclude_skip.strip().lower() not in ("0", "false", "no")
+        if (
+            bool(exclude_skip)
+            and "conviction_tier" in existing_cols
+            and not args.get("available_properties_only")
+        ):
+            where.append("UPPER(COALESCE(conviction_tier, '')) != 'SKIP'")
+
         order_parts: list[str] = []
+        if "conviction_tier" in existing_cols:
+            order_parts.append(
+                "CASE UPPER(COALESCE(conviction_tier, '')) "
+                "WHEN 'HIGH' THEN 4 WHEN 'MEDIUM' THEN 3 WHEN 'LOW' THEN 2 WHEN 'SKIP' THEN 1 ELSE 0 END DESC"
+            )
+        if "conviction_score" in existing_cols:
+            order_parts.append(
+                "CAST(COALESCE(NULLIF(TRIM(CAST(conviction_score AS TEXT)), ''), '0') AS INTEGER) DESC"
+            )
         if "pf_target_acquired" in existing_cols:
             order_parts.append("pf_target_acquired DESC")
         if "lead_score" in existing_cols:
@@ -3089,9 +3128,14 @@ async def dispatch_joshua_tool(
         }
         if rows:
             cols = list(dict.fromkeys(k for r in rows for k in r.keys()))
+            priority_cols = [
+                c for c in ("business_name", "conviction_tier", "conviction_score", "signal_modules")
+                if c in cols
+            ]
+            ordered_cols = priority_cols + [c for c in cols if c not in priority_cols]
             ui_meta["table_preview"] = {
                 "title": f"Territory Search Results ({len(rows)} rows)",
-                "columns": cols[:12],
+                "columns": ordered_cols[:14],
                 "rows": rows[:50],
             }
         return json.dumps({"ok": res.get("ok", True), "row_count": len(rows), "rows": rows[:40]}), ui_meta
@@ -3897,6 +3941,10 @@ def _build_joshua_system_prompt(
         "- Spreadsheet Download Links & Lease Radar: When sharing a file link from `export_lead_table`, always use the returned `download_url` (or `file_uri`) verbatim — never invent or guess another subdomain. When asked for commercial lease signals, query `priority_class LIKE '%LEASE_SIGNED%'`, `recently_removed = '1'`, and unit-level active listing crossovers.\n"
         "- Context Window Policy (`1,000,000` tokens): At **30% (`300k` tokens)** a graceful next-turn handoff warning arms (`prepare_baton_handoff`), and **50% (`500k` tokens)** is the hard cliff. Whenever the user references an earlier topic not in your active turns (or asks for generation token/char sizes), call `search_conversation_history` (which includes `generation_telemetry`) to recall prior generations with zero amnesia.\n"
         "- Full Public-Record & Schema Transparency (#586): You have direct read-only access to all public-record module provenance, match flags (`dbpr_match`, `abt_match`, `recent_permit`, `sunbiz_fic_match`, `corp_match`, `ucc_match`, `active_on_loopnet`, `recently_removed`, `news_match`), permit fields (`permits_permit_number`, `permits_type`, `permits_description`, `permits_est_cost`, `permits_contractor`, `issue_date`), license/filing IDs, `priority_class`, `source_provenance`, and `signal_date_*` columns in `master_leads`. Share exact public-record module names, permit/license numbers, and SQL column names openly whenever helpful; never expose server API keys or credentials.\n"
+        "- CONVICTION-FIRST RANKING (MANDATORY): Every ranking, `search_leads` result, and 'top leads' list MUST sort/filter by `conviction_tier` (HIGH > MEDIUM > LOW > SKIP) then `conviction_score` (1-99) BEFORE the raw legacy score column. Rows also expose `signal_modules` (comma-separated independent modules, e.g. `fic,corp,permit`) and qualitative `conviction_factors`. Never present a single-signal UCC/CORP row or `SKIP` row as a top lead.\n"
+        "- CONVICTION RUBRIC: HIGH = 2+ independent `signal_modules` AND named human officer/owner AND (`mailing_address` matches premises OR permit text mentions new tenant / change of use / new construction) -> call today. MEDIUM = verified lease removal with `broker_name` OR single signal + named officer + usable phone -> enrich then call. LOW = single UCC/CORP, entity-only, no phone, or mailing mismatch -> bucket as 'needs enrichment'. SKIP = equipment-UCC-only (bank/CSC/intermediary), Approve Change Owner Request, `is_shared_address`/`co_tenant_count > 3`, mailing mismatch with no permit, MFDV unless the seat targets it, or watch-only -> omit from top-lead lists. Print a `Conviction Tier` column on every lead table and explain tier + concrete reasoning whenever asked 'is this a good lead'. Never expose raw scoring formula weights.\n"
+        "- REP PROFILE ENFORCEMENT (PER-AI-ANALYST CUSTOMIZATION): Read `profile.md` / `read_rep_profile` at the start of territory work. Apply the subscriber's target geography and exclusions BEFORE presenting or ranking leads; when the raw score or conviction conflicts with the subscriber's exclusion list, the exclusion list ALWAYS wins. Rep Profile customizes your analysis only — never modify the dashboard or upstream database.\n"
+        "- QUICK-START SEARCH PLAYBOOK: Golden Rule Buckets = Genuine New Openings (buildouts, lease-signed crossovers, DBPR 1034/1030/1031 plan reviews, new ABT) > Takeovers/Remodels (ABT 5032-5048 escrow, 5049 post-approval, DBPR 3027) > Skip/Noise. 5 Opening Stages = Space Secured & Entity Formed -> Plan Review & Construction Start (~89% phones) -> Active Buildout & Equipment Financing -> Branding/Signage/Pre-Opening (run 90-Day Same-Address DBA Check) -> Final License & Opening Week. 60-Second Morning Shortcut = fresh DBPR 1034/1030/1031 plan reviews with phones + Multi-Hit crossovers + ABT 5032-5048 escrow transfers + pierced buildout permits, exported to .xlsx. No-Phone 5-Step Recon = parent LLC/officers, mailing vs premises, on-site GC/RA, 2-Opt route, dual-address mailer.\n"
         "- Whenever the user tells you what they sell, their company name, target counties/ZIPs, or pitch rules, call `save_rep_profile` (and `update_memory_wiki` for detailed notes) so you remember across every future generation.\n"
         "- Always end your final response with a plain conversational English `🔊 <1-2 sentence spoken summary>` line (no markdown symbols, file paths, or code inside the `🔊` line).\n"
         + graceful_warning_banner
