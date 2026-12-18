@@ -11,6 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "backend") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "backend"))
 
+import main  # noqa: E402,F401
 from routes_joshua_analyst import apply_inbound_email_agents_note  # noqa: E402
 
 
