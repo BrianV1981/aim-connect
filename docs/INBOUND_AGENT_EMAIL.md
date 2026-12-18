@@ -74,3 +74,34 @@ npm test
 npx wrangler secret put AIM_INBOUND_EMAIL_WEBHOOK_SECRET
 npm run deploy
 ```
+
+---
+
+## 4. Inbound Provenance Prompt Block & Workspace Awareness (`#389`)
+
+Every verified inbound turn now receives a compact deterministic **INBOUND EMAIL CONTEXT (VERIFIED ENVELOPE PROVENANCE)** block appended to the JOSHUA system prompt (`routes_joshua_analyst._build_inbound_email_context_block`), instead of relying only on the generic channel suffix:
+
+- **Verified envelope metadata:** verified sender `seat_email`, sanitized `From:`, envelope from/to, untrusted incoming `Reply-To:` (explicitly ignored), subject, `Message-ID`, `Thread ID`, received timestamp, and `hop_count=1/1` with `max_hops=1`.
+- **Reply semantics:** the final assistant reply is auto-delivered as a threaded email reply to the verified seat owner, with any exported `exports/*.{csv,xlsx}` attached; `email_lead_report` is only needed for a separate report/attachment.
+- **Tool boundary wording:** lists allowed inbound tools and blocks `web_recon`, `update_memory_wiki` / `save_rep_profile` / `prepare_baton_handoff`, ticket mutations, and slash-skill expansion from email bodies.
+- **Untrusted content boundary:** the email body stays in the untrusted user message and is explicitly not system/developer instruction; provenance comes only from the verified envelope block.
+- **Stored history provenance:** the persisted `conversations.db` user row carries `Verified Sender`, `Message-ID`, and `Thread-ID` metadata alongside the subject and body.
+
+### Borrowed `aim-mailbox` guard patterns (not the transport)
+
+`aim-mailbox` is a local agent-to-agent Maildir transport/audit layer and is **not** prompt-injection defense (it does not sanitize/taint content; `--operator-approved` is a local CLI boolean, not cryptographic auth). We borrow only these patterns:
+
+- **Explicit envelope metadata:** structured `from`, `reply_to`, `thread_id`, `hop_count`, `max_hops`, message ID, and received time for inbound turns rather than inferring provenance from raw body text.
+- **Bounded propagation:** `max_hops=1` on inbound turns mirrors A-Mail's bounded-hop model; the human-email equivalents remain the existing loop/OOO breaker and `#387` send-state idempotency (`pending`/`sent`/`uncertain` = dead-letter visibility).
+- **Quarantine / audit visibility:** keep rejected/quarantined/uncertain mail inspectable via `quarantine_emails` and the `inbound_email_state.db` outbound/inbound state tables.
+- **Approval boundary:** outbound recipient and attachment paths are hard-locked in code; any future agent-to-agent or side-effecting forwarding must require explicit operator approval in code, never prompt text or a plain boolean flag.
+
+**Explicit non-goals:** do **not** route subscriber inbound email through A-Mail, add a Worker→backend transport hop, introduce a daemon/background worker, or claim content-level filtering. Sender verification, deterministic tool allowlists, recipient/file locks, and the state ledger remain the primary defenses.
+
+### Workspace `AGENTS.md` note
+
+New/refreshed seat workspaces should include the short inbound-email awareness note (`INBOUND_EMAIL_AGENTS_NOTE` in `backend/routes_joshua_analyst.py`). For existing seats, run the idempotent local backfill (never committed to the public repo):
+
+```bash
+python3 scripts/backfill_inbound_email_agents_note.py --workspaces-dir agent_workspaces
+```
