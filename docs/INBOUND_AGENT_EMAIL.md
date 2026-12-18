@@ -43,6 +43,10 @@ In **Cloudflare Dashboard → Email → Email Routing → Routing Rules**:
    - Outbound replies (`To:`) are always hard-locked to the seat's verified `seat_email`, ignoring any untrusted `Reply-To:` header in the incoming email.
    - Replies set `Reply-To: joshua+<operator_id>@agents.<yourdomain>`, `In-Reply-To`, `References`, and `Auto-Submitted: auto-replied`, and scope attachments strictly to `exports/*.{csv,xlsx}`.
    - Every inbound email and assistant response is persisted into the seat's active `conversations.db` generation (`GEN #N`) so the thread appears seamlessly in the web dashboard.
+6. **Durable Send Idempotency & Inbound Channel Tool Boundary (`#387`):**
+   - Outbound `email_lead_report` and final threaded replies reserve a `(seat_email, context_id, step_key)` row in `AUTH_STATE_DIR/inbound_email_state.db` before SMTP; `pending`/`sent`/`uncertain` states are never auto-resent, and ambiguous SMTP failures are recorded `uncertain` for review.
+   - Inbound webhook processing records `processing`/`completed`/`failed_before_send`/`sent_uncertain` state so only safe pre-send failures may be retried; `message_sha256` comes from the signed webhook payload and any `X-AIM-Message-SHA256` header must match.
+   - Inbound-email turns use a deterministic tool allowlist (read/report/export/email only); network, wiki/profile/handoff writes, and ticket mutations are blocked, and slash-skill directives are not expanded from email bodies.
 
 ---
 

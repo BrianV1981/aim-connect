@@ -35,6 +35,15 @@ _STATE_DB_LOCK = threading.Lock()
 DEFAULT_MAX_SKEW_S = 300
 DEFAULT_INBOUND_MAX_PER_HOUR = 10
 INBOUND_RATE_WINDOW_S = 3600.0
+OUTBOUND_SEND_RETENTION_S = 30 * 86400.0
+INBOUND_STATUS_PROCESSING = "processing"
+INBOUND_STATUS_COMPLETED = "completed"
+INBOUND_STATUS_FAILED_BEFORE_SEND = "failed_before_send"
+INBOUND_STATUS_SENT_UNCERTAIN = "sent_uncertain"
+OUTBOUND_STATUS_PENDING = "pending"
+OUTBOUND_STATUS_SENT = "sent"
+OUTBOUND_STATUS_FAILED = "failed"
+OUTBOUND_STATUS_UNCERTAIN = "uncertain"
 _SAFE_OP_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,96}$")
 _SAFE_MSG_ID_TOKEN_RE = re.compile(r"<[^<>\r\n\s]{1,280}>")
 _LOOP_LOCALPARTS = frozenset(
@@ -168,7 +177,9 @@ def _open_inbound_state_db(auth_state_dir: str | Path) -> sqlite3.Connection:
             dedup_key TEXT PRIMARY KEY,
             message_sha256 TEXT NOT NULL,
             message_id TEXT NOT NULL,
-            received_at REAL NOT NULL
+            received_at REAL NOT NULL,
+            status TEXT NOT NULL DEFAULT 'completed',
+            updated_at REAL NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_processed_inbound_ts
             ON processed_inbound_emails(received_at);
@@ -192,13 +203,57 @@ def _open_inbound_state_db(auth_state_dir: str | Path) -> sqlite3.Connection:
             reason TEXT NOT NULL,
             plain_excerpt TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS outbound_email_sends (
+            send_key TEXT PRIMARY KEY,
+            seat_email TEXT NOT NULL,
+            context_id TEXT NOT NULL,
+            step_key TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('pending','sent','failed','uncertain')),
+            message_id TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            attempts INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_outbound_email_updated
+            ON outbound_email_sends(updated_at);
         """
     )
+    existing_cols = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(processed_inbound_emails)").fetchall()
+    }
+    if "status" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE processed_inbound_emails ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'"
+        )
+    if "updated_at" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE processed_inbound_emails ADD COLUMN updated_at REAL NOT NULL DEFAULT 0"
+        )
+    if "status" not in existing_cols or "updated_at" not in existing_cols:
+        conn.commit()
     try:
         os.chmod(db_path, 0o600)
     except OSError:
         pass
     return conn
+
+
+def _inbound_dedup_keys(
+    message_sha256: str,
+    message_id: str,
+    recipient: str,
+) -> tuple[list[str], str, str, str]:
+    clean_sha = (message_sha256 or "").strip().lower()[:128]
+    clean_mid = (message_id or "").strip()[:300]
+    clean_rcpt = (recipient or "").strip().lower()[:254]
+    keys: list[str] = []
+    if clean_sha:
+        keys.append(f"sha256:{clean_sha}")
+    if clean_mid:
+        keys.append(f"msgid:{clean_rcpt}:{clean_mid}")
+    return keys, clean_sha, clean_mid, clean_rcpt
 
 
 def check_and_record_replay_dedup(
@@ -209,16 +264,9 @@ def check_and_record_replay_dedup(
     recipient: str,
     now: float | None = None,
 ) -> bool:
-    """Return True if message is fresh and recorded; False if duplicate replay (#378)."""
+    """Claim fresh inbound work (`processing`) or allow retry only after `failed_before_send`."""
     cur_now = time.time() if now is None else now
-    clean_sha = (message_sha256 or "").strip().lower()[:128]
-    clean_mid = (message_id or "").strip()[:300]
-    clean_rcpt = (recipient or "").strip().lower()[:254]
-    keys = []
-    if clean_sha:
-        keys.append(f"sha256:{clean_sha}")
-    if clean_mid:
-        keys.append(f"msgid:{clean_rcpt}:{clean_mid}")
+    keys, clean_sha, clean_mid, _clean_rcpt = _inbound_dedup_keys(message_sha256, message_id, recipient)
     if not keys:
         return False
 
@@ -227,20 +275,212 @@ def check_and_record_replay_dedup(
         try:
             conn.execute("DELETE FROM processed_inbound_emails WHERE received_at < ?", (cur_now - 7 * 86400,))
             placeholders = ",".join("?" for _ in keys)
-            existing = conn.execute(
-                f"SELECT dedup_key FROM processed_inbound_emails WHERE dedup_key IN ({placeholders}) LIMIT 1",
+            rows = conn.execute(
+                f"SELECT dedup_key, status FROM processed_inbound_emails WHERE dedup_key IN ({placeholders})",
                 tuple(keys),
-            ).fetchone()
-            if existing:
+            ).fetchall()
+            if rows:
+                statuses = {str(row[1]) for row in rows}
+                if statuses == {INBOUND_STATUS_FAILED_BEFORE_SEND}:
+                    conn.execute(
+                        f"UPDATE processed_inbound_emails SET status = ?, updated_at = ?, received_at = ? "
+                        f"WHERE dedup_key IN ({placeholders})",
+                        (INBOUND_STATUS_PROCESSING, cur_now, cur_now, *keys),
+                    )
+                    existing_keys = {str(row[0]) for row in rows}
+                    for k in keys:
+                        if k not in existing_keys:
+                            conn.execute(
+                                "INSERT INTO processed_inbound_emails "
+                                "(dedup_key, message_sha256, message_id, received_at, status, updated_at) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                (k, clean_sha, clean_mid, cur_now, INBOUND_STATUS_PROCESSING, cur_now),
+                            )
+                    conn.commit()
+                    return True
                 conn.commit()
                 return False
             for k in keys:
                 conn.execute(
-                    "INSERT INTO processed_inbound_emails (dedup_key, message_sha256, message_id, received_at) VALUES (?, ?, ?, ?)",
-                    (k, clean_sha, clean_mid, cur_now),
+                    "INSERT INTO processed_inbound_emails "
+                    "(dedup_key, message_sha256, message_id, received_at, status, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (k, clean_sha, clean_mid, cur_now, INBOUND_STATUS_PROCESSING, cur_now),
                 )
             conn.commit()
             return True
+        finally:
+            conn.close()
+
+
+def mark_inbound_email_state(
+    auth_state_dir: str | Path,
+    *,
+    message_sha256: str,
+    message_id: str,
+    recipient: str,
+    status: str,
+    now: float | None = None,
+) -> None:
+    """Update inbound processing state for all dedup keys of one message."""
+    if status not in {
+        INBOUND_STATUS_PROCESSING,
+        INBOUND_STATUS_COMPLETED,
+        INBOUND_STATUS_FAILED_BEFORE_SEND,
+        INBOUND_STATUS_SENT_UNCERTAIN,
+    }:
+        raise ValueError(f"Unknown inbound email state: {status!r}")
+    keys, _sha, _mid, _rcpt = _inbound_dedup_keys(message_sha256, message_id, recipient)
+    if not keys:
+        return
+    cur_now = time.time() if now is None else now
+    with _STATE_DB_LOCK:
+        conn = _open_inbound_state_db(auth_state_dir)
+        try:
+            placeholders = ",".join("?" for _ in keys)
+            conn.execute(
+                f"UPDATE processed_inbound_emails SET status = ?, updated_at = ? "
+                f"WHERE dedup_key IN ({placeholders})",
+                (status, cur_now, *keys),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def derive_outbound_send_key(seat_email: str, context_id: str, step_key: str) -> str:
+    """Return a deterministic idempotency key for one logical outbound email send."""
+    material = "\x00".join(
+        [
+            (seat_email or "").strip().lower()[:254],
+            (context_id or "").strip()[:256],
+            (step_key or "").strip()[:256],
+        ]
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def reserve_outbound_email_send(
+    auth_state_dir: str | Path,
+    *,
+    seat_email: str,
+    context_id: str,
+    step_key: str,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Atomically reserve one outbound send; never auto-resend pending/sent/uncertain work."""
+    clean_seat = (seat_email or "").strip().lower()[:254]
+    clean_ctx = (context_id or "").strip()[:256]
+    clean_step = (step_key or "").strip()[:256]
+    if not clean_seat or not clean_ctx or not clean_step:
+        return {
+            "allowed": False,
+            "send_key": "",
+            "status": OUTBOUND_STATUS_FAILED,
+            "message_id": "",
+            "error": "missing_idempotency_context",
+        }
+    cur_now = time.time() if now is None else now
+    send_key = derive_outbound_send_key(clean_seat, clean_ctx, clean_step)
+    with _STATE_DB_LOCK:
+        conn = _open_inbound_state_db(auth_state_dir)
+        try:
+            conn.execute(
+                "DELETE FROM outbound_email_sends WHERE updated_at < ?",
+                (cur_now - OUTBOUND_SEND_RETENTION_S,),
+            )
+            row = conn.execute(
+                "SELECT status, message_id, error FROM outbound_email_sends WHERE send_key = ?",
+                (send_key,),
+            ).fetchone()
+            if row is not None:
+                status = str(row[0])
+                if status == OUTBOUND_STATUS_FAILED:
+                    conn.execute(
+                        "UPDATE outbound_email_sends "
+                        "SET status = ?, error = '', attempts = attempts + 1, updated_at = ? "
+                        "WHERE send_key = ?",
+                        (OUTBOUND_STATUS_PENDING, cur_now, send_key),
+                    )
+                    conn.commit()
+                    return {
+                        "allowed": True,
+                        "send_key": send_key,
+                        "status": OUTBOUND_STATUS_PENDING,
+                        "message_id": str(row[1] or ""),
+                        "error": "",
+                    }
+                conn.commit()
+                return {
+                    "allowed": False,
+                    "send_key": send_key,
+                    "status": status,
+                    "message_id": str(row[1] or ""),
+                    "error": str(row[2] or ""),
+                }
+            conn.execute(
+                "INSERT INTO outbound_email_sends "
+                "(send_key, seat_email, context_id, step_key, status, message_id, error, "
+                "attempts, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, '', '', 1, ?, ?)",
+                (
+                    send_key,
+                    clean_seat,
+                    clean_ctx,
+                    clean_step,
+                    OUTBOUND_STATUS_PENDING,
+                    cur_now,
+                    cur_now,
+                ),
+            )
+            conn.commit()
+            return {
+                "allowed": True,
+                "send_key": send_key,
+                "status": OUTBOUND_STATUS_PENDING,
+                "message_id": "",
+                "error": "",
+            }
+        finally:
+            conn.close()
+
+
+def mark_outbound_email_send(
+    auth_state_dir: str | Path,
+    *,
+    send_key: str,
+    status: str,
+    message_id: str = "",
+    error: str = "",
+    now: float | None = None,
+) -> None:
+    """Persist final/ambiguous state for a reserved outbound email send."""
+    if status not in {
+        OUTBOUND_STATUS_PENDING,
+        OUTBOUND_STATUS_SENT,
+        OUTBOUND_STATUS_FAILED,
+        OUTBOUND_STATUS_UNCERTAIN,
+    }:
+        raise ValueError(f"Unknown outbound email state: {status!r}")
+    if not send_key:
+        return
+    cur_now = time.time() if now is None else now
+    with _STATE_DB_LOCK:
+        conn = _open_inbound_state_db(auth_state_dir)
+        try:
+            conn.execute(
+                "UPDATE outbound_email_sends "
+                "SET status = ?, message_id = ?, error = ?, updated_at = ? "
+                "WHERE send_key = ?",
+                (
+                    status,
+                    sanitize_header_value(message_id, 300),
+                    sanitize_header_value(error, 300),
+                    cur_now,
+                    send_key,
+                ),
+            )
+            conn.commit()
         finally:
             conn.close()
 

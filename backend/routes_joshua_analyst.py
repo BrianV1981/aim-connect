@@ -86,6 +86,22 @@ DEFAULT_MAX_EXPORT_FILES = 50
 DEFAULT_MAX_EXPORT_BYTES = 50 * 1024 * 1024
 DEFAULT_IO_POOL_WORKERS = 6
 DEFAULT_TURN_MAX_WALL_S = 180.0
+INBOUND_EMAIL_ALLOWED_TOOLS = frozenset(
+    {
+        "describe_workspace_data",
+        "search_leads",
+        "query_leads_sql",
+        "get_daily_dossier",
+        "read_rep_profile",
+        "search_memory_wiki",
+        "search_conversation_history",
+        "export_lead_table",
+        "generate_google_maps_links",
+        "email_lead_report",
+        "list_tickets",
+        "get_ticket",
+    }
+)
 TURN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 ORPHANED_TURN_ERROR_MSG = "Turn interrupted by server restart — please resend your prompt."
 _analyst_email_timestamps: dict[str, list[float]] = {}
@@ -2919,8 +2935,26 @@ async def dispatch_joshua_tool(
     seat_email: str,
     raw_token: str,
     email_thread_headers: Mapping[str, str] | None = None,
+    channel: str = "web",
+    email_send_context: Mapping[str, str] | None = None,
+    auth_state_dir: str | Path | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Execute one native JOSHUA tool inside `ws_dir` and return (llm_json_str, ui_event_meta)."""
+    if channel == "inbound_email" and tool_name not in INBOUND_EMAIL_ALLOWED_TOOLS:
+        return (
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": f"Tool {tool_name!r} is blocked for the inbound email channel.",
+                    "blocked_tool_for_channel": tool_name,
+                }
+            ),
+            {
+                "tool": tool_name,
+                "summary": f"Blocked {tool_name} for inbound email channel",
+            },
+        )
+
     db_path = ws_dir / "shared_database" / "joshua.db"
 
     if tool_name == "describe_workspace_data":
@@ -3619,7 +3653,7 @@ async def dispatch_joshua_tool(
         else:
             msg = alt_part
 
-        from inbound_email import build_seat_inbound_address
+        import inbound_email as _ie
 
         msg["Subject"] = (
             str(email_thread_headers.get("Subject"))
@@ -3631,7 +3665,7 @@ async def dispatch_joshua_tool(
         msg["To"] = seat_email
         msg["Date"] = formatdate(localtime=True)
         msg["Message-ID"] = make_msgid(domain=msg_domain)
-        seat_inbox = build_seat_inbound_address(operator_id)
+        seat_inbox = _ie.build_seat_inbound_address(operator_id)
         if seat_inbox:
             msg["Reply-To"] = seat_inbox
         if email_thread_headers:
@@ -3640,8 +3674,56 @@ async def dispatch_joshua_tool(
                 if th_val and th_key not in msg:
                     msg[th_key] = th_val
 
+        send_key = ""
+        ledger_dir: str | Path | None = auth_state_dir
+        context_id = str((email_send_context or {}).get("context_id") or "").strip()
+        if context_id:
+            if ledger_dir is None:
+                import main as _main
+
+                ledger_dir = _main.AUTH_STATE_DIR
+            args_fingerprint = hashlib.sha256(
+                json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
+            ).hexdigest()[:32]
+            reservation = _ie.reserve_outbound_email_send(
+                ledger_dir,
+                seat_email=seat_email,
+                context_id=context_id,
+                step_key=f"email_lead_report:{args_fingerprint}",
+            )
+            send_key = str(reservation.get("send_key") or "")
+            if not reservation.get("allowed"):
+                state = str(reservation.get("status") or "unknown")
+                if state == _ie.OUTBOUND_STATUS_SENT:
+                    return json.dumps(
+                        {
+                            "ok": True,
+                            "to": seat_email,
+                            "subject": subject,
+                            "attachment": attached_name,
+                            "idempotent_replay": True,
+                            "message_id": str(reservation.get("message_id") or ""),
+                        }
+                    ), {
+                        "tool": tool_name,
+                        "summary": f"Already emailed report to {seat_email} (idempotent replay)",
+                    }
+                return json.dumps(
+                    {"ok": False, "error": f"Outbound email state is {state}; refusing to resend."}
+                ), {
+                    "tool": tool_name,
+                    "summary": f"Email not resent ({state})",
+                }
+
         try:
             await _run_joshua_io(_send_sandbox_relay_mime, msg, seat_email, smtp_cfg)
+            if send_key and ledger_dir is not None:
+                _ie.mark_outbound_email_send(
+                    ledger_dir,
+                    send_key=send_key,
+                    status=_ie.OUTBOUND_STATUS_SENT,
+                    message_id=str(msg["Message-ID"] or ""),
+                )
             archived_receipt: dict[str, Any] = {}
             try:
                 archived_receipt = await _run_joshua_io(
@@ -3671,6 +3753,13 @@ async def dispatch_joshua_tool(
                 **({"archived_report": archived_receipt} if archived_receipt else {}),
             }
         except Exception as exc:
+            if send_key and ledger_dir is not None:
+                _ie.mark_outbound_email_send(
+                    ledger_dir,
+                    send_key=send_key,
+                    status=_ie.OUTBOUND_STATUS_UNCERTAIN,
+                    error=str(exc),
+                )
             logger.error("JOSHUA email_lead_report failed for %s: %s", seat_email, exc)
             return json.dumps({"ok": False, "error": "SMTP delivery failed"}), {
                 "tool": tool_name,
@@ -5693,6 +5782,7 @@ async def joshua_chat_turn(
                         operator_id=operator_id,
                         seat_email=seat_email,
                         raw_token=raw_token,
+                        email_send_context={"context_id": turn_id},
                     )
                     ui_meta["id"] = tc_id
                     client_evs = sanitize_client_tool_events([ui_meta])
@@ -6084,13 +6174,26 @@ async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
         payload.get("authentication_results") or headers.get("authentication-results") or ""
     ).strip()
     text_body = str(payload.get("text_body") or "").strip()[:32000]
-    msg_sha256 = (
-        (request.headers.get("x-aim-message-sha256") or "").strip()
-        or str(payload.get("message_sha256") or "").strip()
-        or hashlib.sha256(raw_body).hexdigest()
-    )
+    payload_sha256 = str(payload.get("message_sha256") or "").strip().lower()
+    header_sha256 = (request.headers.get("x-aim-message-sha256") or "").strip().lower()
+    body_sha256 = hashlib.sha256(raw_body).hexdigest().lower()
+    msg_sha256 = payload_sha256 or body_sha256
+    if header_sha256 and header_sha256 != msg_sha256:
+        raise HTTPException(
+            status_code=401,
+            detail="X-AIM-Message-SHA256 does not match the signed webhook payload.",
+        )
     message_id = headers.get("message-id", "")
     recipient = envelope_to or headers.get("to", "")
+
+    def _mark_inbound(status: str) -> None:
+        _ie.mark_inbound_email_state(
+            _main.AUTH_STATE_DIR,
+            message_sha256=msg_sha256,
+            message_id=message_id,
+            recipient=recipient,
+            status=status,
+        )
 
     # Guardrail 1b: SQLite replay deduplication on (message_sha256, recipient + Message-ID)
     if not _ie.check_and_record_replay_dedup(
@@ -6107,6 +6210,7 @@ async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
         headers=headers,
     )
     if loop_reason:
+        _mark_inbound(_ie.INBOUND_STATUS_COMPLETED)
         return JSONResponse(
             status_code=202,
             content={"ok": False, "action": "dropped_loop_guard", "reason": loop_reason},
@@ -6125,10 +6229,12 @@ async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
                 reason=reason,
                 plain_body=text_body,
             )
+            _mark_inbound(_ie.INBOUND_STATUS_COMPLETED)
             return JSONResponse(
                 status_code=202,
                 content={"ok": False, "action": "quarantined", "reason": reason},
             )
+        _mark_inbound(_ie.INBOUND_STATUS_COMPLETED)
         return JSONResponse(
             status_code=403,
             content={"ok": False, "action": "rejected", "reason": reason},
@@ -6161,20 +6267,26 @@ async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
 
     # Guardrail 2.3: Per-seat hourly inbound email rate limit & monthly turn quota
     if not _ie.check_and_increment_inbound_rate_limit(_main.AUTH_STATE_DIR, seat_email):
+        _mark_inbound(_ie.INBOUND_STATUS_FAILED_BEFORE_SEND)
         raise HTTPException(status_code=429, detail="Hourly inbound email limit reached for seat.")
 
-    api_key, base_url, active_model, _is_byok = _resolve_llm_credentials(byok_key="")
-    reserve_or_increment_turn(
-        ws_dir,
-        operator_id,
-        seat_email,
-        is_byok=False,
-        check_only=True,
-    )
+    try:
+        api_key, base_url, active_model, _is_byok = _resolve_llm_credentials(byok_key="")
+        reserve_or_increment_turn(
+            ws_dir,
+            operator_id,
+            seat_email,
+            is_byok=False,
+            check_only=True,
+        )
+    except Exception:
+        _mark_inbound(_ie.INBOUND_STATUS_FAILED_BEFORE_SEND)
+        raise
 
     clean_subject = _ie.sanitize_header_value(headers.get("subject", ""), max_len=220) or "Email Inquiry"
     effective_body = text_body or clean_subject
     if not effective_body.strip():
+        _mark_inbound(_ie.INBOUND_STATUS_COMPLETED)
         return JSONResponse(
             status_code=202,
             content={"ok": False, "action": "dropped_empty_body"},
@@ -6254,7 +6366,7 @@ async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
         llm_messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             *prior_history,
-            {"role": "user", "content": _expand_slash_skill_directive(effective_body)},
+            {"role": "user", "content": effective_body},
         ]
 
         tool_events: list[dict[str, Any]] = []
@@ -6263,18 +6375,27 @@ async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
         last_round_prompt_tokens = 0
         final_text = ""
         already_emailed_in_tool = False
+        tool_email_attempted = False
         latest_export_relpath = ""
 
         async with httpx.AsyncClient() as http_client:
             for _round_idx in range(MAX_TOOL_ROUNDS):
-                completion = await _call_openai_chat(
-                    http_client,
-                    base_url=base_url,
-                    api_key=api_key,
-                    model=active_model,
-                    messages=llm_messages,
-                    tools=JOSHUA_TOOLS_SCHEMA,
-                )
+                try:
+                    completion = await _call_openai_chat(
+                        http_client,
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=active_model,
+                        messages=llm_messages,
+                        tools=JOSHUA_TOOLS_SCHEMA,
+                    )
+                except Exception:
+                    _mark_inbound(
+                        _ie.INBOUND_STATUS_SENT_UNCERTAIN
+                        if (already_emailed_in_tool or tool_email_attempted)
+                        else _ie.INBOUND_STATUS_FAILED_BEFORE_SEND
+                    )
+                    raise
                 usage_block = completion.get("usage") or {}
                 round_pt = int(usage_block.get("prompt_tokens") or 0)
                 round_ct = int(usage_block.get("completion_tokens") or 0)
@@ -6306,15 +6427,28 @@ async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
                     except Exception:
                         parsed_args = {}
 
-                    tool_json, ui_meta = await dispatch_joshua_tool(
-                        t_name,
-                        parsed_args,
-                        ws_dir=ws_dir,
-                        operator_id=operator_id,
-                        seat_email=seat_email,
-                        raw_token="",
-                        email_thread_headers=thread_headers,
-                    )
+                    if t_name == "email_lead_report":
+                        tool_email_attempted = True
+                    try:
+                        tool_json, ui_meta = await dispatch_joshua_tool(
+                            t_name,
+                            parsed_args,
+                            ws_dir=ws_dir,
+                            operator_id=operator_id,
+                            seat_email=seat_email,
+                            raw_token="",
+                            email_thread_headers=thread_headers,
+                            channel="inbound_email",
+                            email_send_context={"context_id": msg_sha256},
+                            auth_state_dir=_main.AUTH_STATE_DIR,
+                        )
+                    except Exception:
+                        _mark_inbound(
+                            _ie.INBOUND_STATUS_SENT_UNCERTAIN
+                            if (already_emailed_in_tool or tool_email_attempted)
+                            else _ie.INBOUND_STATUS_FAILED_BEFORE_SEND
+                        )
+                        raise
                     if t_name == "email_lead_report":
                         try:
                             if json.loads(tool_json).get("ok"):
@@ -6329,28 +6463,44 @@ async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
                         tool_events.append(client_evs[0])
                     llm_messages.append({"role": "tool", "tool_call_id": tc_id, "content": tool_json})
             else:
-                completion = await _call_openai_chat(
-                    http_client,
-                    base_url=base_url,
-                    api_key=api_key,
-                    model=active_model,
-                    messages=llm_messages,
-                    tools=None,
-                )
+                try:
+                    completion = await _call_openai_chat(
+                        http_client,
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=active_model,
+                        messages=llm_messages,
+                        tools=None,
+                    )
+                except Exception:
+                    _mark_inbound(
+                        _ie.INBOUND_STATUS_SENT_UNCERTAIN
+                        if (already_emailed_in_tool or tool_email_attempted)
+                        else _ie.INBOUND_STATUS_FAILED_BEFORE_SEND
+                    )
+                    raise
                 choices = completion.get("choices") or []
                 if choices:
                     final_text = str((choices[0].get("message") or {}).get("content") or "").strip()
 
         final_text, spoken = _ensure_spoken_summary_block(final_text or "Completed your territory request.")
-        reserve_or_increment_turn(
-            ws_dir,
-            operator_id,
-            seat_email,
-            is_byok=False,
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            check_only=False,
-        )
+        try:
+            reserve_or_increment_turn(
+                ws_dir,
+                operator_id,
+                seat_email,
+                is_byok=False,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                check_only=False,
+            )
+        except Exception:
+            _mark_inbound(
+                _ie.INBOUND_STATUS_SENT_UNCERTAIN
+                if (already_emailed_in_tool or tool_email_attempted)
+                else _ie.INBOUND_STATUS_FAILED_BEFORE_SEND
+            )
+            raise
 
         asst_msg_id = "msg_" + uuid.uuid4().hex[:16]
         done_ts = time.time()
@@ -6441,23 +6591,67 @@ async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
                 if hdr_val:
                     mime_msg[hdr_name] = hdr_val
 
-            await _run_joshua_io(_send_sandbox_relay_mime, mime_msg, seat_email, smtp_cfg)
-            reply_sent = True
-            try:
-                await _run_joshua_io(
-                    _archive_sent_email_report,
-                    ws_dir,
-                    to_email=seat_email,
-                    from_addr=from_addr,
-                    subject=thread_headers["Subject"],
-                    md_body=clean_email_md,
-                    html_body=rendered_html,
-                    message_id=str(mime_msg["Message-ID"] or ""),
-                    attachment_name=attached_name,
-                )
-            except Exception as arch_exc:
-                logger.warning("Inbound email reply archive warning for %s: %s", seat_email, arch_exc)
+            final_reservation = _ie.reserve_outbound_email_send(
+                _main.AUTH_STATE_DIR,
+                seat_email=seat_email,
+                context_id=msg_sha256,
+                step_key="final_reply",
+            )
+            final_send_key = str(final_reservation.get("send_key") or "")
+            if not final_reservation.get("allowed"):
+                if final_reservation.get("status") == _ie.OUTBOUND_STATUS_SENT:
+                    reply_sent = True
+                else:
+                    _mark_inbound(_ie.INBOUND_STATUS_SENT_UNCERTAIN)
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "ok": False,
+                            "action": "reply_state_blocks_resend",
+                            "state": final_reservation.get("status"),
+                        },
+                    )
+            else:
+                try:
+                    await _run_joshua_io(_send_sandbox_relay_mime, mime_msg, seat_email, smtp_cfg)
+                except Exception as send_exc:
+                    if final_send_key:
+                        _ie.mark_outbound_email_send(
+                            _main.AUTH_STATE_DIR,
+                            send_key=final_send_key,
+                            status=_ie.OUTBOUND_STATUS_UNCERTAIN,
+                            error=str(send_exc),
+                        )
+                    _mark_inbound(_ie.INBOUND_STATUS_SENT_UNCERTAIN)
+                    logger.error("Inbound email reply send uncertain for %s: %s", seat_email, send_exc)
+                    return JSONResponse(
+                        status_code=502,
+                        content={"ok": False, "action": "reply_send_uncertain"},
+                    )
+                if final_send_key:
+                    _ie.mark_outbound_email_send(
+                        _main.AUTH_STATE_DIR,
+                        send_key=final_send_key,
+                        status=_ie.OUTBOUND_STATUS_SENT,
+                        message_id=str(mime_msg["Message-ID"] or ""),
+                    )
+                reply_sent = True
+                try:
+                    await _run_joshua_io(
+                        _archive_sent_email_report,
+                        ws_dir,
+                        to_email=seat_email,
+                        from_addr=from_addr,
+                        subject=thread_headers["Subject"],
+                        md_body=clean_email_md,
+                        html_body=rendered_html,
+                        message_id=str(mime_msg["Message-ID"] or ""),
+                        attachment_name=attached_name,
+                    )
+                except Exception as arch_exc:
+                    logger.warning("Inbound email reply archive warning for %s: %s", seat_email, arch_exc)
 
+    _mark_inbound(_ie.INBOUND_STATUS_COMPLETED)
     return JSONResponse(
         status_code=200,
         content={
