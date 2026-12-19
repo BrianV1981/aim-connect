@@ -152,7 +152,7 @@ def test_385_search_leads_orders_conviction_first_excludes_skip_and_filters(tmp_
 
         raw2, _ = await rja.dispatch_joshua_tool(
             "search_leads",
-            {"city": "PINELLAS PARK", "limit": 10, "exclude_skip": False},
+            {"city": "PINELLAS PARK", "limit": 10, "exclude_skip": False, "exclude_ucc_only": False},
             ws_dir=ws,
             operator_id="op_54caf88006074b73b4da5d55c3b6bc42",
             seat_email="cory.weicht@signarama.com",

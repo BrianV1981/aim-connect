@@ -2004,18 +2004,20 @@ class RepProfilePayload(BaseModel):
     ideal_decision_makers: str = ""
     outreach_style: str = ""
     exclusions: str = ""
+    exclude_ucc_only: bool | None = None
 
 
-def read_rep_profile_data(ws_dir: Path) -> dict[str, str]:
+def read_rep_profile_data(ws_dir: Path) -> dict[str, Any]:
     profile_json = ws_dir / "profile.json"
     profile_md = ws_dir / "profile.md"
-    default_data = {
+    default_data: dict[str, Any] = {
         "company_name": "",
         "what_we_sell": "",
         "target_geography": "",
         "ideal_decision_makers": "",
         "outreach_style": "",
         "exclusions": "",
+        "exclude_ucc_only": True,
         "markdown": "",
     }
     if profile_json.is_file():
@@ -2023,7 +2025,13 @@ def read_rep_profile_data(ws_dir: Path) -> dict[str, str]:
             loaded = json.loads(profile_json.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 for k in default_data:
-                    if k != "markdown" and isinstance(loaded.get(k), str):
+                    if k == "markdown":
+                        continue
+                    if k == "exclude_ucc_only":
+                        if isinstance(loaded.get(k), bool):
+                            default_data[k] = loaded[k]
+                        continue
+                    if isinstance(loaded.get(k), str):
                         default_data[k] = loaded[k]
         except Exception:
             pass
@@ -2076,7 +2084,9 @@ async def _commit_workspace_memory(ws_dir: Path, paths: list[str], message: str)
         return False
 
 
-async def save_rep_profile_data(ws_dir: Path, payload: RepProfilePayload) -> dict[str, str]:
+async def save_rep_profile_data(ws_dir: Path, payload: RepProfilePayload) -> dict[str, Any]:
+    existing_flag = bool(read_rep_profile_data(ws_dir).get("exclude_ucc_only", True))
+    exclude_ucc_only = existing_flag if payload.exclude_ucc_only is None else bool(payload.exclude_ucc_only)
     data = {
         "company_name": payload.company_name.strip()[:200],
         "what_we_sell": payload.what_we_sell.strip()[:1200],
@@ -2084,6 +2094,7 @@ async def save_rep_profile_data(ws_dir: Path, payload: RepProfilePayload) -> dic
         "ideal_decision_makers": payload.ideal_decision_makers.strip()[:600],
         "outreach_style": payload.outreach_style.strip()[:600],
         "exclusions": payload.exclusions.strip()[:600],
+        "exclude_ucc_only": exclude_ucc_only,
     }
     md_lines = [
         "# Sales Rep & Territory Profile",
@@ -2094,6 +2105,7 @@ async def save_rep_profile_data(ws_dir: Path, payload: RepProfilePayload) -> dic
         f"- **Ideal Buyer Roles:** {data['ideal_decision_makers'] or 'Owner, Principal, GM, Director'}",
         f"- **Outreach Tone & Value Hook:** {data['outreach_style'] or 'Direct, consultative, Day-Zero focus'}",
         f"- **Exclusions / Skip Rules:** {data['exclusions'] or 'None specified'}",
+        f"- **Exclude Equipment UCC-Only Rows:** {'Yes' if exclude_ucc_only else 'No'}",
         "",
     ]
     md_text = "\n".join(md_lines)
@@ -2669,6 +2681,7 @@ JOSHUA_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "available_properties_only": {"type": "boolean", "description": "When true, return currently available commercial real estate properties."},
                     "conviction_tier": {"type": "string", "description": "Optional Conviction Tier filter: HIGH, MEDIUM, LOW, or SKIP (or comma-separated list)."},
                     "exclude_skip": {"type": "boolean", "description": "Defaults to true: omit SKIP rows from normal searches. Set false only when explicitly inspecting excluded/watch leads."},
+                    "exclude_ucc_only": {"type": "boolean", "description": "Defaults to true (or Rep Profile setting): omit UCC-only equipment-financing rows from normal search results. Set false only for an explicit financing-only review."},
                     "limit": {"type": "integer", "description": "Max rows to return (1-100, default 25)."},
                 },
             },
@@ -3246,6 +3259,30 @@ async def dispatch_joshua_tool(
         ):
             where.append("UPPER(COALESCE(conviction_tier, '')) != 'SKIP'")
 
+        exclude_ucc_only = args.get("exclude_ucc_only")
+        if exclude_ucc_only is None:
+            prof_flag = read_rep_profile_data(ws_dir).get("exclude_ucc_only", True)
+            exclude_ucc_only = prof_flag if isinstance(prof_flag, bool) else str(prof_flag).strip().lower() not in ("0", "false", "no")
+        elif isinstance(exclude_ucc_only, str):
+            exclude_ucc_only = exclude_ucc_only.strip().lower() not in ("0", "false", "no")
+        if bool(exclude_ucc_only) and not args.get("available_properties_only"):
+            ucc_only_preds: list[str] = []
+            if "signal_modules" in existing_cols:
+                ucc_only_preds.append("LOWER(TRIM(COALESCE(signal_modules, ''))) = 'ucc'")
+            if "priority_class" in existing_cols:
+                ucc_only_preds.append(
+                    "(COALESCE(TRIM(signal_modules), '') = '' AND UPPER(COALESCE(priority_class, '')) LIKE '%UCC%' "
+                    "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%DBPR%' "
+                    "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%ABT%' "
+                    "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%PERMIT%' "
+                    "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%CORP%' "
+                    "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%FIC%' "
+                    "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%NEWS%' "
+                    "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%LEASE_SIGNED%')"
+                )
+            if ucc_only_preds:
+                where.append("NOT (" + " OR ".join(ucc_only_preds) + ")")
+
         order_parts: list[str] = []
         if "conviction_tier" in existing_cols:
             order_parts.append(
@@ -3429,6 +3466,11 @@ async def dispatch_joshua_tool(
             ideal_decision_makers=str(args.get("ideal_decision_makers") if args.get("ideal_decision_makers") is not None else existing["ideal_decision_makers"]),
             outreach_style=str(args.get("outreach_style") if args.get("outreach_style") is not None else existing["outreach_style"]),
             exclusions=str(args.get("exclusions") if args.get("exclusions") is not None else existing["exclusions"]),
+            exclude_ucc_only=(
+                bool(args.get("exclude_ucc_only"))
+                if args.get("exclude_ucc_only") is not None
+                else bool(existing.get("exclude_ucc_only", True))
+            ),
         )
         saved = await save_rep_profile_data(ws_dir, merged)
         return json.dumps({"ok": True, "profile": saved}), {
@@ -4153,7 +4195,7 @@ def _build_joshua_system_prompt(
         "- Context Window Policy (`1,000,000` tokens): At **30% (`300k` tokens)** a graceful next-turn handoff warning arms (`prepare_baton_handoff`), and **50% (`500k` tokens)** is the hard cliff. Whenever the user references an earlier topic not in your active turns (or asks for generation token/char sizes), call `search_conversation_history` (which includes `generation_telemetry`) to recall prior generations with zero amnesia.\n"
         "- Full Public-Record & Schema Transparency (#586): You have direct read-only access to all public-record module provenance, match flags (`dbpr_match`, `abt_match`, `recent_permit`, `sunbiz_fic_match`, `corp_match`, `ucc_match`, `active_on_loopnet`, `recently_removed`, `news_match`), permit fields (`permits_permit_number`, `permits_type`, `permits_description`, `permits_est_cost`, `permits_contractor`, `issue_date`), license/filing IDs, `priority_class`, `source_provenance`, and `signal_date_*` columns in `master_leads`. Share exact public-record module names, permit/license numbers, and SQL column names openly whenever helpful; never expose server API keys or credentials.\n"
         "- CONVICTION-FIRST RANKING (MANDATORY): Every ranking, `search_leads` result, and 'top leads' list MUST sort/filter by `conviction_tier` (HIGH > MEDIUM > LOW > SKIP) then `conviction_score` (1-99) BEFORE the raw legacy score column. Rows also expose `signal_modules` (comma-separated independent modules, e.g. `fic,corp,permit`) and qualitative `conviction_factors`. Never present a single-signal UCC/CORP row or `SKIP` row as a top lead.\n"
-        "- CONVICTION RUBRIC: HIGH = 2+ independent `signal_modules` AND named human officer/owner AND (`mailing_address` matches premises OR permit text mentions new tenant / change of use / new construction) -> call today. MEDIUM = verified lease removal with `broker_name` OR single signal + named officer + usable phone -> enrich then call. LOW = single UCC/CORP, entity-only, no phone, or mailing mismatch -> bucket as 'needs enrichment'. SKIP = equipment-UCC-only (bank/CSC/intermediary), Approve Change Owner Request, `is_shared_address`/`co_tenant_count > 3`, mailing mismatch with no permit, MFDV unless the seat targets it, or watch-only -> omit from top-lead lists. Print a `Conviction Tier` column on every lead table and explain tier + concrete reasoning whenever asked 'is this a good lead'. Never expose raw scoring formula weights.\n"
+        "- CONVICTION RUBRIC: HIGH = 2+ independent `signal_modules` AND named human officer/owner AND (`mailing_address` matches premises OR permit text mentions new tenant / change of use / new construction) -> call today. MEDIUM = verified lease removal with `broker_name` OR single signal + named officer + usable phone -> enrich then call. LOW = single UCC/CORP, entity-only, no phone, or mailing mismatch -> bucket as 'needs enrichment'. SKIP = equipment-UCC-only (bank/CSC/intermediary), Approve Change Owner Request, `is_shared_address`/`co_tenant_count > 3`, mailing mismatch with no permit, MFDV unless the seat targets it, or watch-only -> omit from top-lead lists. UCC-only financing rows are excluded by default from `search_leads` and top-lead lists unless `exclude_ucc_only=false` is explicitly requested (route to a separate 'Financing only - not a lead' bucket; never award top-band lead scores). Print a `Conviction Tier` column on every lead table and explain tier + concrete reasoning whenever asked 'is this a good lead'. Never expose raw scoring formula weights.\n"
         "- REP PROFILE ENFORCEMENT (PER-AI-ANALYST CUSTOMIZATION): Read `profile.md` / `read_rep_profile` at the start of territory work. Apply the subscriber's target geography and exclusions BEFORE presenting or ranking leads; when the raw score or conviction conflicts with the subscriber's exclusion list, the exclusion list ALWAYS wins. Rep Profile customizes your analysis only — never modify the dashboard or upstream database.\n"
         "- QUICK-START SEARCH PLAYBOOK: Golden Rule Buckets = Genuine New Openings (buildouts, lease-signed crossovers, DBPR 1034/1030/1031 plan reviews, new ABT) > Takeovers/Remodels (ABT 5032-5048 escrow, 5049 post-approval, DBPR 3027) > Skip/Noise. 5 Opening Stages = Space Secured & Entity Formed -> Plan Review & Construction Start (~89% phones) -> Active Buildout & Equipment Financing -> Branding/Signage/Pre-Opening (run 90-Day Same-Address DBA Check) -> Final License & Opening Week. 60-Second Morning Shortcut = fresh DBPR 1034/1030/1031 plan reviews with phones + Multi-Hit crossovers + ABT 5032-5048 escrow transfers + pierced buildout permits, exported to .xlsx. No-Phone 5-Step Recon = parent LLC/officers, mailing vs premises, on-site GC/RA, 2-Opt route, dual-address mailer.\n"
         "- Whenever the user tells you what they sell, their company name, target counties/ZIPs, or pitch rules, call `save_rep_profile` (and `update_memory_wiki` for detailed notes) so you remember across every future generation.\n"
