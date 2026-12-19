@@ -27,7 +27,8 @@ export function filterProjectRepos(repos, query) {
   if (!q) return list;
 
   return list.filter((repo) => {
-    const hay = `${repo?.active ? 'active' : 'offline'} ${repo?.name || ''} ${repo?.session_name || ''} ${repo?.short_path || ''} ${repo?.path || ''}`.toLowerCase();
+    const aliases = Array.isArray(repo?.aliases) ? repo.aliases.join(' ') : '';
+    const hay = `${repo?.active ? 'active' : 'offline'} ${repo?.name || ''} ${repo?.session_name || ''} ${aliases} ${repo?.short_path || ''} ${repo?.path || ''}`.toLowerCase();
     if (hay.includes(q)) return true;
     let qi = 0;
     for (let i = 0; i < hay.length && qi < q.length; i += 1) {
@@ -35,6 +36,18 @@ export function filterProjectRepos(repos, query) {
     }
     return qi === q.length;
   });
+}
+
+export function resolveRepoLaunchAction(repo) {
+  if (!repo || typeof repo !== 'object') return null;
+  if (repo.active && repo.session_name) {
+    return { action: 'attach', sessionName: repo.session_name };
+  }
+  return {
+    action: 'spawn',
+    sessionName: repo.session_name || sanitizeRepoSessionName(repo.name),
+    cwd: repo.path || '',
+  };
 }
 
 export function buildSpawnSessionPayload(input) {

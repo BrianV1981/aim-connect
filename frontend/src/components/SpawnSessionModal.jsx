@@ -3,6 +3,7 @@ import {
   AGENT_LAUNCH_OPTIONS,
   buildSpawnSessionPayload,
   filterProjectRepos,
+  resolveRepoLaunchAction,
 } from '../tmuxWorkspaceUtils';
 import Icon from './Icons';
 
@@ -110,19 +111,25 @@ export default function SpawnSessionModal({
     }
   };
 
+  const handleAttachSession = (sessionName) => {
+    if (!sessionName) return;
+    onSelectExistingSession?.(sessionName);
+    onClose();
+  };
+
   const handleLaunchRepo = async (repo) => {
-    if (!repo) return;
-    if (repo.active && repo.session_name) {
-      onSelectExistingSession?.(repo.session_name);
-      onClose();
+    const plan = resolveRepoLaunchAction(repo);
+    if (!plan) return;
+    if (plan.action === 'attach') {
+      handleAttachSession(plan.sessionName);
       return;
     }
     setBusy(true);
     setError('');
     try {
       const payload = buildSpawnSessionPayload({
-        name: repo.session_name,
-        cwd: repo.path,
+        name: plan.sessionName,
+        cwd: plan.cwd,
         agent: agentChoice,
         resume: resumeFlag,
         skip_permissions: skipPermsFlag,
@@ -316,43 +323,68 @@ export default function SpawnSessionModal({
                 ) : filteredRepos.length === 0 ? (
                   <div className="fleet-empty-state">No matching Git repositories found</div>
                 ) : (
-                  filteredRepos.map((repo) => (
-                    <button
-                      key={repo.path}
-                      type="button"
-                      className="pop-item"
-                      style={{ width: '100%', justifyContent: 'space-between', gap: '8px' }}
-                      disabled={busy}
-                      onClick={() => handleLaunchRepo(repo)}
-                    >
-                      <span
-                        style={{
-                          display: 'flex',
-                          flexDirection: 'column',
-                          alignItems: 'flex-start',
-                          overflow: 'hidden',
-                          textAlign: 'left',
-                        }}
-                      >
-                        <span style={{ fontWeight: 600, fontSize: '12px', color: 'var(--text-primary)' }}>
-                          {repo.name}
-                        </span>
-                        <span style={{ fontSize: '10px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
-                          {repo.short_path || repo.path}
-                        </span>
-                      </span>
-                      <span
-                        className="mono-kbd"
-                        style={
-                          repo.active
-                            ? { borderColor: 'var(--accent)', color: 'var(--accent)' }
-                            : undefined
-                        }
-                      >
-                        {repo.active ? 'ACTIVE · ATTACH' : 'OFFLINE · LAUNCH'}
-                      </span>
-                    </button>
-                  ))
+                  filteredRepos.map((repo) => {
+                    const aliases = Array.isArray(repo.aliases) ? repo.aliases : [];
+                    return (
+                      <div key={repo.path} style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                        <button
+                          type="button"
+                          className="pop-item"
+                          style={{ flex: 1, minWidth: 0, justifyContent: 'space-between', gap: '8px' }}
+                          disabled={busy}
+                          onClick={() => handleLaunchRepo(repo)}
+                        >
+                          <span
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              alignItems: 'flex-start',
+                              overflow: 'hidden',
+                              textAlign: 'left',
+                            }}
+                          >
+                            <span style={{ fontWeight: 600, fontSize: '12px', color: 'var(--text-primary)' }}>
+                              {repo.name}
+                            </span>
+                            <span style={{ fontSize: '10px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
+                              {repo.short_path || repo.path}
+                            </span>
+                          </span>
+                          <span
+                            className="mono-kbd"
+                            style={
+                              repo.active
+                                ? { borderColor: 'var(--accent)', color: 'var(--accent)' }
+                                : undefined
+                            }
+                          >
+                            {repo.active ? 'ACTIVE · ATTACH' : 'OFFLINE · LAUNCH'}
+                          </span>
+                        </button>
+                        {aliases.map((alias) => (
+                          <button
+                            key={alias}
+                            type="button"
+                            className="mono-kbd"
+                            style={{
+                              cursor: busy ? 'not-allowed' : 'pointer',
+                              flexShrink: 0,
+                              whiteSpace: 'nowrap',
+                              height: '34px',
+                              padding: '0 8px',
+                              background: 'rgba(255,255,255,0.03)',
+                              color: 'var(--text-secondary)',
+                            }}
+                            title={`Attach to existing session sharing ${repo.short_path || repo.path}: ${alias}`}
+                            disabled={busy}
+                            onClick={() => handleAttachSession(alias)}
+                          >
+                            ATTACH · {alias}
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })
                 )}
               </div>
             </div>

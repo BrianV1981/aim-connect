@@ -1271,7 +1271,7 @@ def discover_git_repos(
             _scan(root, 1)
 
     hierarchy = get_active_tmux_hierarchy()
-    session_by_path: dict[str, str] = {}
+    sessions_by_path: dict[str, list[str]] = {}
     for s_name, s_data in hierarchy.items():
         if s_name == "aim-connect-workspace" or s_name.startswith("agent-"):
             continue
@@ -1279,9 +1279,14 @@ def discover_git_repos(
             for p_data in w_data.get("panes", []):
                 p_path = p_data.get("path")
                 if p_path:
-                    session_by_path.setdefault(p_path, s_name)
+                    sessions_by_path.setdefault(p_path, [])
+                    if s_name not in sessions_by_path[p_path]:
+                        sessions_by_path[p_path].append(s_name)
                     try:
-                        session_by_path.setdefault(str(Path(p_path).resolve()), s_name)
+                        resolved_p = str(Path(p_path).resolve())
+                        sessions_by_path.setdefault(resolved_p, [])
+                        if s_name not in sessions_by_path[resolved_p]:
+                            sessions_by_path[resolved_p].append(s_name)
                     except OSError:
                         pass
 
@@ -1293,15 +1298,18 @@ def discover_git_repos(
         r_path = repo["path"]
         resolved_path = repo["resolved_path"]
 
-        matched_session = None
+        canonical_session = None
         if r_name in hierarchy:
-            matched_session = r_name
+            canonical_session = r_name
         elif s_name in hierarchy:
-            matched_session = s_name
-        elif r_path in session_by_path:
-            matched_session = session_by_path[r_path]
-        elif resolved_path in session_by_path:
-            matched_session = session_by_path[resolved_path]
+            canonical_session = s_name
+
+        # Non-canonical sessions sharing the repo cwd remain attachable aliases without
+        # hijacking canonical session_name or active status (#388).
+        aliases: list[str] = []
+        for candidate in (*sessions_by_path.get(r_path, ()), *sessions_by_path.get(resolved_path, ())):
+            if candidate != canonical_session and candidate not in aliases:
+                aliases.append(candidate)
 
         short_path = (
             "~" + r_path[len(home_prefix):]
@@ -1311,10 +1319,11 @@ def discover_git_repos(
         items.append(
             {
                 "name": r_name,
-                "session_name": matched_session or s_name,
+                "session_name": canonical_session or s_name,
                 "path": r_path,
                 "short_path": short_path,
-                "active": matched_session is not None,
+                "active": canonical_session is not None,
+                "aliases": aliases,
             }
         )
 
