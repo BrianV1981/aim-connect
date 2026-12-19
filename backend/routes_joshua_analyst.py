@@ -391,7 +391,7 @@ SAFE_MASTER_COLUMNS: tuple[str, ...] = (
 )
 
 SAFE_MASTER_COLUMNS_SET = frozenset(c.lower() for c in SAFE_MASTER_COLUMNS)
-RAW_QUERY_ALLOWED_MASTER_COLUMNS = SAFE_MASTER_COLUMNS_SET | {"muted"}
+RAW_QUERY_ALLOWED_MASTER_COLUMNS = SAFE_MASTER_COLUMNS_SET | {"muted", "in_contract_territory"}
 SAFE_DOSSIER_COLUMNS_SET = frozenset({"date", "markdown_content"})
 RAW_QUERY_ALLOWED_DOSSIER_COLUMNS = SAFE_DOSSIER_COLUMNS_SET | {"emailed"}
 
@@ -1515,17 +1515,21 @@ def execute_safe_joshua_sql(
     master_cols = {c.lower() for c in _get_table_columns(db_path, "master_leads")}
     disallowed_physical_cols = master_cols - SAFE_MASTER_COLUMNS_SET
 
-    # Issue #585: Automatically exclude muted='1' rows (residential, unmatched, commissary & mail-drop hubs)
+    # Issue #585 & #753: Automatically exclude muted='1' and out-of-territory rows
     # on raw SQL queries against master_leads while keeping hoarded rows in SQLite (0 DELETEs).
+    cte_preds: list[str] = []
+    if "muted" in master_cols:
+        cte_preds.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
+    if "in_contract_territory" in master_cols:
+        cte_preds.append("COALESCE(CAST(in_contract_territory AS TEXT), '1') NOT IN ('0', 'false', 'FALSE')")
     if (
         raw_user_query
-        and "muted" in master_cols
+        and cte_preds
         and re.search(r"\bmaster_leads\b", effective_query, re.IGNORECASE)
         and "main.master_leads" not in effective_query.lower()
     ):
         cte_body = (
-            "master_leads AS (SELECT * FROM main.master_leads "
-            "WHERE COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE'))"
+            f"master_leads AS (SELECT * FROM main.master_leads WHERE {' AND '.join(cte_preds)})"
         )
         m_rec = re.match(r"^(\s*WITH\s+RECURSIVE\s+)", effective_query, re.IGNORECASE)
         m_with = re.match(r"^(\s*WITH\s+)", effective_query, re.IGNORECASE)
@@ -3110,6 +3114,8 @@ async def dispatch_joshua_tool(
                             where_parts: list[str] = []
                             if "muted" in raw_cols_lower:
                                 where_parts.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
+                            if "in_contract_territory" in raw_cols_lower:
+                                where_parts.append("COALESCE(CAST(in_contract_territory AS TEXT), '1') NOT IN ('0', 'false', 'FALSE')")
                             if "priority_class" in raw_cols_lower:
                                 where_parts.append("COALESCE(priority_class, '') NOT LIKE 'MUTED%'")
                                 where_parts.append("COALESCE(priority_class, '') NOT LIKE 'ARCHIVED_%'")
@@ -3162,6 +3168,8 @@ async def dispatch_joshua_tool(
         params: list[Any] = []
         if "muted" in existing_cols:
             where.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
+        if "in_contract_territory" in existing_cols:
+            where.append("COALESCE(CAST(in_contract_territory AS TEXT), '1') NOT IN ('0', 'false', 'FALSE')")
         if "priority_class" in existing_cols:
             where.append("COALESCE(priority_class, '') NOT LIKE 'MUTED%'")
             where.append("COALESCE(priority_class, '') NOT LIKE 'ARCHIVED_%'")
