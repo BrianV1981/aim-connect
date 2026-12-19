@@ -5396,9 +5396,24 @@ mark.find-hit-mark.active-hit {
   font-weight: 700;
 }
 
-.chat-gate-opt-label {
+.chat-gate-opt-copy {
   flex: 1 1 auto;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.chat-gate-opt-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.chat-gate-opt-desc {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.35;
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 

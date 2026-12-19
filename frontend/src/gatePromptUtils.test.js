@@ -7,6 +7,108 @@ test('returns null when session is not WAITING', () => {
   assert.equal(resolveGateBannerModel({ status: 'THINKING' }), null);
 });
 
+test('maps OpenCode question wizard to digit choice cards, descriptions, write-in, and tab/dismiss actions', () => {
+  const ocq = resolveGateBannerModel({
+    status: 'WAITING',
+    vessel: 'opencode',
+    gate_info: {
+      kind: 'opencode_question',
+      title: 'OpenCode Question (2 tabs)',
+      confirm_step: false,
+      multi_select: false,
+      write_in_active: false,
+      tabs: ['Integration surface', 'Live sign-in', 'Confirm'],
+      question: 'Can you sign in to Grok Bot on Windows 11 now?',
+      details: [],
+      options: [
+        {
+          key: '1',
+          label: 'Signing in now',
+          description: 'You will sign in and create a test Bot + webhook.',
+          selected: false,
+          checked: false,
+          is_write_in: false,
+        },
+        {
+          key: '2',
+          label: 'Type your own answer',
+          description: '',
+          selected: false,
+          checked: false,
+          is_write_in: true,
+        },
+      ],
+    },
+  });
+  assert.equal(ocq.kind, 'opencode_question');
+  assert.equal(ocq.title, 'OPENCODE QUESTION (2 TABS)');
+  assert.equal(ocq.optionCards.length, 2);
+  assert.equal(ocq.optionCards[0].payload, '1');
+  assert.equal(ocq.optionCards[0].description, 'You will sign in and create a test Bot + webhook.');
+  assert.equal(ocq.optionCards[1].isWriteIn, true);
+  assert.equal(ocq.optionCards[1].payload, '2');
+  assert.equal(ocq.hasWriteIn, true);
+  assert.deepEqual(
+    ocq.actions.map((a) => [a.id, a.payload]),
+    [
+      ['oc-next-tab', '\t'],
+      ['oc-dismiss', '\x1b'],
+    ]
+  );
+
+  const review = resolveGateBannerModel({
+    status: 'WAITING',
+    vessel: 'opencode',
+    gate_info: {
+      kind: 'opencode_question',
+      title: 'Review Answers',
+      confirm_step: true,
+      tabs: ['Checks', 'Confirm'],
+      question: 'Review your answers and submit.',
+      details: ['Checks: Backend pytest'],
+      options: [],
+    },
+  });
+  assert.equal(review.optionCards.length, 0);
+  assert.deepEqual(
+    review.actions.map((a) => [a.id, a.payload]),
+    [
+      ['oc-submit', '\r'],
+      ['oc-prev-tab', '\x1b[Z'],
+      ['oc-dismiss', '\x1b'],
+    ]
+  );
+});
+
+test('maps OpenCode multi-select question to toggle cards + NEXT/CONFIRM (TAB)', () => {
+  const multi = resolveGateBannerModel({
+    status: 'WAITING',
+    vessel: 'opencode',
+    gate_info: {
+      kind: 'opencode_question',
+      title: 'OpenCode Question',
+      confirm_step: false,
+      multi_select: true,
+      tabs: ['Checks', 'Confirm'],
+      question: 'Which checks should run? (select all that apply)',
+      options: [
+        { key: '1', label: 'Backend pytest', description: '', checked: true, is_write_in: false },
+        { key: '2', label: 'Frontend tests', description: '', checked: false, is_write_in: false },
+      ],
+    },
+  });
+  assert.equal(multi.multiSelect, true);
+  assert.equal(multi.optionCards[0].checked, true);
+  assert.equal(multi.optionCards[0].payload, '1');
+  assert.deepEqual(
+    multi.actions.map((a) => [a.id, a.payload]),
+    [
+      ['oc-next-tab', '\t'],
+      ['oc-dismiss', '\x1b'],
+    ]
+  );
+});
+
 test('maps OpenCode permission modal to Enter, Right+Enter, and Esc (never n\\r)', () => {
   const oc = resolveGateBannerModel({
     status: 'WAITING',

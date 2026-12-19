@@ -826,7 +826,12 @@ export default function LiveTranscriptStage({
                           {opt.checked ? '[✓]' : '[ ]'}
                         </span>
                       )}
-                      <span className="chat-gate-opt-label">{opt.label}</span>
+                      <span className="chat-gate-opt-copy">
+                        <span className="chat-gate-opt-label">{opt.label}</span>
+                        {opt.description && (
+                          <span className="chat-gate-opt-desc">{opt.description}</span>
+                        )}
+                      </span>
                     </button>
                   ))}
                 </div>

@@ -98,6 +98,58 @@ export function resolveGateBannerModel(fleetItem) {
     };
   }
 
+  if (kind === 'opencode_question') {
+    const multiSelect = Boolean(gate?.multi_select);
+    const confirmStep = Boolean(gate?.confirm_step);
+    const rawOpts = Array.isArray(gate?.options) ? gate.options : [];
+    const optionCards = rawOpts.slice(0, 9).map((opt) => {
+      const key = String(opt?.key || '');
+      return {
+        id: `oc-opt-${key}`,
+        key,
+        label: String(opt?.label || '').trim(),
+        description: String(opt?.description || '').trim(),
+        // OpenCode binds digit keys 1..9 directly to select/toggle the choice.
+        payload: key,
+        selected: Boolean(opt?.selected),
+        checked: Boolean(opt?.checked),
+        isWriteIn: Boolean(opt?.is_write_in),
+      };
+    });
+    const writeInCard = optionCards.find((c) => c.isWriteIn) || null;
+    const tabs = Array.isArray(gate?.tabs) ? gate.tabs.filter(Boolean) : [];
+    const actions = [];
+    if (confirmStep) {
+      actions.push({ id: 'oc-submit', label: 'SUBMIT (ENTER)', payload: '\r', variant: 'primary' });
+      actions.push({ id: 'oc-prev-tab', label: '← BACK (SHIFT+TAB)', payload: '\x1b[Z', variant: 'secondary' });
+    } else if (multiSelect || tabs.length > 1) {
+      actions.push({
+        id: 'oc-next-tab',
+        label: multiSelect ? 'NEXT / CONFIRM (TAB)' : 'NEXT (TAB)',
+        payload: '\t',
+        variant: 'secondary',
+      });
+    }
+    actions.push({
+      id: 'oc-dismiss',
+      label: gate?.write_in_active ? 'BACK (ESC)' : 'DISMISS (ESC)',
+      payload: '\x1b',
+      variant: 'danger',
+    });
+    return {
+      kind,
+      title: String(gate?.title || 'OPENCODE QUESTION').trim().toUpperCase(),
+      question,
+      details,
+      multiSelect,
+      writeInActive: Boolean(gate?.write_in_active),
+      hasWriteIn: Boolean(writeInCard),
+      writeInKey: writeInCard ? writeInCard.key : '',
+      optionCards,
+      actions,
+    };
+  }
+
   if (kind === 'opencode_permission') {
     return {
       kind,

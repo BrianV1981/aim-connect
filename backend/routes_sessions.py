@@ -44,7 +44,7 @@ THINKING_TEXT_RE = re.compile(
 OPENCODE_BUSY_BAR_RE = re.compile(r"[⬝■]{4,}")
 GROK_BUSY_ROW_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟]\s+\S.*\[stop\]")
 WAITING_TEXT_RE = re.compile(
-    r"(?:\[[yY]/[nN]\]|\(y/n\)|\(yes/no\)|Allow once|Allow always|Permission required|Confirm\s+Cancel|Tell OpenCode what to do differently|Do you want to proceed|Select an option|Enter to select|Approve\?|Proceed\?|↑/↓\s*Navigate|\benter\s+Select\b|\bspace\s+Toggle\b|\besc\s+Skip\b|\btab\s+Amend\b|\benter\s+Submit(?:\s+All)?\s*·\s*esc\b|\bYour answer:)",
+    r"(?:\[[yY]/[nN]\]|\(y/n\)|\(yes/no\)|Allow once|Allow always|Permission required|Confirm\s+Cancel|Tell OpenCode what to do differently|Do you want to proceed|Select an option|Enter to select|Approve\?|Proceed\?|↑/↓\s*Navigate|\benter\s+Select\b|\bspace\s+Toggle\b|\besc\s+Skip\b|\btab\s+Amend\b|\benter\s+Submit(?:\s+All)?\s*·\s*esc\b|\bYour answer:|⇆\s*tab\b|\benter\s+confirm\b|\besc\s+dismiss\b)",
     re.IGNORECASE,
 )
 _AGY_MODAL_PROMPT_RE = re.compile(
@@ -260,6 +260,12 @@ _AGY_GATE_HINT_OR_STATUS_RE = re.compile(
     re.IGNORECASE,
 )
 _AGY_QUESTION_STEP_RE = re.compile(r"^Question\s+(\d+)\s*/\s*(\d+)\s*:\s*(.*)$", re.IGNORECASE)
+_OPENCODE_QUESTION_HINT_RE = re.compile(
+    r"⇆\s*tab\b[^\n]*\benter\s+(?:confirm|submit|save)\b",
+    re.IGNORECASE,
+)
+_OPENCODE_QUESTION_OPTION_RE = re.compile(r"^(?P<key>[1-9])[.)]\s+(?P<label>.+)$")
+_OPENCODE_QUESTION_TAB_SPLIT_RE = re.compile(r"\s{2,}")
 
 
 def _strip_gate_line(raw: str) -> str:
@@ -312,6 +318,157 @@ def _explode_joined_modal_rows(lines: list[str]) -> list[str]:
             out.append(pieces[0])
         out.extend("┃" + piece for piece in pieces[1:])
     return out
+
+
+def _has_active_opencode_question_modal(lines: list[str]) -> bool:
+    """Return True when the bottom of the pane holds an active OpenCode `question` wizard."""
+    if not lines:
+        return False
+    tail = _explode_joined_modal_rows(lines[-32:])
+    return any(_OPENCODE_QUESTION_HINT_RE.search(_strip_gate_line(ln)) for ln in tail)
+
+
+def _split_modal_blocks(rows: list[str]) -> list[list[str]]:
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    for row in rows:
+        cleaned = (row or "").strip()
+        if not cleaned:
+            if current:
+                blocks.append(current)
+                current = []
+            continue
+        current.append(cleaned)
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def _extract_opencode_question_gate(tail: list[str]) -> dict | None:
+    """Parse OpenCode CLI `question` tool TUI into structured `opencode_question` gate_info (#391)."""
+    tail = _explode_joined_modal_rows(tail)
+    hint_idx: int | None = None
+    for i in range(len(tail) - 1, -1, -1):
+        if _OPENCODE_QUESTION_HINT_RE.search(_strip_gate_line(tail[i])):
+            hint_idx = i
+            break
+    if hint_idx is None:
+        return None
+
+    modal_start = hint_idx
+    for i in range(hint_idx - 1, -1, -1):
+        if "┃" in (tail[i] or ""):
+            modal_start = i
+        else:
+            break
+    modal_rows = tail[modal_start:hint_idx]
+    cleaned_rows = [_strip_gate_line(ln) for ln in modal_rows]
+    option_start: int | None = None
+    for i, cleaned in enumerate(cleaned_rows):
+        m_opt = _OPENCODE_QUESTION_OPTION_RE.match(cleaned)
+        if m_opt and m_opt.group("key") == "1":
+            option_start = i
+            break
+
+    pre_blocks = _split_modal_blocks(cleaned_rows[:option_start] if option_start is not None else cleaned_rows)
+    tabs: list[str] = []
+    if (
+        len(pre_blocks) >= 2
+        and len(pre_blocks[0]) == 1
+        and _OPENCODE_QUESTION_TAB_SPLIT_RE.search(pre_blocks[0][0])
+        and not pre_blocks[0][0].rstrip().endswith(("?", "."))
+    ):
+        tabs = [t.strip() for t in _OPENCODE_QUESTION_TAB_SPLIT_RE.split(pre_blocks[0][0]) if t.strip()]
+        question_rows = [ln for block in pre_blocks[1:] for ln in block]
+    else:
+        question_rows = [ln for block in pre_blocks for ln in block]
+    full_question = _join_wrapped_gate_text(question_rows, max_chars=400)
+
+    # Confirm / Review tab (multi-question wizard final step)
+    if option_start is None:
+        if not any(ln.strip().lower() == "review" for ln in cleaned_rows):
+            return None
+        details = [
+            ln.strip()
+            for ln in cleaned_rows
+            if ln.strip() and ln.strip().lower() != "review" and not _OPENCODE_QUESTION_HINT_RE.search(ln)
+        ]
+        if tabs:
+            details = [f"Tabs: {' · '.join(tabs)}"] + details
+        return {
+            "kind": "opencode_question",
+            "title": "Review Answers",
+            "confirm_step": True,
+            "multi_select": False,
+            "write_in_active": False,
+            "tabs": tabs,
+            "question": "Review your answers and submit.",
+            "details": details[:8],
+            "options": [],
+        }
+
+    raw_options: list[dict] = []
+    current_opt: dict | None = None
+    for raw_ln in cleaned_rows[option_start:]:
+        cleaned = raw_ln.strip()
+        if not cleaned or _OPENCODE_QUESTION_HINT_RE.search(cleaned):
+            continue
+        m_opt = _OPENCODE_QUESTION_OPTION_RE.match(cleaned)
+        if m_opt:
+            current_opt = {
+                "key": m_opt.group("key"),
+                "label": m_opt.group("label").strip(),
+                "desc_parts": [],
+                "selected": False,
+                "checked": False,
+                "is_write_in": False,
+            }
+            raw_options.append(current_opt)
+        elif current_opt is not None:
+            current_opt["desc_parts"].append(cleaned)
+
+    if not raw_options:
+        return None
+
+    has_checkbox = False
+    options: list[dict] = []
+    for item in raw_options[:8]:
+        label = item["label"]
+        checked = False
+        if label.startswith("[✓] ") or label.startswith("[x] ") or label.startswith("[X] "):
+            has_checkbox = True
+            checked = True
+            label = label[4:].strip()
+        elif label.startswith("[ ] "):
+            has_checkbox = True
+            label = label[4:].strip()
+        normalized = label.rstrip(".… ").strip().lower()
+        options.append(
+            {
+                "key": item["key"],
+                "label": label,
+                "description": _join_wrapped_gate_text(item["desc_parts"], max_chars=400),
+                "selected": False,
+                "checked": checked,
+                "is_write_in": normalized == "type your own answer",
+            }
+        )
+
+    multi_select = bool(has_checkbox or re.search(r"\(select all that apply\)", full_question, re.IGNORECASE))
+    title = "OpenCode Question"
+    if len([t for t in tabs if t.lower() != "confirm"]) > 1:
+        title = f"OpenCode Question ({len([t for t in tabs if t.lower() != 'confirm'])} tabs)"
+    return {
+        "kind": "opencode_question",
+        "title": title,
+        "confirm_step": False,
+        "multi_select": multi_select,
+        "write_in_active": False,
+        "tabs": tabs,
+        "question": full_question or "Select an answer to continue:",
+        "details": [],
+        "options": options,
+    }
 
 
 def _extract_agy_question_gate(tail: list[str]) -> dict | None:
@@ -538,6 +695,11 @@ def extract_waiting_gate_info(lines: list[str], vessel: str = "") -> dict | None
             "details": details,
             "options": [],
         }
+
+    # 1.4. OpenCode CLI `question` tool wizard (#391)
+    opencode_question = _extract_opencode_question_gate(tail)
+    if opencode_question is not None:
+        return opencode_question
 
     # 1.5. Antigravity CLI `AskQuestionModel` interactive question wizard (#308)
     agy_question = _extract_agy_question_gate(tail)
@@ -868,7 +1030,10 @@ def parse_pane_telemetry(
     has_active_tray_work = any(_is_active_tray_task(ln) for ln in footer_lines)
     busy_tail_text = "\n".join(lines[-8:]) if lines else ""
     waiting_probe_text = footer_text if has_prompt_box else busy_tail_text
-    if WAITING_TEXT_RE.search(waiting_probe_text) or (not has_prompt_box and _has_active_agy_modal(lines)):
+    if (
+        WAITING_TEXT_RE.search(waiting_probe_text)
+        or (not has_prompt_box and (_has_active_agy_modal(lines) or _has_active_opencode_question_modal(lines)))
+    ):
         status = "WAITING"
     elif (
         BRAILLE_SPINNER_RE.search(footer_text)
