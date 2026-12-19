@@ -1965,11 +1965,17 @@ def _archive_sent_email_report(
         "---\n\n"
         f"{md_body}\n"
     )
-    html_doc = (
-        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">"
-        f"<title>{html.escape(subject)}</title></head><body>\n"
-        f"{html_body}\n</body></html>\n"
-    )
+    if html_body.lstrip().lower().startswith("<!doctype html"):
+        html_doc = html_body if html_body.endswith("\n") else html_body + "\n"
+    else:
+        html_doc = (
+            "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">"
+            "<meta name=\"color-scheme\" content=\"light only\">"
+            "<meta name=\"supported-color-schemes\" content=\"light\">"
+            f"<title>{html.escape(subject)}</title></head>"
+            "<body style=\"margin:0;padding:0;background-color:#ffffff;color:#111827;\">\n"
+            f"{html_body}\n</body></html>\n"
+        )
     receipt = {
         "to": to_email,
         "from": from_addr,
@@ -2962,16 +2968,33 @@ def _render_inline_email_html(escaped_line: str) -> str:
         if not re.match(r"^(https?://|mailto:|tel:)", raw_url, flags=re.IGNORECASE):
             return label
         safe_url = html.escape(raw_url, quote=True)
-        return f'<a href="{safe_url}" style="color: #059669; font-weight: 600; text-decoration: underline;">{label}</a>'
+        return f'<a href="{safe_url}" style="color:#047857;font-weight:600;text-decoration:underline;">{label}</a>'
 
     with_links = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", _link_repl, escaped_line)
     return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", with_links)
 
 
 def _markdown_to_email_html(md_text: str) -> str:
+    """Render report Markdown into a full, print-friendly LIGHT HTML email (Issue #741).
+
+    Apple Mail on iCloud applies a dark canvas to HTML emails that omit an explicit
+    background. Every wrapper, heading, paragraph, table and cell therefore carries
+    inline light-mode colors (white background + near-black text), and the document
+    declares ``color-scheme: light`` so Apple Mail does not invert it into dark-on-dark.
+    """
     escaped = html.escape(md_text or "")
     out = [
-        '<div style="font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-serif; color: #111; line-height: 1.55;">'
+        '<!DOCTYPE html>',
+        '<html lang="en">',
+        '<head>',
+        '<meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
+        '<meta name="color-scheme" content="light only">',
+        '<meta name="supported-color-schemes" content="light">',
+        '<title>LeadDeeds Report</title>',
+        '</head>',
+        '<body style="margin:0;padding:0;background-color:#ffffff;color:#111827;">',
+        '<div style="background-color:#ffffff;color:#111827;margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.55;">',
     ]
     in_table = False
     for raw_ln in escaped.splitlines():
@@ -2981,11 +3004,18 @@ def _markdown_to_email_html(md_text: str) -> str:
             if all(re.fullmatch(r"[-:\s]+", c or "-") for c in cells):
                 continue
             if not in_table:
-                out.append('<table style="border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 13px;">')
+                out.append(
+                    '<table role="presentation" cellpadding="0" cellspacing="0" '
+                    'style="border-collapse:collapse;width:100%;margin:12px 0;font-size:13px;'
+                    'background-color:#ffffff;color:#111827;">'
+                )
                 in_table = True
             out.append(
                 "<tr>"
-                + "".join(f'<td style="border: 1px solid #d1d5db; padding: 6px 8px;">{c}</td>' for c in cells)
+                + "".join(
+                    f'<td style="border:1px solid #d1d5db;padding:6px 8px;background-color:#ffffff;color:#111827;">{c}</td>'
+                    for c in cells
+                )
                 + "</tr>"
             )
             continue
@@ -2993,18 +3023,28 @@ def _markdown_to_email_html(md_text: str) -> str:
             out.append("</table>")
             in_table = False
         if s.startswith("### "):
-            out.append(f"<h3>{_render_inline_email_html(s[4:])}</h3>")
+            out.append(
+                f'<h3 style="color:#111827;margin:12px 0 6px 0;">{_render_inline_email_html(s[4:])}</h3>'
+            )
         elif s.startswith("## "):
-            out.append(f"<h2>{_render_inline_email_html(s[3:])}</h2>")
+            out.append(
+                f'<h2 style="color:#111827;margin:14px 0 6px 0;">{_render_inline_email_html(s[3:])}</h2>'
+            )
         elif s.startswith("# "):
-            out.append(f"<h1>{_render_inline_email_html(s[2:])}</h1>")
+            out.append(
+                f'<h1 style="color:#111827;margin:0 0 10px 0;">{_render_inline_email_html(s[2:])}</h1>'
+            )
         elif s.startswith("- "):
-            out.append(f"<li>{_render_inline_email_html(s[2:])}</li>")
+            out.append(
+                f'<li style="color:#111827;margin:4px 0;">{_render_inline_email_html(s[2:])}</li>'
+            )
         elif s:
-            out.append(f"<p style='margin: 4px 0;'>{_render_inline_email_html(s)}</p>")
+            out.append(
+                f'<p style="margin:6px 0;color:#111827;">{_render_inline_email_html(s)}</p>'
+            )
     if in_table:
         out.append("</table>")
-    out.append("</div>")
+    out.extend(['</div>', '</body>', '</html>'])
     return "\n".join(out)
 
 
