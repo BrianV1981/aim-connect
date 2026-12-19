@@ -3804,7 +3804,7 @@ function App() {
                       type="button"
                       className="subbar-util-btn"
                       style={{ height: '32px', padding: '0 12px' }}
-                      onClick={() => openSpawnModal('repo')}
+                      onClick={openRepoLauncher}
                     >
                       <Icon name="plus" size={13} />
                       <span>+ NEW SESSION</span>
