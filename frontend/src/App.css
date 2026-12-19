@@ -5327,7 +5327,10 @@ mark.find-hit-mark.active-hit {
 
 .chat-gate-banner.has-option-cards {
   flex-direction: column;
+  flex-wrap: nowrap;
   align-items: stretch;
+  max-height: min(88vh, 760px);
+  overflow-y: auto;
 }
 
 .chat-gate-banner.has-option-cards .chat-gate-content {

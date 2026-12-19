@@ -31,6 +31,22 @@ test('maps OpenCode question wizard to digit choice cards, descriptions, write-i
         },
         {
           key: '2',
+          label: 'Build + mock test first',
+          description: 'Implement and cover with TDD + local mock tests.',
+          selected: false,
+          checked: false,
+          is_write_in: false,
+        },
+        {
+          key: '3',
+          label: 'Install only for now',
+          description: 'Stop after installation.',
+          selected: false,
+          checked: false,
+          is_write_in: false,
+        },
+        {
+          key: '4',
           label: 'Type your own answer',
           description: '',
           selected: false,
@@ -42,11 +58,20 @@ test('maps OpenCode question wizard to digit choice cards, descriptions, write-i
   });
   assert.equal(ocq.kind, 'opencode_question');
   assert.equal(ocq.title, 'OPENCODE QUESTION (2 TABS)');
-  assert.equal(ocq.optionCards.length, 2);
+  assert.equal(ocq.optionCards.length, 4);
+  assert.deepEqual(
+    ocq.optionCards.map((o) => [o.key, o.label]),
+    [
+      ['1', 'Signing in now'],
+      ['2', 'Build + mock test first'],
+      ['3', 'Install only for now'],
+      ['4', 'Type your own answer'],
+    ]
+  );
   assert.equal(ocq.optionCards[0].payload, '1');
   assert.equal(ocq.optionCards[0].description, 'You will sign in and create a test Bot + webhook.');
-  assert.equal(ocq.optionCards[1].isWriteIn, true);
-  assert.equal(ocq.optionCards[1].payload, '2');
+  assert.equal(ocq.optionCards[3].isWriteIn, true);
+  assert.equal(ocq.optionCards[3].payload, '4');
   assert.equal(ocq.hasWriteIn, true);
   assert.deepEqual(
     ocq.actions.map((a) => [a.id, a.payload]),
