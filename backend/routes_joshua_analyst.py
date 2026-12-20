@@ -3278,8 +3278,13 @@ async def dispatch_joshua_tool(
             if "signal_modules" in existing_cols:
                 ucc_only_preds.append("LOWER(TRIM(COALESCE(signal_modules, ''))) = 'ucc'")
             if "priority_class" in existing_cols:
+                sm_empty = (
+                    "COALESCE(TRIM(signal_modules), '') = '' AND "
+                    if "signal_modules" in existing_cols
+                    else ""
+                )
                 ucc_only_preds.append(
-                    "(COALESCE(TRIM(signal_modules), '') = '' AND UPPER(COALESCE(priority_class, '')) LIKE '%UCC%' "
+                    f"({sm_empty}UPPER(COALESCE(priority_class, '')) LIKE '%UCC%' "
                     "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%DBPR%' "
                     "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%ABT%' "
                     "AND UPPER(COALESCE(priority_class, '')) NOT LIKE '%PERMIT%' "
