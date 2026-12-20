@@ -125,3 +125,49 @@ export function reconcileUnreadSessions(
   }
   return merged;
 }
+
+
+export function deriveFleetTaskChip(item, isRawTmux, effectiveTier, isCompacted, histCount) {
+  if (isRawTmux) {
+    const wCnt = item.window_count || 1;
+    const pCnt = item.pane_count || 1;
+    return {
+      kind: 'server',
+      label: wCnt > 1 ? `${wCnt}W · ${pCnt}P DAEMONS` : `${pCnt}P DAEMON`,
+    };
+  }
+  if (item.browser_waiting_for_human) {
+    return { kind: 'gate', label: 'BROWSER 2FA / LOGIN' };
+  }
+  if (item.status === 'WAITING') {
+    return { kind: 'gate', label: 'GATE HOLD [y/n]' };
+  }
+  if (item.status === 'THINKING') {
+    return item.has_browser_lease
+      ? { kind: 'mapping', label: 'ACTIVE · WEB' }
+      : { kind: 'typing', label: 'THINKING' };
+  }
+  if (isCompacted) {
+    return { kind: 'gate', label: 'HANDOFF NOW' };
+  }
+  if (effectiveTier === 'critical') {
+    return { kind: 'gate', label: item.vessel === 'agy' ? '512K SOON' : '30% LIMIT' };
+  }
+  const bgTasks = Array.isArray(item.background_tasks) ? item.background_tasks : [];
+  const bgCount = Number(item.background_task_count || bgTasks.length || 0);
+  if (bgCount > 0) {
+    const summary = bgTasks
+      .map((t) => (t?.started_at ? `[${t.started_at}] ${t.label}` : t?.label))
+      .filter(Boolean)
+      .join(' · ');
+    return {
+      kind: 'cli',
+      label: bgCount === 1 ? '1 BG TASK' : `${bgCount} BG TASKS`,
+      title: summary || 'Background task running',
+    };
+  }
+  if (!item.has_browser_lease) {
+    return { kind: 'cli', label: histCount > 0 ? `CLI · ${histCount} SESS` : 'CLI · NO WEB' };
+  }
+  return { kind: 'idle', label: histCount > 0 ? `IDLE · ${histCount} SESS` : 'LEASE HELD' };
+}

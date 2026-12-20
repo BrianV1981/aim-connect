@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
-import { resolveThinkingActivityModel } from './thinkingActivityUtils.js';
+import { deriveFleetTaskChip } from './fleetFilterUtils.js';
+import { resolveBackgroundTasksModel, resolveThinkingActivityModel } from './thinkingActivityUtils.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 test('resolveThinkingActivityModel returns null when session is not THINKING or lacks activity', () => {
   assert.equal(resolveThinkingActivityModel(null), null);
@@ -50,4 +56,58 @@ test('resolveThinkingActivityModel normalizes tool_call, step_progress, elapsed,
     ['✓', '●', '○', '✗', '⊘']
   );
   assert.equal(model.signature.includes('2/5 steps'), true);
+});
+
+
+test('resolveBackgroundTasksModel and deriveFleetTaskChip separate background tasks from THINKING (#393)', () => {
+  assert.equal(resolveBackgroundTasksModel(null), null);
+  assert.equal(
+    resolveBackgroundTasksModel({
+      status: 'THINKING',
+      background_tasks: [{ started_at: '21:50:06', label: 'Batch-generate 14 scenes' }],
+    }),
+    null
+  );
+
+  const bgModel = resolveBackgroundTasksModel({
+    status: 'IDLE',
+    background_tasks: [{ started_at: '21:50:06', label: 'Batch-generate 14 scenes' }],
+  });
+  assert.deepEqual(bgModel, {
+    count: 1,
+    tasks: [{ startedAt: '21:50:06', label: 'Batch-generate 14 scenes' }],
+    signature: '21:50:06:Batch-generate 14 scenes',
+  });
+
+  const idleBgChip = deriveFleetTaskChip(
+    {
+      status: 'IDLE',
+      background_task_count: 1,
+      background_tasks: [{ started_at: '21:50:06', label: 'Batch-generate 14 scenes' }],
+    },
+    false,
+    'normal',
+    false,
+    4
+  );
+  assert.equal(idleBgChip.kind, 'cli');
+  assert.equal(idleBgChip.label, '1 BG TASK');
+  assert.match(idleBgChip.title, /Batch-generate 14 scenes/);
+
+  const thinkingChip = deriveFleetTaskChip(
+    {
+      status: 'THINKING',
+      background_task_count: 1,
+      background_tasks: [{ started_at: '21:50:06', label: 'Batch-generate 14 scenes' }],
+    },
+    false,
+    'normal',
+    false,
+    4
+  );
+  assert.equal(thinkingChip.kind, 'typing');
+  assert.equal(thinkingChip.label, 'THINKING');
+
+  const stageJsx = fs.readFileSync(path.join(__dirname, 'components', 'LiveTranscriptStage.jsx'), 'utf8');
+  assert.match(stageJsx, /resolveBackgroundTasksModel/);
 });

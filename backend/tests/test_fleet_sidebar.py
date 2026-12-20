@@ -953,7 +953,7 @@ def test_background_subagent_and_task_tray_keep_thinking_without_chime_oscillati
     assert res_sub_b["status"] == "THINKING"
     assert res_sub_b["turn_digest"] == res_sub_a["turn_digest"]
 
-    # 2. Active non-cron background command in tray -> THINKING
+    # 2. Active non-cron background command in tray -> IDLE (not THINKING) with background_task_count == 1 (#393)
     bg_task_pane = (
         f"{base_scrollback}"
         f"{border}\n"
@@ -967,7 +967,8 @@ def test_background_subagent_and_task_tray_keep_thinking_without_chime_oscillati
     res_bg = routes_sessions.parse_pane_telemetry(
         bg_task_pane, command="agy.real", session_name="aim-ld"
     )
-    assert res_bg["status"] == "THINKING"
+    assert res_bg["status"] == "IDLE"
+    assert res_bg["background_task_count"] == 1
 
     # 3. Foreground Braille spinner above prompt box with tray pushing it past lines[-4:] -> THINKING & stable digest
     spinner_above_tray_pane = (

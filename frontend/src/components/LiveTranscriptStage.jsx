@@ -14,7 +14,7 @@ import {
   shouldShowFreshSessionReset,
 } from '../slashCommandUtils';
 import { resolveGateBannerModel } from '../gatePromptUtils';
-import { resolveThinkingActivityModel } from '../thinkingActivityUtils';
+import { resolveBackgroundTasksModel, resolveThinkingActivityModel } from '../thinkingActivityUtils';
 
 const VESSEL_ENGINE_LABELS = {
   AGY: 'AGY',
@@ -285,6 +285,8 @@ export default function LiveTranscriptStage({
   // Anchor on session open, user submit, or toggling Auto-Scroll ON; follow streaming tools/replies while pinned.
   const thinkingHud = resolveThinkingActivityModel(fleetItem);
   const thinkingHudSig = thinkingHud?.signature || '';
+  const bgTasksModel = resolveBackgroundTasksModel(fleetItem);
+  const bgTasksSig = bgTasksModel?.signature || '';
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -299,7 +301,8 @@ export default function LiveTranscriptStage({
       optimisticCount: optimisticMessages.length,
       fleetStatus: fleetItem?.status || '',
     });
-    const sig = thinkingHudSig ? `${baseSig}::${thinkingHudSig}` : baseSig;
+    const sigParts = [baseSig, thinkingHudSig, bgTasksSig].filter(Boolean);
+    const sig = sigParts.join('::');
     const optimisticAdded = optimisticMessages.length > prevOptimisticLenRef.current;
     prevOptimisticLenRef.current = optimisticMessages.length;
 
@@ -348,6 +351,7 @@ export default function LiveTranscriptStage({
     optimisticMessages.length,
     fleetItem?.status,
     thinkingHudSig,
+    bgTasksSig,
     scrollToBottomInstant,
   ]);
 
@@ -742,6 +746,50 @@ export default function LiveTranscriptStage({
                 <span>{activeSession} is executing tools / reasoning...</span>
               </div>
             )
+          )}
+
+          {bgTasksModel && (
+            <div
+              data-testid="bg-tasks-strip"
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '5px',
+                padding: '8px 11px',
+                borderRadius: '10px',
+                border: '1px solid rgba(148, 163, 184, 0.24)',
+                background: 'rgba(15, 23, 42, 0.55)',
+                fontFamily: 'var(--font-mono)',
+                fontSize: '11px',
+                lineHeight: 1.4,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '7px', color: 'var(--text-secondary)', fontWeight: 600 }}>
+                <span
+                  style={{
+                    width: '7px',
+                    height: '7px',
+                    borderRadius: '999px',
+                    background: 'var(--accent, #00ffa3)',
+                    flexShrink: 0,
+                  }}
+                />
+                <span>
+                  {bgTasksModel.count === 1 ? 'BACKGROUND TASK RUNNING' : `${bgTasksModel.count} BACKGROUND TASKS RUNNING`}
+                </span>
+              </div>
+              {bgTasksModel.tasks.map((task, tIdx) => (
+                <div
+                  key={`${tIdx}-${task.startedAt}-${task.label}`}
+                  style={{ display: 'flex', alignItems: 'baseline', gap: '7px', color: 'var(--text-muted)', overflowWrap: 'anywhere' }}
+                >
+                  {task.startedAt && (
+                    <span style={{ color: 'var(--accent, #00ffa3)', flexShrink: 0 }}>[{task.startedAt}]</span>
+                  )}
+                  <span style={{ color: 'var(--text-primary)' }}>{task.label}</span>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       </div>

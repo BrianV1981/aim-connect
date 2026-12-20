@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { getAgentColor } from '../agentColors';
 import {
   computeFleetFilterCounts,
+  deriveFleetTaskChip,
   filterFleetItems,
   isRawTmuxItem,
 } from '../fleetFilterUtils';
@@ -37,38 +38,6 @@ const VESSEL_LABELS = {
 
 const SESSION_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 const PROTECTED_RENAME_SESSIONS = new Set(['aim-connect-workspace']);
-
-function deriveTaskChip(item, isRawTmux, effectiveTier, isCompacted, histCount) {
-  if (isRawTmux) {
-    const wCnt = item.window_count || 1;
-    const pCnt = item.pane_count || 1;
-    return {
-      kind: 'server',
-      label: wCnt > 1 ? `${wCnt}W · ${pCnt}P DAEMONS` : `${pCnt}P DAEMON`,
-    };
-  }
-  if (item.browser_waiting_for_human) {
-    return { kind: 'gate', label: 'BROWSER 2FA / LOGIN' };
-  }
-  if (item.status === 'WAITING') {
-    return { kind: 'gate', label: 'GATE HOLD [y/n]' };
-  }
-  if (item.status === 'THINKING') {
-    return item.has_browser_lease
-      ? { kind: 'mapping', label: 'ACTIVE · WEB' }
-      : { kind: 'typing', label: 'THINKING' };
-  }
-  if (isCompacted) {
-    return { kind: 'gate', label: 'HANDOFF NOW' };
-  }
-  if (effectiveTier === 'critical') {
-    return { kind: 'gate', label: item.vessel === 'agy' ? '512K SOON' : '30% LIMIT' };
-  }
-  if (!item.has_browser_lease) {
-    return { kind: 'cli', label: histCount > 0 ? `CLI · ${histCount} SESS` : 'CLI · NO WEB' };
-  }
-  return { kind: 'idle', label: histCount > 0 ? `IDLE · ${histCount} SESS` : 'LEASE HELD' };
-}
 
 export default function FleetSidebar({
   isOpen,
@@ -456,7 +425,7 @@ export default function FleetSidebar({
             const wikiKey = `${item.session_name}:wiki`;
             const handoffKey = `${item.session_name}:handoff`;
             const histCnt = Number(historyCounts[item.session_name] || 0);
-            const taskChip = deriveTaskChip(item, isRawTmux, effectiveTier, isCompacted, histCnt);
+            const taskChip = deriveFleetTaskChip(item, isRawTmux, effectiveTier, isCompacted, histCnt);
             const branchDisplay =
               item.branch ||
               (isRawTmux
@@ -650,7 +619,7 @@ export default function FleetSidebar({
                     <Icon name="gitBranch" size={11} /> {branchDisplay}
                     {item.pane_count > 1 && !isRawTmux ? ` · ${item.pane_count}p` : ''}
                   </span>
-                  <span className={`task-mode-chip ${taskChip.kind}`}>{taskChip.label}</span>
+                  <span className={`task-mode-chip ${taskChip.kind}`} title={taskChip.title}>{taskChip.label}</span>
                 </div>
 
                 {isRawTmux ? (

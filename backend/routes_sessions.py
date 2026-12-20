@@ -72,7 +72,7 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 HORIZONTAL_BORDER_RE = re.compile(r"^[─━═]{20,}$")
 ACTIVE_SUBAGENT_STATUS_RE = re.compile(r"\b[1-9]\d*\s+subagent\(s\)", re.IGNORECASE)
 ACTIVE_SUBAGENT_TRAY_RE = re.compile(r"^●\s*Agent\((?!.*\(ctrl\+o to expand\))", re.IGNORECASE)
-TRAY_TIMESTAMP_PREFIX_RE = re.compile(r"^●\s*(?:\[\d{2}:\d{2}(?::\d{2})?\]\s*)?")
+TRAY_TIMESTAMP_PREFIX_RE = re.compile(r"^●\s*(?:\[(?P<ts>\d{2}:\d{2}(?::\d{2})?)\]\s*)?")
 
 
 def _parse_token_number(num_str: str, suffix: str = "") -> int:
@@ -234,19 +234,31 @@ def _split_pane_prompt_regions(lines: list[str]) -> tuple[list[str], str, list[s
     return lines, "", lines[-4:], False
 
 
+def _parse_background_tray_task(line: str) -> dict | None:
+    """Parse a non-cron/non-daemon background tray task (`● [HH:MM:SS] <label> running`) (#393)."""
+    stripped = (line or "").strip()
+    if not stripped.startswith("●") or ACTIVE_SUBAGENT_TRAY_RE.search(stripped):
+        return None
+    if not stripped.lower().endswith(" running"):
+        return None
+    m_prefix = TRAY_TIMESTAMP_PREFIX_RE.match(stripped)
+    started_at = (m_prefix.group("ts") or "") if m_prefix else ""
+    without_prefix = stripped[m_prefix.end() :] if m_prefix else stripped[1:]
+    label = re.sub(r"\s+running$", "", without_prefix.strip(), flags=re.IGNORECASE).strip()
+    if not label:
+        return None
+    low = label.lower()
+    if low.startswith(("cron ", "cron(", "daemon ", "daemon(")):
+        return None
+    return {"started_at": started_at, "label": label[:160]}
+
+
 def _is_active_tray_task(line: str) -> bool:
     """Return True for active subagent or non-cron/non-daemon tray tasks (`● [HH:MM:SS] <task> running`)."""
     stripped = (line or "").strip()
-    if not stripped.startswith("●"):
-        return False
     if ACTIVE_SUBAGENT_TRAY_RE.search(stripped):
         return True
-    if not stripped.lower().endswith(" running"):
-        return False
-    body = TRAY_TIMESTAMP_PREFIX_RE.sub("", stripped).strip().lower()
-    if body.startswith(("cron ", "cron(", "daemon ", "daemon(")):
-        return False
-    return True
+    return _parse_background_tray_task(stripped) is not None
 
 
 _GATE_BORDER_STRIP = "─━│┃╭╮╯╰┌┐┘└├┤┬┴┼═║╔╗╚╝╠╣╦╩╬ "
@@ -1023,11 +1035,16 @@ def parse_pane_telemetry(
     else:
         vessel = "shell"
 
-    # 2. Detect status (WAITING / THINKING / ERROR / IDLE) across footer, subagents, & active tray tasks (#220, #231, #308, #377)
+    # 2. Detect status (WAITING / THINKING / ERROR / IDLE) across footer & active subagents (#220, #231, #308, #377, #393)
     scrollback_lines, above_prompt_line, footer_lines, has_prompt_box = _split_pane_prompt_regions(lines)
     raw_thinking_hud = extract_thinking_activity(clean_text)
     footer_text = "\n".join(footer_lines) if footer_lines else ""
-    has_active_tray_work = any(_is_active_tray_task(ln) for ln in footer_lines)
+    has_active_subagent_tray = any(ACTIVE_SUBAGENT_TRAY_RE.search(ln.strip()) for ln in footer_lines)
+    bg_tasks: list[dict] = []
+    for ln in footer_lines:
+        parsed_task = _parse_background_tray_task(ln)
+        if parsed_task and parsed_task not in bg_tasks:
+            bg_tasks.append(parsed_task)
     busy_tail_text = "\n".join(lines[-8:]) if lines else ""
     waiting_probe_text = footer_text if has_prompt_box else busy_tail_text
     if (
@@ -1043,7 +1060,7 @@ def parse_pane_telemetry(
         or OPENCODE_BUSY_BAR_RE.search(footer_text)
         or GROK_BUSY_ROW_RE.search(busy_tail_text)
         or ACTIVE_SUBAGENT_STATUS_RE.search(footer_text)
-        or has_active_tray_work
+        or has_active_subagent_tray
     ):
         status = "THINKING"
     elif ERROR_TEXT_RE.search(tail_text):
@@ -1132,6 +1149,8 @@ def parse_pane_telemetry(
         "preview": preview,
         "gate_info": gate_info,
         "thinking_activity": thinking_activity,
+        "background_tasks": bg_tasks,
+        "background_task_count": len(bg_tasks),
         "spoken_summary": spoken_summary,
         "turn_digest": turn_digest,
     }
@@ -1720,6 +1739,8 @@ def collect_fleet_telemetry(
                 "tier": "normal",
                 "preview": browser_human_hold["reason"] if browser_human_hold else "",
                 "thinking_activity": None,
+                "background_tasks": [],
+                "background_task_count": 0,
                 "spoken_summary": "",
                 "turn_digest": "",
                 "has_browser_lease": bool(leased_tid or browser_human_hold),
@@ -1765,6 +1786,11 @@ def collect_fleet_telemetry(
             if agg_status == "THINKING"
             else None
         )
+        sess_bg_tasks: list[dict] = []
+        for p in sess_panes:
+            for t in p.get("background_tasks") or []:
+                if t not in sess_bg_tasks:
+                    sess_bg_tasks.append(t)
         effective_preview = (
             browser_human_hold["reason"]
             if browser_human_hold
@@ -1792,6 +1818,8 @@ def collect_fleet_telemetry(
             "preview": effective_preview,
             "gate_info": active_gate_info,
             "thinking_activity": active_thinking_activity,
+            "background_tasks": sess_bg_tasks,
+            "background_task_count": len(sess_bg_tasks),
             "spoken_summary": primary.get("spoken_summary", ""),
             "turn_digest": primary.get("turn_digest", ""),
             "has_browser_lease": bool(leased_tid or browser_human_hold),

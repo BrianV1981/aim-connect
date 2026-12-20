@@ -53,3 +53,28 @@ export function resolveThinkingActivityModel(fleetItem) {
     signature,
   };
 }
+
+
+export function resolveBackgroundTasksModel(fleetItem) {
+  if (!fleetItem || fleetItem.status === 'THINKING') return null;
+  const rawList = Array.isArray(fleetItem.background_tasks) ? fleetItem.background_tasks : [];
+  const tasks = rawList
+    .map((task) => {
+      if (!task || typeof task !== 'object') return null;
+      const label = String(task.label || '').trim();
+      if (!label) return null;
+      return {
+        startedAt: String(task.started_at || '').trim(),
+        label,
+      };
+    })
+    .filter(Boolean);
+
+  if (tasks.length === 0) return null;
+  const signature = tasks.map((t) => `${t.startedAt}:${t.label}`).join('|');
+  return {
+    count: tasks.length,
+    tasks,
+    signature,
+  };
+}
