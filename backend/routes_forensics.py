@@ -30,7 +30,8 @@ from opencode_skills import (
     sync_opencode_command_wrappers,
 )
 from routes_files import _find_repo_roots, _resolve_session_cwd, secure_path
-from harness_registry import HARNESS_ID_BY_ALIAS, VESSEL_BADGE_BY_ID
+from harness_registry import HARNESS_ID_BY_ALIAS, VESSEL_BADGE_BY_ID, claude_project_slug
+import pane_sessions
 from routes_sessions import (
     ANSI_ESCAPE_RE,
     SESSION_WORKSPACE_ALIASES,
@@ -2196,30 +2197,162 @@ def _detect_active_session_pane_hint(session_name: str) -> tuple[str | None, str
     return None, chosen_cwd
 
 
+def _detect_active_pane_session_id(
+    session_name: str,
+    expected_vessel: str | None = None,
+    expected_cwd: str = "",
+) -> str | None:
+    """Resolve the exact live conversation/session ID running inside the active tmux pane (#396)."""
+    try:
+        res = subprocess.run(
+            ["tmux", "list-panes", "-t", session_name, "-F", "#{pane_active}\t#{pane_current_path}\t#{pane_pid}"],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        return None
+    if res.returncode != 0:
+        return None
+
+    chosen_cwd = ""
+    chosen_pid: int | None = None
+    for ln in res.stdout.splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 3:
+            continue
+        is_act, cwd_raw, pid_raw = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if pid_raw.isdigit() and (is_act == "1" or chosen_pid is None):
+            chosen_cwd = _normalize_workspace_root(cwd_raw) if cwd_raw else ""
+            chosen_pid = int(pid_raw)
+            if is_act == "1":
+                break
+
+    if not chosen_pid:
+        return None
+    if expected_cwd and chosen_cwd != expected_cwd:
+        return None
+
+    harness, sid, _ = pane_sessions.resolve_live_pane_session_id(chosen_pid)
+    if not sid:
+        return None
+    if expected_vessel and harness:
+        pane_vessel = VESSEL_BADGE_BY_ID.get(harness)
+        if pane_vessel and pane_vessel != expected_vessel:
+            return None
+    return sid
+
+
+def _direct_transcript_source_for_session_id(
+    vessel_or_harness: str | None,
+    session_id: str,
+    active_cwd: str = "",
+) -> str | None:
+    """Locate a transcript source directly by exact conversation/session ID when absent from summary index (#396)."""
+    sid = (session_id or "").strip()
+    if not sid or "/" in sid or "\\" in sid or ".." in sid:
+        return None
+
+    vh = (vessel_or_harness or "").strip().lower()
+    harness = HARNESS_ID_BY_ALIAS.get(vh, vh)
+
+    if harness in ("", "agy"):
+        agy_base = os.environ.get(
+            "AIM_AGY_APP_DATA_DIR",
+            os.path.join(HOME_DIR, ".gemini", "antigravity-cli"),
+        ).strip()
+        cand = os.path.join(agy_base, "brain", sid, ".system_generated", "logs", "transcript.jsonl")
+        if _has_transcript_source(cand):
+            return cand
+
+    if harness in ("", "claude"):
+        claude_base = os.environ.get("AIM_CLAUDE_HOME", os.path.join(HOME_DIR, ".claude")).strip()
+        if claude_base and os.path.isdir(claude_base):
+            if active_cwd:
+                slug_cand = os.path.join(claude_base, "projects", claude_project_slug(active_cwd), f"{sid}.jsonl")
+                if os.path.isfile(slug_cand):
+                    return slug_cand
+            matches = [
+                p for p in glob.glob(os.path.join(claude_base, "projects", "*", f"{sid}.jsonl")) if os.path.isfile(p)
+            ]
+            if matches:
+                return matches[0]
+
+    if harness in ("", "grok"):
+        grok_base = os.environ.get("AIM_GROK_HOME", os.path.join(HOME_DIR, ".grok")).strip()
+        if grok_base and os.path.isdir(grok_base):
+            matches = [
+                p
+                for p in glob.glob(os.path.join(grok_base, "sessions", "*", sid, "chat_history.jsonl"))
+                if os.path.isfile(p)
+            ]
+            if matches:
+                return matches[0]
+
+    if harness in ("", "opencode"):
+        oc_base = os.environ.get(
+            "AIM_OPENCODE_DATA_DIR",
+            os.path.join(HOME_DIR, ".local", "share", "opencode"),
+        ).strip()
+        db_path = os.path.join(oc_base, "opencode.db")
+        if os.path.isfile(db_path):
+            return f"{OPENCODE_URI_PREFIX}{db_path}#{sid}"
+
+    return None
+
+
 @router.get("/api/sessions/{session_name}/live-turns", dependencies=[Depends(verify_token), Depends(require_admin)])
 def get_session_live_turns(session_name: str, limit: int = Query(24)):
-    """Return structured live Operator + J.O.S.H.U.A. chat turns for the active session (#260, #301)."""
+    """Return structured live Operator + J.O.S.H.U.A. chat turns for the active session (#260, #301, #396)."""
     if not SESSION_NAME_RE.match(session_name):
         raise HTTPException(status_code=400, detail="Invalid session name.")
 
     clamped_limit = max(1, min(80, int(limit)))
     all_records = _collect_project_history_records()
     preferred_vessel, active_cwd = _detect_active_session_pane_hint(session_name)
-
-    session_candidates = [
-        r
-        for r in all_records
-        if r["session"] == session_name
-        or (active_cwd and r.get("workspace_root") and r.get("workspace_root") == active_cwd)
-    ]
+    active_pane_sid = _detect_active_pane_session_id(
+        session_name,
+        expected_vessel=preferred_vessel,
+        expected_cwd=active_cwd,
+    )
 
     matched_rec = None
-    if preferred_vessel:
-        matched_rec = next((r for r in session_candidates if r["vessel"] == preferred_vessel), None)
-    if matched_rec is None:
-        matched_rec = session_candidates[0] if session_candidates else None
+    direct_source = ""
+    if active_pane_sid:
+        matched_rec = next(
+            (
+                r
+                for r in all_records
+                if r.get("id") == active_pane_sid
+                and (not preferred_vessel or r.get("vessel") == preferred_vessel)
+            ),
+            None,
+        )
+        if matched_rec is None:
+            matched_rec = next((r for r in all_records if r.get("id") == active_pane_sid), None)
+        if matched_rec is None:
+            direct_source = (
+                _direct_transcript_source_for_session_id(
+                    preferred_vessel,
+                    active_pane_sid,
+                    active_cwd=active_cwd,
+                )
+                or ""
+            )
 
-    log_path = matched_rec["log_path"] if matched_rec else ""
+    if matched_rec is None and not direct_source and not active_pane_sid:
+        session_candidates = [
+            r
+            for r in all_records
+            if r["session"] == session_name
+            or (active_cwd and r.get("workspace_root") and r.get("workspace_root") == active_cwd)
+        ]
+
+        if preferred_vessel:
+            matched_rec = next((r for r in session_candidates if r["vessel"] == preferred_vessel), None)
+        if matched_rec is None:
+            matched_rec = session_candidates[0] if session_candidates else None
+
+    log_path = direct_source or (matched_rec["log_path"] if matched_rec else "")
     vessel = matched_rec["vessel"] if matched_rec else (preferred_vessel or "AGY")
 
     if not log_path and session_name.startswith("agent-") and os.path.isdir(AGENT_WORKSPACES_DIR):
@@ -2342,12 +2475,15 @@ def get_session_live_turns(session_name: str, limit: int = Query(24)):
 
     # Fallback to live tmux scrollback only when no structured transcript source exists (#260, #261, #303)
     if not paired and not _has_transcript_source(log_path):
-        cap = subprocess.run(
-            ["tmux", "capture-pane", "-t", session_name, "-S", "-400", "-p"],
-            capture_output=True,
-            text=True,
-        )
-        if cap.returncode == 0 and cap.stdout.strip():
+        try:
+            cap = subprocess.run(
+                ["tmux", "capture-pane", "-t", session_name, "-S", "-400", "-p"],
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError:
+            cap = None
+        if cap is not None and cap.returncode == 0 and cap.stdout.strip():
             source_label = f"tmux:{session_name}"
             blocks = parse_scrollback_tool_blocks(cap.stdout)
             spoken_fb = extract_spoken_summary(cap.stdout, fallback=False)

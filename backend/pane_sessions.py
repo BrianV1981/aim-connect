@@ -286,13 +286,34 @@ def store_candidates(harness: str, cwd: str, home: str | None = None) -> list[st
 
 
 def _agent_process(pane_pid: int) -> tuple[str | None, list[tuple[int, list[str]]]]:
-    """Return (harness, agent-subtree processes) for the first agent found under the pane shell."""
+    """Return (harness, agent-subtree processes) for the pane process itself or its descendants."""
+    if pane_pid <= 0:
+        return None, []
+    root_argv = _read_argv(pane_pid)
     tree = process_tree(pane_pid)
-    for idx, (_, argv) in enumerate(tree):
+    candidates = [(pane_pid, root_argv), *tree] if root_argv else tree
+    for idx, (_, argv) in enumerate(candidates):
         harness = detect_harness(argv)
         if harness:
-            return harness, tree[idx:]
+            return harness, candidates[idx:]
     return None, []
+
+
+def resolve_live_pane_session_id(pane_pid: int) -> tuple[str | None, str | None, str]:
+    """Return (harness, session_id, source) for a live tmux pane via open FDs or explicit argv (#396)."""
+    harness, procs = _agent_process(int(pane_pid or 0))
+    if harness is None:
+        return None, None, "none"
+    for pid, _ in procs:
+        sid = session_id_from_open_files(harness, open_files(pid))
+        if sid:
+            return harness, sid, "open-file"
+    for _, argv in procs:
+        if detect_harness(argv) == harness:
+            sid = explicit_session_id(harness, argv)
+            if sid:
+                return harness, sid, "argv"
+    return harness, None, "none"
 
 
 def capture_pane_sessions(panes: list[dict], home: str | None = None) -> dict:

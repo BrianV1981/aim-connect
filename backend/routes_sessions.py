@@ -1328,6 +1328,21 @@ def _read_claude_latest_tokens(cwd_path: str) -> int:
         return 0
 
 
+def _read_agy_pane_telemetry_by_cid(conversation_id: str, app_data_dir: str = "") -> tuple[int, int]:
+    """Read ground-truth AGY tokens & compactions for an exact conversation UUID (#396)."""
+    cid = (conversation_id or "").strip()
+    if not cid or "/" in cid or "\\" in cid or ".." in cid:
+        return 0, 0
+    base_dir = app_data_dir or os.environ.get(
+        "AIM_AGY_APP_DATA_DIR",
+        os.path.join(HOME_DIR, ".gemini", "antigravity-cli"),
+    )
+    transcript_path = os.path.join(
+        base_dir, "brain", cid, ".system_generated", "logs", "transcript.jsonl"
+    )
+    return _read_transcript_telemetry(transcript_path)
+
+
 def _read_transcript_tail_tokens(transcript_path: str, tail_bytes: int = 131072) -> int:
     """Read last 128KB of AGY transcript.jsonl and return input_tokens + cache_read_tokens (#218, #225)."""
     total_in, _ = _read_transcript_telemetry(transcript_path, tail_bytes=tail_bytes)
@@ -1672,16 +1687,24 @@ def collect_fleet_telemetry(
         brain_total_in = int(agy_brain_tokens.get(matched_key, 0)) if matched_key else 0
         compaction_count = int(agy_brain_compactions.get(matched_key, 0)) if matched_key else 0
 
+        pane_pid_int = int(pid_str) if pid_str.isdigit() else None
         if telemetry["vessel"] == "agy":
-            telemetry["compaction_count"] = compaction_count
-            if brain_total_in > 0:
-                telemetry["tokens_used"] = brain_total_in
+            exact_in, exact_comp = 0, 0
+            if pane_pid_int and is_real_subprocess:
+                h_id, pane_cid, _ = pane_sessions.resolve_live_pane_session_id(pane_pid_int)
+                if h_id == "agy" and pane_cid:
+                    exact_in, exact_comp = _read_agy_pane_telemetry_by_cid(pane_cid)
+            eff_comp = exact_comp if (exact_in > 0 or exact_comp > 0) else compaction_count
+            eff_in = exact_in if exact_in > 0 else brain_total_in
+            telemetry["compaction_count"] = eff_comp
+            if eff_in > 0:
+                telemetry["tokens_used"] = eff_in
                 telemetry["tokens_limit"] = 1_000_000
-                telemetry["context_pct"] = round((brain_total_in / 1_000_000) * 100.0, 1)
+                telemetry["context_pct"] = round((eff_in / 1_000_000) * 100.0, 1)
             telemetry["tier"] = compute_30pct_rule_tier(
                 telemetry["context_pct"],
                 vessel="agy",
-                compaction_count=compaction_count,
+                compaction_count=eff_comp,
             )
         elif telemetry["vessel"] == "claude" and telemetry["tokens_used"] <= 0:
             telemetry["compaction_count"] = 0

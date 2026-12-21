@@ -44,7 +44,7 @@ HARNESS_SPECS: dict[str, HarnessSpec] = {
         resume_exact=["--conversation", "{id}"],
         resume_latest=["-c"],
         id_flags=("--conversation",),
-        open_file_pattern=re.compile(rf"/conversations/({_UUID})\.db$"),
+        open_file_pattern=re.compile(rf"/(?:conversations|presence)/({_UUID})\.(?:db|lock)$"),
         screen_markers=("Gemini ", "Ctrl+P commands"),
     ),
     "grok": HarnessSpec(
