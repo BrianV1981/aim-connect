@@ -8,6 +8,7 @@ import {
   computeScrollDistanceFromBottom,
   decideTurnScrollAction,
   resolveScrollPinOnScroll,
+  resolveTurnAssistantSegments,
 } from '../sessionScrollUtils';
 import {
   computeTurnsSignature,
@@ -486,8 +487,8 @@ export default function LiveTranscriptStage({
                   </div>
                 </div>
 
-                {(turn.tools?.length > 0 || turn.body || turn.spoken) && (
-                  <div className="transmission-block">
+                {resolveTurnAssistantSegments(turn).map((seg, segIdx, segArr) => (
+                  <div key={`${turn.idx}-seg-${segIdx}`} className="transmission-block">
                     <div className="transmission-header" style={{ color: 'var(--accent)' }}>
                       <span
                         style={{
@@ -499,14 +500,19 @@ export default function LiveTranscriptStage({
                         }}
                       />
                       <span>[J.O.S.H.U.A. // {vesselLabel} ENGINE]</span>
+                      {segArr.length > 1 && seg.stamp && (
+                        <span style={{ color: 'var(--text-muted)', fontSize: '10px' }}>
+                          {seg.stamp}
+                        </span>
+                      )}
                       <div className="transmission-rule" />
                     </div>
                     <div className="transmission-body-agent">
-                      {Array.isArray(turn.tools) && turn.tools.length > 0 && (
+                      {Array.isArray(seg.tools) && seg.tools.length > 0 && (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                          {turn.tools.map((tStr, i) => (
+                          {seg.tools.map((tStr, i) => (
                             <div
-                              key={`${turn.idx}-t-${i}`}
+                              key={`${turn.idx}-${segIdx}-t-${i}`}
                               className="tool-exec-pill"
                               style={{ fontSize: `${Math.max(11, termFontSize - 1)}px`, overflowWrap: 'anywhere' }}
                             >
@@ -517,31 +523,31 @@ export default function LiveTranscriptStage({
                         </div>
                       )}
 
-                      {turn.body && (
+                      {seg.body && (
                         <MarkdownBody
-                          content={turn.body}
+                          content={seg.body}
                           fontSize={termFontSize}
                           onOpenFileLink={onOpenFileLink}
                         />
                       )}
 
-                      {turn.spoken && (
+                      {seg.spoken && (
                         <div className="spoken-brief-card" style={{ fontSize: `${termFontSize}px` }}>
                           <button
                             type="button"
                             className="ghost-btn"
                             style={{ height: '24px', padding: '0 5px', color: 'var(--accent-secondary)', flexShrink: 0 }}
-                            onClick={() => onSpeakText?.(turn.spoken)}
+                            onClick={() => onSpeakText?.(seg.spoken)}
                             title="Speak this summary aloud"
                           >
                             <Icon name="volume" size={14} />
                           </button>
-                          <div style={{ overflowWrap: 'anywhere' }}>{turn.spoken}</div>
+                          <div style={{ overflowWrap: 'anywhere' }}>{seg.spoken}</div>
                         </div>
                       )}
                     </div>
                   </div>
-                )}
+                ))}
               </div>
             ))
           )}

@@ -2039,6 +2039,60 @@ def _merge_consecutive_assistant_text(
     return f"{p}{separator}{n}"[:max_chars]
 
 
+def _append_assistant_segment(
+    segments: list[dict],
+    *,
+    stamp: str,
+    tools: list[str],
+    body: str,
+    spoken: str,
+) -> None:
+    """Append or populate chronological reply segments within a multi-reply turn (#394)."""
+    clean_tools = list(dict.fromkeys(tools))[:16]
+    if not segments:
+        if clean_tools or body or spoken:
+            segments.append(
+                {
+                    "stamp": stamp,
+                    "tools": clean_tools,
+                    "body": body,
+                    "spoken": spoken,
+                }
+            )
+        return
+
+    last_seg = segments[-1]
+    if not last_seg["body"] and not last_seg["spoken"]:
+        for t_pill in clean_tools:
+            if t_pill not in last_seg["tools"]:
+                last_seg["tools"].append(t_pill)
+                if len(last_seg["tools"]) > 16:
+                    last_seg["tools"] = last_seg["tools"][-16:]
+        if body:
+            last_seg["body"] = body
+        if spoken:
+            last_seg["spoken"] = spoken
+        if stamp:
+            last_seg["stamp"] = stamp
+        return
+
+    has_new_tools = any(t_pill not in last_seg["tools"] for t_pill in clean_tools)
+    is_dup_body = not body or body == last_seg["body"] or body in last_seg["body"]
+    is_dup_spoken = not spoken or spoken == last_seg["spoken"] or spoken in last_seg["spoken"]
+    if not has_new_tools and is_dup_body and is_dup_spoken:
+        return
+
+    if clean_tools or body or spoken:
+        segments.append(
+            {
+                "stamp": stamp,
+                "tools": clean_tools,
+                "body": body,
+                "spoken": spoken,
+            }
+        )
+
+
 def _split_agent_body_and_spoken(raw_content: str) -> tuple[str, str]:
     """Separate main assistant text from trailing 🔊 spoken summary for structured Chat cards (#260)."""
     text = str(raw_content or "").strip()
@@ -2199,21 +2253,33 @@ def get_session_live_turns(session_name: str, limit: int = Query(24)):
                             "tools": [],
                             "body": "",
                             "spoken": "",
+                            "segments": [],
                         }
                     )
                 pending_user = {**step, "clean_user": clean_u}
             else:
                 tools = [_format_concise_tool_pill(tc) for tc in (step.get("tool_calls") or [])[:8]]
                 body, spoken = _split_agent_body_and_spoken(step.get("content") or "")
+                step_stamp = str(step.get("created_at") or "")[11:19]
                 if pending_user is not None:
+                    eff_stamp = step_stamp or str(pending_user.get("created_at") or "")[11:19] or "LIVE"
+                    segments: list[dict] = []
+                    _append_assistant_segment(
+                        segments,
+                        stamp=eff_stamp,
+                        tools=tools,
+                        body=body,
+                        spoken=spoken,
+                    )
                     paired.append(
                         {
                             "idx": len(paired) + 1,
-                            "stamp": str(step.get("created_at") or pending_user.get("created_at") or "")[11:19] or "LIVE",
+                            "stamp": eff_stamp,
                             "user": pending_user["clean_user"],
                             "tools": tools,
                             "body": body,
                             "spoken": spoken,
+                            "segments": segments,
                         }
                     )
                     pending_user = None
@@ -2233,15 +2299,32 @@ def get_session_live_turns(session_name: str, limit: int = Query(24)):
                         prev["spoken"] = _merge_consecutive_assistant_text(
                             prev["spoken"], spoken, separator="\n\n"
                         )
+                    _append_assistant_segment(
+                        prev.setdefault("segments", []),
+                        stamp=step_stamp or prev.get("stamp") or "LIVE",
+                        tools=tools,
+                        body=body,
+                        spoken=spoken,
+                    )
                 elif body or spoken or tools:
+                    eff_stamp = step_stamp or "INIT"
+                    segments = []
+                    _append_assistant_segment(
+                        segments,
+                        stamp=eff_stamp,
+                        tools=tools,
+                        body=body,
+                        spoken=spoken,
+                    )
                     paired.append(
                         {
                             "idx": 1,
-                            "stamp": str(step.get("created_at") or "")[11:19] or "INIT",
+                            "stamp": eff_stamp,
                             "user": "(Session attached)",
                             "tools": tools,
                             "body": body,
                             "spoken": spoken,
+                            "segments": segments,
                         }
                     )
         if pending_user is not None:
@@ -2253,6 +2336,7 @@ def get_session_live_turns(session_name: str, limit: int = Query(24)):
                     "tools": [],
                     "body": "",
                     "spoken": "",
+                    "segments": [],
                 }
             )
 
@@ -2269,14 +2353,25 @@ def get_session_live_turns(session_name: str, limit: int = Query(24)):
             spoken_fb = extract_spoken_summary(cap.stdout, fallback=False)
             for idx, blk in enumerate(blocks, start=1):
                 body, sp = _split_agent_body_and_spoken(blk.get("content") or "")
+                fb_tools = [_format_concise_tool_pill(tc) for tc in (blk.get("tool_calls") or [])[:8]]
+                fb_spoken = sp or spoken_fb
+                fb_segments: list[dict] = []
+                _append_assistant_segment(
+                    fb_segments,
+                    stamp="TMUX LIVE",
+                    tools=fb_tools,
+                    body=body,
+                    spoken=fb_spoken,
+                )
                 paired.append(
                     {
                         "idx": idx,
                         "stamp": "TMUX LIVE",
                         "user": f"Active terminal stream ({session_name})",
-                        "tools": [_format_concise_tool_pill(tc) for tc in (blk.get("tool_calls") or [])[:8]],
+                        "tools": fb_tools,
                         "body": body,
-                        "spoken": sp or spoken_fb,
+                        "spoken": fb_spoken,
+                        "segments": fb_segments,
                     }
                 )
 

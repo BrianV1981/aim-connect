@@ -87,7 +87,9 @@ export function isSessionResetSlashCommand(text) {
 export function computeTurnsSignature(turns = []) {
   if (!Array.isArray(turns) || turns.length === 0) return '0:0:0';
   const last = turns[turns.length - 1] || {};
-  return `${turns.length}:${(last.user || '').length}:${(last.body || '').length}:${(last.spoken || '').length}`;
+  const segs = Array.isArray(last.segments) ? last.segments : [];
+  const lastSeg = segs[segs.length - 1] || {};
+  return `${turns.length}:${(last.user || '').length}:${(last.body || '').length}:${(last.spoken || '').length}:${segs.length}:${(lastSeg.body || '').length}:${(lastSeg.spoken || '').length}`;
 }
 
 export function shouldShowFreshSessionReset(resetMarker, turnsData) {

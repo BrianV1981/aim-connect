@@ -249,9 +249,11 @@ def test_issue_260_frontend_all_seven_parity_contracts():
         assert "#1a1a1a" not in modal_src
 
     # 5. FleetSidebar task-mode-chip & historyCounts
-    assert "deriveTaskChip" in sidebar_jsx
+    fleet_filter_js = (FRONTEND_SRC / "fleetFilterUtils.js").read_text(encoding="utf-8")
+    assert "deriveFleetTaskChip" in sidebar_jsx
+    assert "deriveFleetTaskChip" in fleet_filter_js
     assert "task-mode-chip" in sidebar_jsx
-    assert "GATE HOLD [y/n]" in sidebar_jsx
+    assert "GATE HOLD [y/n]" in fleet_filter_js
     assert "historyCounts" in sidebar_jsx
 
     # 6 & 7. LiveTranscriptStage & TmuxServerStage mounted and wired

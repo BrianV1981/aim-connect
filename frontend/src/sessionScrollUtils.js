@@ -78,6 +78,39 @@ export function isViewportScrolledUp(
   return computeScrollDistanceFromBottom(scrollHeight, scrollTop, clientHeight) > threshold;
 }
 
+export function resolveTurnAssistantSegments(turn) {
+  if (!turn || typeof turn !== 'object') return [];
+  if (Array.isArray(turn.segments) && turn.segments.length > 0) {
+    return turn.segments
+      .map((seg) => {
+        if (!seg || typeof seg !== 'object') return null;
+        const tools = Array.isArray(seg.tools) ? seg.tools.filter(Boolean) : [];
+        const body = String(seg.body || '');
+        const spoken = String(seg.spoken || '');
+        if (tools.length === 0 && !body && !spoken) return null;
+        return {
+          stamp: String(seg.stamp || turn.stamp || ''),
+          tools,
+          body,
+          spoken,
+        };
+      })
+      .filter(Boolean);
+  }
+  const tools = Array.isArray(turn.tools) ? turn.tools.filter(Boolean) : [];
+  const body = String(turn.body || '');
+  const spoken = String(turn.spoken || '');
+  if (tools.length === 0 && !body && !spoken) return [];
+  return [
+    {
+      stamp: String(turn.stamp || ''),
+      tools,
+      body,
+      spoken,
+    },
+  ];
+}
+
 export function buildLiveStreamSignature({
   activeSession = '',
   turns = [],
@@ -86,16 +119,21 @@ export function buildLiveStreamSignature({
 } = {}) {
   const list = Array.isArray(turns) ? turns : [];
   const lastTurn = list[list.length - 1];
-  const tools = Array.isArray(lastTurn?.tools) ? lastTurn.tools : [];
+  const segments = resolveTurnAssistantSegments(lastTurn);
+  const lastSeg = segments[segments.length - 1];
+  const tools = lastSeg ? lastSeg.tools : Array.isArray(lastTurn?.tools) ? lastTurn.tools : [];
   const lastTool = tools.length > 0 ? String(tools[tools.length - 1] || '') : '';
   return [
     activeSession || '',
     list.length,
     lastTurn?.idx ?? '',
     (lastTurn?.user || '').length,
+    segments.length,
     tools.length,
     lastTool.length,
     lastTool.slice(-32),
+    (lastSeg?.body ?? lastTurn?.body ?? '').length,
+    (lastSeg?.spoken ?? lastTurn?.spoken ?? '').length,
     (lastTurn?.body || '').length,
     (lastTurn?.spoken || '').length,
     Number(optimisticCount) || 0,
