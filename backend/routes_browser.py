@@ -2725,7 +2725,99 @@ async def browser_viewport_ws(websocket: WebSocket):
             elif mtype == "insert_text":
                 text = str(msg.get("text") or "")
                 if text:
+                    if msg.get("x") is not None and msg.get("y") is not None:
+                        px = float(msg.get("x", 0))
+                        py = float(msg.get("y", 0))
+                        focus_js = f"""(() => {{
+                          const raw = document.elementFromPoint({px}, {py});
+                          if (!raw) return {{ focused: false }};
+                          const target = raw.closest('input, textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]') || raw;
+                          const tag = (target.tagName || '').toLowerCase();
+                          const tType = (target.type || '').toLowerCase();
+                          const nonTextTypes = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'range', 'color']);
+                          const editable = target.isContentEditable || tag === 'textarea' || (tag === 'input' && !nonTextTypes.has(tType));
+                          if (editable && document.activeElement !== target && typeof target.focus === 'function') {{
+                            target.focus({{ preventScroll: true }});
+                            return {{ focused: true }};
+                          }}
+                          return {{ focused: document.activeElement === target }};
+                        }})()"""
+                        try:
+                            await bridge.send_cmd(
+                                "Runtime.evaluate",
+                                {"expression": focus_js, "returnByValue": True},
+                                timeout=1.5,
+                            )
+                        except Exception:
+                            pass
                     await bridge.send_cmd("Input.insertText", {"text": text})
+            elif mtype == "context_probe":
+                px = float(msg.get("x", 0))
+                py = float(msg.get("y", 0))
+                req_id = str(msg.get("request_id") or "")
+                probe_js = f"""(() => {{
+                  const raw = document.elementFromPoint({px}, {py});
+                  const selStr = window.getSelection ? String(window.getSelection()) : '';
+                  const act = document.activeElement;
+                  const actSel = Boolean(
+                    act && typeof act.value === 'string' && typeof act.selectionStart === 'number' &&
+                    typeof act.selectionEnd === 'number' && act.selectionEnd > act.selectionStart
+                  );
+                  let isEditable = false;
+                  let linkHref = '';
+                  let imageSrc = '';
+                  if (raw) {{
+                    const ed = raw.closest('input, textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]');
+                    if (ed) {{
+                      const tag = (ed.tagName || '').toLowerCase();
+                      const tType = (ed.type || '').toLowerCase();
+                      const nonText = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'range', 'color']);
+                      isEditable = ed.isContentEditable || tag === 'textarea' || (tag === 'input' && !nonText.has(tType));
+                    }}
+                    const anchor = raw.closest('a[href]');
+                    if (anchor && /^https?:\\/\\//i.test(anchor.href || '')) {{
+                      linkHref = String(anchor.href || '');
+                    }}
+                    const img = raw.tagName === 'IMG' ? raw : raw.closest('img');
+                    const candSrc = img ? (img.currentSrc || img.src || '') : '';
+                    if (/^https?:\\/\\//i.test(candSrc)) {{
+                      imageSrc = String(candSrc);
+                    }}
+                  }}
+                  return {{
+                    isEditable,
+                    hasSelection: Boolean(selStr.length > 0 || actSel),
+                    linkHref: linkHref.slice(0, 2000),
+                    imageSrc: imageSrc.slice(0, 2000),
+                  }};
+                }})()"""
+                probe_val: dict[str, Any] = {}
+                try:
+                    eval_res = await bridge.send_cmd(
+                        "Runtime.evaluate",
+                        {"expression": probe_js, "returnByValue": True},
+                        timeout=1.5,
+                    )
+                    raw_val = (eval_res.get("result") or {}).get("value")
+                    if isinstance(raw_val, dict):
+                        probe_val = raw_val
+                except Exception:
+                    probe_val = {}
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "context_probe_result",
+                            "target_id": bridge.target_id,
+                            "request_id": req_id,
+                            "x": px,
+                            "y": py,
+                            "is_editable": bool(probe_val.get("isEditable")),
+                            "has_selection": bool(probe_val.get("hasSelection")),
+                            "link_href": str(probe_val.get("linkHref") or ""),
+                            "image_src": str(probe_val.get("imageSrc") or ""),
+                        }
+                    )
+                )
             elif mtype == "handle_dialog":
                 dlg_params: dict[str, Any] = {"accept": bool(msg.get("accept", True))}
                 if "promptText" in msg and msg.get("promptText") is not None:

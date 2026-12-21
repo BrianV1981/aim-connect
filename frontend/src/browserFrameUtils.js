@@ -78,3 +78,53 @@ export function describeBlankBrowserTabState(tab, agentInfo = null) {
     detail: 'Enter a URL above or pick a ★ Favorite to navigate.',
   };
 }
+
+
+/**
+ * Clamp a Co-Pilot Browser floating context menu safely inside the canvas container (#395).
+ */
+export function clampContextMenuPosition(
+  localX,
+  localY,
+  containerWidth,
+  containerHeight,
+  menuWidth = 220,
+  menuHeight = 250
+) {
+  const pad = 8;
+  const maxLeft = Math.max(pad, (Number(containerWidth) || 0) - menuWidth - pad);
+  const maxTop = Math.max(pad, (Number(containerHeight) || 0) - menuHeight - pad);
+  const left = Math.round(Math.max(pad, Math.min(maxLeft, Number(localX) || 0)));
+  const top = Math.round(Math.max(pad, Math.min(maxTop, Number(localY) || 0)));
+  return { left, top };
+}
+
+/**
+ * Determine whether a document-level `paste` event should forward to the active Co-Pilot Browser
+ * canvas without hijacking local <input>, <textarea>, <select>, or [contenteditable] controls (#395).
+ */
+export function shouldHandleDocumentPaste({
+  isOpen = false,
+  controlMode = false,
+  daemonRunning = false,
+  activeTagName = '',
+  activeContentEditable = false,
+  isInsideBrowserStage = false,
+} = {}) {
+  if (!isOpen || !controlMode || !daemonRunning) return false;
+  if (activeContentEditable) return false;
+  const tag = String(activeTagName || '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    return false;
+  }
+  return Boolean(isInsideBrowserStage || tag === 'CANVAS');
+}
+
+/**
+ * Prevent double-pasting when Ctrl+V triggers both a native DOM `paste` event and a clipboard fallback (#395).
+ */
+export function shouldReadClipboardFallback(lastPasteTimestampMs, nowMs, windowMs = 120) {
+  const lastTs = Number(lastPasteTimestampMs) || 0;
+  const curTs = Number(nowMs) || 0;
+  return curTs - lastTs > windowMs;
+}

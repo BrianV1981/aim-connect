@@ -1,11 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
+  clampContextMenuPosition,
   describeBlankBrowserTabState,
   isBlankBrowserTabUrl,
   resolveScreencastFrameSrc,
   shouldAutoEnableOperatorControl,
+  shouldHandleDocumentPaste,
+  shouldReadClipboardFallback,
 } from './browserFrameUtils.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 test('resolveScreencastFrameSrc wraps /9j/ base64 JPEG screencast payloads as data URLs (#382)', () => {
   const realCdpJpegB64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAoHBwgHBgoICAgLCgoLDhgQDg0NDh0VFhEYIx8lJCIfIiEmKzcvJik0KSEiMEExNDk7Pj4+JS5ESUM8SDc9Pjv/wAALCA==';
@@ -92,4 +100,65 @@ test('isBlankBrowserTabUrl & describeBlankBrowserTabState distinguish parked abo
   assert.equal(operatorBlank?.isBlank, true);
   assert.equal(operatorBlank?.isLeased, false);
   assert.equal(operatorBlank?.title, 'NEW BLANK TAB // about:blank');
+});
+
+
+test('clampContextMenuPosition, document paste guard, and clipboard fallback prevent clipping and dropped Ctrl+V (#395)', () => {
+  assert.deepEqual(clampContextMenuPosition(100, 120, 800, 600, 220, 250), { left: 100, top: 120 });
+  assert.deepEqual(clampContextMenuPosition(760, 560, 800, 600, 220, 250), { left: 572, top: 342 });
+  assert.deepEqual(clampContextMenuPosition(-10, 2, 300, 200, 220, 250), { left: 8, top: 8 });
+
+  assert.equal(
+    shouldHandleDocumentPaste({
+      isOpen: true,
+      controlMode: true,
+      daemonRunning: true,
+      activeTagName: 'CANVAS',
+      activeContentEditable: false,
+      isInsideBrowserStage: true,
+    }),
+    true
+  );
+  // Never hijack paste while typing in URL input, Quick Text, or other editable controls
+  assert.equal(
+    shouldHandleDocumentPaste({
+      isOpen: true,
+      controlMode: true,
+      daemonRunning: true,
+      activeTagName: 'INPUT',
+      activeContentEditable: false,
+      isInsideBrowserStage: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldHandleDocumentPaste({
+      isOpen: true,
+      controlMode: true,
+      daemonRunning: true,
+      activeTagName: 'DIV',
+      activeContentEditable: true,
+      isInsideBrowserStage: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldHandleDocumentPaste({
+      isOpen: true,
+      controlMode: false,
+      daemonRunning: true,
+      activeTagName: 'CANVAS',
+      activeContentEditable: false,
+      isInsideBrowserStage: true,
+    }),
+    false
+  );
+
+  assert.equal(shouldReadClipboardFallback(1000, 1030, 120), false);
+  assert.equal(shouldReadClipboardFallback(1000, 1200, 120), true);
+
+  const paneSource = fs.readFileSync(path.join(__dirname, 'components', 'BrowserPane.jsx'), 'utf8');
+  assert.match(paneSource, /context_probe/);
+  assert.match(paneSource, /navigator\.clipboard\?\.readText/);
+  assert.match(paneSource, /Pass Right-Click to Page/);
 });

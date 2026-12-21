@@ -12,10 +12,13 @@ import {
   pushRecentlyClosedTab,
 } from '../browserTabHistoryUtils';
 import {
+  clampContextMenuPosition,
   describeBlankBrowserTabState,
   isBlankBrowserTabUrl,
   resolveScreencastFrameSrc,
   shouldAutoEnableOperatorControl,
+  shouldHandleDocumentPaste,
+  shouldReadClipboardFallback,
 } from '../browserFrameUtils';
 import { computeBrowserWsReconnectDelay } from '../asyncSessionGuards';
 import Icon from './Icons';
@@ -75,9 +78,11 @@ export default function BrowserPane({
   const [failedRequests, setFailedRequests] = useState([]);
   const [showErrorsPopover, setShowErrorsPopover] = useState(false);
   const [recentlyClosedTabs, setRecentlyClosedTabs] = useState([]);
+  const [contextMenu, setContextMenu] = useState(null);
   const recentlyClosedRef = useRef([]);
 
   const canvasRef = useRef(null);
+  const canvasStageWrapRef = useRef(null);
   const stageRef = useRef(null);
   const stageSizeRef = useRef({ width: 1280, height: 900 });
   const viewportMetaRef = useRef({ deviceWidth: 1280, deviceHeight: 900 });
@@ -87,6 +92,9 @@ export default function BrowserPane({
   const hudTimerRef = useRef(null);
   const lastMoveSentRef = useRef(0);
   const touchLastYRef = useRef(null);
+  const lastCanvasPasteAtRef = useRef(0);
+  const controlModeRef = useRef(controlMode);
+  const daemonRunningRef = useRef(daemonRunning);
   const urlInputRef = useRef(null);
   const urlInputFocusedRef = useRef(false);
   const lastAutoSyncedSessionRef = useRef('');
@@ -95,6 +103,8 @@ export default function BrowserPane({
   const fleetPropRef = useRef(fleet);
   const onActiveTargetChangeRef = useRef(onActiveTargetChange);
   onActiveTargetChangeRef.current = onActiveTargetChange;
+  controlModeRef.current = controlMode;
+  daemonRunningRef.current = daemonRunning;
 
   useEffect(() => {
     preferredTargetIdRef.current = preferredTargetId;
@@ -271,6 +281,18 @@ export default function BrowserPane({
               setStatusMsg(`Copied ${msg.text.length} char(s) to clipboard.`);
               setTimeout(() => setStatusMsg(''), 1800);
             }
+          } else if (msg.type === 'context_probe_result') {
+            setContextMenu((prev) => {
+              if (!prev || (msg.request_id && prev.requestId !== msg.request_id)) return prev;
+              return {
+                ...prev,
+                loading: false,
+                isEditable: Boolean(msg.is_editable),
+                hasSelection: Boolean(msg.has_selection),
+                linkHref: String(msg.link_href || ''),
+                imageSrc: String(msg.image_src || ''),
+              };
+            });
           } else if (msg.type === 'tab_telemetry') {
             if (!msg.target_id || !activeTargetRef.current || msg.target_id === activeTargetRef.current) {
               setConsoleErrors(Array.isArray(msg.console_errors) ? msg.console_errors : []);
@@ -363,6 +385,7 @@ export default function BrowserPane({
       setConsoleErrors([]);
       setFailedRequests([]);
       setShowErrorsPopover(false);
+      setContextMenu(null);
       setActiveTargetId(tab.id);
       activeTargetRef.current = tab.id;
       setAddressInput(tab.url || '');
@@ -376,6 +399,11 @@ export default function BrowserPane({
         );
       } else {
         connectScreencast(tab.id);
+      }
+      if (controlModeRef.current && !urlInputFocusedRef.current && typeof window !== 'undefined') {
+        window.requestAnimationFrame?.(() => {
+          canvasRef.current?.focus({ preventScroll: true });
+        });
       }
     },
     [connectScreencast, measureStageSize]
@@ -819,8 +847,70 @@ export default function BrowserPane({
     return { x: Math.round(x), y: Math.round(y) };
   };
 
+  const submitCanvasPasteText = useCallback((rawText, coords = null) => {
+    const pasted = String(rawText || '');
+    if (!pasted) return false;
+    lastCanvasPasteAtRef.current = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const payload = { type: 'insert_text', text: pasted };
+    if (coords && Number.isFinite(coords.x) && Number.isFinite(coords.y)) {
+      payload.x = coords.x;
+      payload.y = coords.y;
+    }
+    sendWs(payload);
+    setStatusMsg(`Pasted ${pasted.length} char(s) to browser.`);
+    setTimeout(() => setStatusMsg(''), 1600);
+    return true;
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen || !controlMode || !daemonRunning || typeof document === 'undefined') return undefined;
+    const handleDocPaste = (e) => {
+      const activeEl = document.activeElement;
+      const isInsideStage = Boolean(
+        activeEl &&
+          (activeEl === canvasRef.current || canvasStageWrapRef.current?.contains(activeEl))
+      );
+      if (
+        !shouldHandleDocumentPaste({
+          isOpen,
+          controlMode: controlModeRef.current,
+          daemonRunning: daemonRunningRef.current,
+          activeTagName: activeEl?.tagName || '',
+          activeContentEditable: Boolean(activeEl?.isContentEditable),
+          isInsideBrowserStage: isInsideStage,
+        })
+      ) {
+        return;
+      }
+      const pasted = e.clipboardData?.getData('text/plain') || '';
+      if (!pasted) return;
+      e.preventDefault();
+      e.stopPropagation();
+      submitCanvasPasteText(pasted);
+    };
+    document.addEventListener('paste', handleDocPaste, true);
+    return () => document.removeEventListener('paste', handleDocPaste, true);
+  }, [isOpen, controlMode, daemonRunning, submitCanvasPasteText]);
+
+  useEffect(() => {
+    if (!contextMenu || typeof window === 'undefined') return undefined;
+    const handleDismiss = (e) => {
+      if (e.type === 'keydown' && e.key !== 'Escape') return;
+      setContextMenu(null);
+    };
+    window.addEventListener('keydown', handleDismiss);
+    window.addEventListener('mousedown', handleDismiss);
+    return () => {
+      window.removeEventListener('keydown', handleDismiss);
+      window.removeEventListener('mousedown', handleDismiss);
+    };
+  }, [contextMenu]);
+
   const handlePointerMouse = (eventType, e) => {
     if (!daemonRunning) return;
+    if (contextMenu && eventType === 'mousePressed') {
+      setContextMenu(null);
+    }
     if (pickElementMode) {
       if (eventType === 'mousePressed') {
         e.preventDefault();
@@ -832,6 +922,9 @@ export default function BrowserPane({
       return;
     }
     if (!controlMode) return;
+    if (e.button === 2 && !e.shiftKey) {
+      return;
+    }
     if (eventType === 'mouseMoved') {
       const now = performance.now();
       if (now - lastMoveSentRef.current < 40) return;
@@ -845,6 +938,38 @@ export default function BrowserPane({
     sendWs({ type: 'mouse', eventType, x, y, button, clickCount: 1 });
   };
 
+  const handleCanvasContextMenu = (e) => {
+    if (!controlMode || !daemonRunning) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.shiftKey) return;
+    canvasRef.current?.focus();
+    const { x, y } = mapCanvasCoords(e.clientX, e.clientY);
+    const wrapRect = canvasStageWrapRef.current?.getBoundingClientRect();
+    const localX = wrapRect ? e.clientX - wrapRect.left : 16;
+    const localY = wrapRect ? e.clientY - wrapRect.top : 16;
+    const { left, top } = clampContextMenuPosition(
+      localX,
+      localY,
+      wrapRect?.width || 600,
+      wrapRect?.height || 420
+    );
+    const requestId = `ctx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setContextMenu({
+      left,
+      top,
+      x,
+      y,
+      requestId,
+      loading: true,
+      isEditable: false,
+      hasSelection: false,
+      linkHref: '',
+      imageSrc: '',
+    });
+    sendWs({ type: 'context_probe', x, y, request_id: requestId });
+  };
+
   const handleCanvasWheel = (e) => {
     if (!controlMode || !daemonRunning) return;
     e.preventDefault();
@@ -856,6 +981,23 @@ export default function BrowserPane({
     if (!controlMode || !daemonRunning) return;
     const resolved = resolveBrowserKeyAction(e);
     if (resolved.action === 'allow_paste') {
+      const pressedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      window.setTimeout(async () => {
+        const nowCheck = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (!shouldReadClipboardFallback(lastCanvasPasteAtRef.current, Math.max(nowCheck, pressedAt), 120)) {
+          return;
+        }
+        if (!navigator.clipboard?.readText) return;
+        try {
+          const clipText = await navigator.clipboard.readText();
+          const afterRead = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          if (clipText && shouldReadClipboardFallback(lastCanvasPasteAtRef.current, afterRead, 120)) {
+            submitCanvasPasteText(clipText);
+          }
+        } catch {
+          // Clipboard read permission declined or unavailable; native paste listener remains active
+        }
+      }, 45);
       return;
     }
     e.preventDefault();
@@ -908,11 +1050,51 @@ export default function BrowserPane({
 
   const handleCanvasPaste = (e) => {
     if (!controlMode || !daemonRunning) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (!shouldReadClipboardFallback(lastCanvasPasteAtRef.current, now, 120)) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     const pasted = e.clipboardData?.getData('text/plain') || '';
     if (!pasted) return;
     e.preventDefault();
     e.stopPropagation();
-    sendWs({ type: 'insert_text', text: pasted });
+    submitCanvasPasteText(pasted);
+  };
+
+  const handleContextPasteAction = async () => {
+    const target = contextMenu ? { x: contextMenu.x, y: contextMenu.y } : null;
+    setContextMenu(null);
+    if (!navigator.clipboard?.readText) {
+      setShowTextBar(true);
+      setStatusMsg('Clipboard API unavailable — paste into Quick Text bar or press Ctrl+V.');
+      setTimeout(() => setStatusMsg(''), 2600);
+      return;
+    }
+    try {
+      const clipText = await navigator.clipboard.readText();
+      if (clipText) {
+        submitCanvasPasteText(clipText, target);
+      } else {
+        setStatusMsg('Clipboard is empty.');
+        setTimeout(() => setStatusMsg(''), 1800);
+      }
+    } catch {
+      setShowTextBar(true);
+      setStatusMsg('Clipboard read blocked by browser — use Ctrl+V or Quick Text bar.');
+      setTimeout(() => setStatusMsg(''), 2600);
+    }
+    canvasRef.current?.focus({ preventScroll: true });
+  };
+
+  const handleContextPassRightClick = () => {
+    if (!contextMenu) return;
+    const { x, y } = contextMenu;
+    setContextMenu(null);
+    canvasRef.current?.focus({ preventScroll: true });
+    sendWs({ type: 'mouse', eventType: 'mousePressed', x, y, button: 'right', clickCount: 1 });
+    sendWs({ type: 'mouse', eventType: 'mouseReleased', x, y, button: 'right', clickCount: 1 });
   };
 
   const handleSendQuickText = (e) => {
@@ -2814,12 +2996,12 @@ export default function BrowserPane({
             </div>
           </div>
         ) : (
-          <div className="browser-canvas-wrap" style={{ flex: 1, minHeight: 0, position: 'relative' }}>
+          <div ref={canvasStageWrapRef} className="browser-canvas-wrap" style={{ flex: 1, minHeight: 0, position: 'relative' }}>
             <canvas
               ref={canvasRef}
               tabIndex={0}
               className={`browser-screencast-canvas ${controlMode || pickElementMode ? 'interactive' : ''}`}
-              onContextMenu={(e) => controlMode && e.preventDefault()}
+              onContextMenu={handleCanvasContextMenu}
               onMouseDown={(e) => handlePointerMouse('mousePressed', e)}
               onMouseUp={(e) => handlePointerMouse('mouseReleased', e)}
               onMouseMove={(e) => handlePointerMouse('mouseMoved', e)}
@@ -2845,6 +3027,157 @@ export default function BrowserPane({
               onKeyDown={handleCanvasKeyDown}
               onPaste={handleCanvasPaste}
             />
+
+            {contextMenu && (
+              <div
+                role="menu"
+                data-testid="browser-context-menu"
+                onMouseDown={(e) => e.stopPropagation()}
+                onContextMenu={(e) => e.preventDefault()}
+                style={{
+                  position: 'absolute',
+                  left: `${contextMenu.left}px`,
+                  top: `${contextMenu.top}px`,
+                  zIndex: 60,
+                  width: '220px',
+                  padding: '5px',
+                  borderRadius: '10px',
+                  background: 'rgba(10, 15, 20, 0.96)',
+                  border: '1px solid rgba(0, 255, 163, 0.3)',
+                  boxShadow: '0 14px 32px rgba(0, 0, 0, 0.72)',
+                  backdropFilter: 'blur(12px)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '2px',
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '11.5px',
+                }}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="pop-item"
+                  style={{ height: '30px', padding: '0 8px' }}
+                  onClick={handleContextPasteAction}
+                >
+                  <span>Paste</span>
+                  <span style={{ color: 'var(--text-muted)', fontSize: '10px' }}>Ctrl+V</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="pop-item"
+                  style={{ height: '30px', padding: '0 8px' }}
+                  onClick={() => {
+                    setContextMenu(null);
+                    sendWs({ type: 'copy_selection' });
+                    canvasRef.current?.focus({ preventScroll: true });
+                  }}
+                >
+                  <span>Copy Selection</span>
+                  <span style={{ color: 'var(--text-muted)', fontSize: '10px' }}>Ctrl+C</span>
+                </button>
+                {contextMenu.linkHref && (
+                  <>
+                    <div style={{ height: '1px', background: 'var(--border-hairline)', margin: '2px 4px' }} />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pop-item"
+                      style={{ height: '30px', padding: '0 8px' }}
+                      onClick={() => {
+                        const url = contextMenu.linkHref;
+                        setContextMenu(null);
+                        handleNewTab(url);
+                      }}
+                    >
+                      <span>Open Link in New Tab</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pop-item"
+                      style={{ height: '30px', padding: '0 8px' }}
+                      onClick={() => {
+                        const url = contextMenu.linkHref;
+                        setContextMenu(null);
+                        navigator.clipboard?.writeText?.(url).catch(() => {});
+                        setStatusMsg('Copied link URL to clipboard.');
+                        setTimeout(() => setStatusMsg(''), 1800);
+                        canvasRef.current?.focus({ preventScroll: true });
+                      }}
+                    >
+                      <span>Copy Link Address</span>
+                    </button>
+                  </>
+                )}
+                {contextMenu.imageSrc && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="pop-item"
+                    style={{ height: '30px', padding: '0 8px' }}
+                    onClick={() => {
+                      const url = contextMenu.imageSrc;
+                      setContextMenu(null);
+                      handleNewTab(url);
+                    }}
+                  >
+                    <span>Open Image in New Tab</span>
+                  </button>
+                )}
+                <div style={{ height: '1px', background: 'var(--border-hairline)', margin: '2px 4px' }} />
+                <div style={{ display: 'flex', gap: '4px', padding: '1px 2px' }}>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="pop-item"
+                    style={{ flex: 1, height: '28px', justifyContent: 'center', padding: '0 4px' }}
+                    onClick={() => {
+                      setContextMenu(null);
+                      sendWs({ type: 'back' });
+                    }}
+                  >
+                    <span>Back</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="pop-item"
+                    style={{ flex: 1, height: '28px', justifyContent: 'center', padding: '0 4px' }}
+                    onClick={() => {
+                      setContextMenu(null);
+                      sendWs({ type: 'forward' });
+                    }}
+                  >
+                    <span>Fwd</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="pop-item"
+                    style={{ flex: 1, height: '28px', justifyContent: 'center', padding: '0 4px' }}
+                    onClick={() => {
+                      setContextMenu(null);
+                      sendWs({ type: 'reload' });
+                    }}
+                  >
+                    <span>Reload</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="pop-item"
+                  style={{ height: '28px', padding: '0 8px', color: 'var(--text-muted)' }}
+                  onClick={handleContextPassRightClick}
+                  title="Send raw right-click to the page (or hold Shift+Right-Click)"
+                >
+                  <span>Pass Right-Click to Page</span>
+                  <span style={{ fontSize: '9.5px' }}>Shift+R</span>
+                </button>
+              </div>
+            )}
 
             {blankTabState && activeTabObj && (
               <div
