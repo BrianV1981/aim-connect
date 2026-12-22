@@ -14,6 +14,7 @@ import {
 import {
   clampContextMenuPosition,
   describeBlankBrowserTabState,
+  describeDownloadEvent,
   isBlankBrowserTabUrl,
   resolveScreencastFrameSrc,
   shouldAutoEnableOperatorControl,
@@ -59,6 +60,7 @@ export default function BrowserPane({
   const [showDownloadsPopover, setShowDownloadsPopover] = useState(false);
   const [downloads, setDownloads] = useState([]);
   const [dismissedDownloadIds, setDismissedDownloadIds] = useState([]);
+  const [downloadNotice, setDownloadNotice] = useState(null);
   const [draggingTabId, setDraggingTabId] = useState('');
   const [dragOverTabId, setDragOverTabId] = useState('');
   const [stoppingDaemon, setStoppingDaemon] = useState(false);
@@ -275,6 +277,19 @@ export default function BrowserPane({
             setPendingFileChooser(null);
             setStatusMsg(`Attached ${msg.count || 1} file(s) to browser upload.`);
             setTimeout(() => setStatusMsg(''), 2200);
+          } else if (msg.type === 'download_event') {
+            const desc = describeDownloadEvent(msg);
+            if (desc) {
+              setDownloadNotice({
+                ...desc,
+                ts: Date.now(),
+              });
+              setStatusMsg(desc.message);
+              if (desc.kind === 'completed') {
+                setTimeout(() => setStatusMsg(''), 4000);
+              }
+            }
+            fetchDownloads();
           } else if (msg.type === 'clipboard_copied') {
             if (msg.text && navigator.clipboard?.writeText) {
               navigator.clipboard.writeText(msg.text).catch(() => {});
@@ -1408,12 +1423,16 @@ export default function BrowserPane({
     } catch {}
   }, []);
 
+  const visibleDownloads = downloads.filter((d) => !dismissedDownloadIds.includes(d.id));
+  const hasStreamingDl = visibleDownloads.some((d) => d.status === 'streaming');
+
   useEffect(() => {
-    if (!isOpen || !showDownloadsPopover) return undefined;
+    if (!isOpen) return undefined;
     fetchDownloads();
+    if (!showDownloadsPopover && !hasStreamingDl) return undefined;
     const timer = setInterval(fetchDownloads, 3000);
     return () => clearInterval(timer);
-  }, [isOpen, showDownloadsPopover, fetchDownloads]);
+  }, [isOpen, showDownloadsPopover, hasStreamingDl, fetchDownloads]);
 
   const handleOpenExternalBrowser = () => {
     const targetUrl = candidateUrl && candidateUrl !== 'about:blank' ? candidateUrl : 'https://example.com';
@@ -1570,8 +1589,6 @@ export default function BrowserPane({
     }
   };
 
-  const visibleDownloads = downloads.filter((d) => !dismissedDownloadIds.includes(d.id));
-  const hasStreamingDl = visibleDownloads.some((d) => d.status === 'streaming');
   const totalTabIssues = consoleErrors.length + failedRequests.length;
 
   const handleClearTabTelemetry = async () => {
@@ -2124,6 +2141,68 @@ export default function BrowserPane({
           <button type="button" className="fav-chip" onClick={onClose}>
             TERMINAL ONLY
           </button>
+        </div>
+      )}
+
+      {daemonRunning && (downloadNotice || statusMsg) && (
+        <div
+          style={{
+            padding: '5px 12px',
+            background:
+              downloadNotice?.kind === 'error'
+                ? 'rgba(239, 68, 68, 0.14)'
+                : downloadNotice?.kind === 'completed'
+                  ? 'rgba(0, 255, 163, 0.1)'
+                  : 'rgba(56, 189, 248, 0.1)',
+            borderBottom:
+              downloadNotice?.kind === 'error'
+                ? '1px solid rgba(239, 68, 68, 0.45)'
+                : downloadNotice?.kind === 'completed'
+                  ? '1px solid rgba(0, 255, 163, 0.35)'
+                  : '1px solid rgba(56, 189, 248, 0.35)',
+            fontFamily: 'var(--font-mono)',
+            fontSize: '10.5px',
+            color:
+              downloadNotice?.kind === 'error'
+                ? '#fca5a5'
+                : downloadNotice?.kind === 'completed'
+                  ? 'var(--accent)'
+                  : '#93c5fd',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '8px',
+          }}
+        >
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {downloadNotice?.message || statusMsg}
+          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+            {downloadNotice?.kind === 'completed' && (
+              <button
+                type="button"
+                className="fav-chip"
+                onClick={() => {
+                  setShowDownloadsPopover(true);
+                  fetchDownloads();
+                }}
+              >
+                DOWNLOADS ({visibleDownloads.length})
+              </button>
+            )}
+            <button
+              type="button"
+              className="ghost-btn"
+              style={{ height: '20px', padding: '0 5px', fontSize: '11px' }}
+              onClick={() => {
+                setDownloadNotice(null);
+                setStatusMsg('');
+              }}
+              aria-label="Dismiss browser notice"
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
 

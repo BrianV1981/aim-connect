@@ -128,3 +128,40 @@ export function shouldReadClipboardFallback(lastPasteTimestampMs, nowMs, windowM
   const curTs = Number(nowMs) || 0;
   return curTs - lastTs > windowMs;
 }
+
+/**
+ * Format a CDP download_event payload into a concise UI notification descriptor (#398).
+ */
+export function describeDownloadEvent(ev) {
+  if (!ev || typeof ev !== 'object') return null;
+  const state = String(ev.state || 'inProgress');
+  const filename = String(ev.filename || 'download').trim() || 'download';
+  const received = Number(ev.received_bytes) || 0;
+  const total = Number(ev.total_bytes) || 0;
+  const interruptReason = String(ev.interrupt_reason || '').trim();
+
+  if (state === 'completed') {
+    return {
+      kind: 'completed',
+      filename,
+      interruptReason: '',
+      message: `Downloaded ${filename} — saved in Browser Downloads`,
+    };
+  }
+  if (state === 'canceled') {
+    const detail = interruptReason ? ` (${interruptReason})` : '';
+    return {
+      kind: 'error',
+      filename,
+      interruptReason,
+      message: `Download failed${detail}: ${filename}`,
+    };
+  }
+  const pct = total > 0 ? ` (${Math.min(100, Math.round((received / total) * 100))}%)` : '';
+  return {
+    kind: 'progress',
+    filename,
+    interruptReason: '',
+    message: `Downloading ${filename}${pct}...`,
+  };
+}

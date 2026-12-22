@@ -96,10 +96,30 @@ def _get_shots_dir() -> str:
     return path
 
 
-def _get_downloads_dir() -> str:
+def _is_writable_directory(path: str) -> bool:
+    try:
+        os.makedirs(path, exist_ok=True)
+        resolved = os.path.realpath(path)
+        return os.path.isdir(resolved) and os.access(resolved, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+def _resolve_downloads_dir_with_status() -> tuple[str, str | None]:
+    """Resolve browser download directory, falling back safely if primary hits ELOOP or read-only (#398)."""
     custom = (os.environ.get("AIM_BROWSER_DOWNLOAD_DIR") or "").strip()
-    path = os.path.abspath(custom) if custom else os.path.join(HOME_DIR, "Downloads", "aim-browser")
-    os.makedirs(path, exist_ok=True)
+    primary = os.path.abspath(custom) if custom else os.path.join(HOME_DIR, "Downloads", "aim-browser")
+    if _is_writable_directory(primary):
+        return primary, None
+    fallback = os.path.join(HOME_DIR, ".cache", "aim-connect", "browser-downloads")
+    os.makedirs(fallback, mode=0o700, exist_ok=True)
+    warn = f"Primary download dir unavailable ({primary}); using writable fallback {fallback}."
+    logger.warning(warn)
+    return fallback, warn
+
+
+def _get_downloads_dir() -> str:
+    path, _ = _resolve_downloads_dir_with_status()
     return path
 
 
@@ -1913,8 +1933,8 @@ async def save_annotated_or_pasted_screenshot(req: SaveShotImageRequest):
 
 @router.get("/api/browser/downloads", dependencies=[Depends(verify_token), Depends(require_admin)])
 async def list_browser_downloads():
-    """List streaming (.crdownload) and completed files in ~/Downloads/aim-browser (#258)."""
-    dl_dir = _get_downloads_dir()
+    """List streaming (.crdownload) and completed files in ~/Downloads/aim-browser (#258, #398)."""
+    dl_dir, dl_warn = _resolve_downloads_dir_with_status()
     items = []
     now = time.time()
     try:
@@ -1950,7 +1970,7 @@ async def list_browser_downloads():
                 "when": when_str,
             }
         )
-    return {"dir": dl_dir, "downloads": items}
+    return {"dir": dl_dir, "downloads": items, **({"warning": dl_warn} if dl_warn else {})}
 
 
 @router.get("/api/browser/downloads/{filename}", dependencies=[Depends(verify_token), Depends(require_admin)])
@@ -2118,6 +2138,8 @@ class _CdpPageBridge:
         self._console_errors: list[dict] = list(init_ce)
         self._failed_requests: list[dict] = list(init_fr)
         self._req_meta: dict[str, dict] = {}
+        self._downloads: dict[str, dict] = {}
+        self._dl_progress_ts: dict[str, float] = {}
 
     async def _push_telemetry(self) -> None:
         if self._closed:
@@ -2147,6 +2169,96 @@ class _CdpPageBridge:
             pass
         await self._push_telemetry()
 
+    async def _configure_downloads(self) -> None:
+        dl_dir, dl_warn = _resolve_downloads_dir_with_status()
+        dl_params = {"behavior": "allow", "downloadPath": dl_dir, "eventsEnabled": True}
+        try:
+            await self.send_cmd("Browser.setDownloadBehavior", dl_params, timeout=1.5)
+        except Exception:
+            pass
+        try:
+            await self.send_cmd("Page.setDownloadBehavior", dl_params, timeout=1.5)
+        except Exception as exc:
+            logger.warning(f"Page.setDownloadBehavior failed on {self.target_id}: {exc}")
+        if dl_warn and not self._closed:
+            try:
+                await self.client_ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "download_event",
+                            "target_id": self.target_id,
+                            "guid": "",
+                            "state": "canceled",
+                            "filename": "downloadPath",
+                            "received_bytes": 0,
+                            "total_bytes": 0,
+                            "interrupt_reason": dl_warn,
+                        }
+                    )
+                )
+            except Exception:
+                pass
+
+    async def _handle_cdp_download_event(self, method: str, params: dict) -> None:
+        if self._closed:
+            return
+        guid = str(params.get("guid") or "")
+        if method in ("Page.downloadWillBegin", "Browser.downloadWillBegin"):
+            filename = str(params.get("suggestedFilename") or "download").strip() or "download"
+            if guid:
+                self._downloads[guid] = {
+                    "filename": filename,
+                    "url": str(params.get("url") or "")[:240],
+                }
+                if len(self._downloads) > 64:
+                    self._downloads.pop(next(iter(self._downloads)), None)
+                self._dl_progress_ts[guid] = time.monotonic()
+            payload = {
+                "type": "download_event",
+                "target_id": self.target_id,
+                "guid": guid,
+                "state": "inProgress",
+                "filename": filename,
+                "received_bytes": 0,
+                "total_bytes": 0,
+                "interrupt_reason": "",
+            }
+            try:
+                await self.client_ws.send_text(json.dumps(payload))
+            except Exception:
+                pass
+            return
+
+        if method in ("Page.downloadProgress", "Browser.downloadProgress"):
+            state = str(params.get("state") or "inProgress")
+            now_m = time.monotonic()
+            if state == "inProgress" and guid:
+                last_ts = self._dl_progress_ts.get(guid, 0.0)
+                if now_m - last_ts < 0.5:
+                    return
+                self._dl_progress_ts[guid] = now_m
+            meta = self._downloads.get(guid) or {}
+            filename = str(params.get("suggestedFilename") or meta.get("filename") or "download").strip() or "download"
+            received = int(params.get("receivedBytes") or 0)
+            total = int(params.get("totalBytes") or 0)
+            interrupt_reason = str(params.get("interruptReason") or "").strip()
+            if state in ("completed", "canceled") and guid:
+                self._dl_progress_ts.pop(guid, None)
+            payload = {
+                "type": "download_event",
+                "target_id": self.target_id,
+                "guid": guid,
+                "state": state,
+                "filename": filename,
+                "received_bytes": received,
+                "total_bytes": total,
+                "interrupt_reason": interrupt_reason,
+            }
+            try:
+                await self.client_ws.send_text(json.dumps(payload))
+            except Exception:
+                pass
+
     async def connect_and_start(self) -> None:
         self.cdp_ws = await websockets.connect(self.ws_url, max_size=16 * 1024 * 1024)
         _ACTIVE_BROWSER_BRIDGES.add(self)
@@ -2170,14 +2282,7 @@ class _CdpPageBridge:
             await self.send_cmd("Page.setInterceptFileChooserDialog", {"enabled": True}, timeout=1.5)
         except Exception:
             pass
-        try:
-            await self.send_cmd(
-                "Page.setDownloadBehavior",
-                {"behavior": "allow", "downloadPath": _get_downloads_dir()},
-                timeout=1.5,
-            )
-        except Exception:
-            pass
+        await self._configure_downloads()
         try:
             win = await self.send_cmd("Browser.getWindowForTarget", {}, timeout=1.5)
             wid = win.get("windowId")
@@ -2360,6 +2465,13 @@ class _CdpPageBridge:
                             }
                         )
                     )
+                elif method in (
+                    "Page.downloadWillBegin",
+                    "Browser.downloadWillBegin",
+                    "Page.downloadProgress",
+                    "Browser.downloadProgress",
+                ):
+                    await self._handle_cdp_download_event(method, params)
                 elif method == "Runtime.consoleAPICalled":
                     if params.get("type") == "error":
                         parts = [
