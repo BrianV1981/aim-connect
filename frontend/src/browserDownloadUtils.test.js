@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { describeDownloadEvent } from './browserFrameUtils.js';
+import { describeDownloadEvent, resolveDownloadDirPresets } from './browserFrameUtils.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -43,4 +43,21 @@ test('BrowserPane fetches downloads when opened and surfaces download_event & st
   assert.match(paneJsx, /msg\.type === 'download_event'/);
   assert.match(paneJsx, /describeDownloadEvent/);
   assert.match(paneJsx, /downloadNotice/);
+});
+
+test('resolveDownloadDirPresets builds root and default folder presets (#399)', () => {
+  const presets = resolveDownloadDirPresets({
+    home_downloads_dir: '/home/user/Downloads',
+    default_download_dir: '/home/user/Downloads/aim-browser',
+  });
+  assert.equal(presets.length, 2);
+  assert.equal(presets[0].path, '/home/user/Downloads');
+  assert.equal(presets[1].path, '/home/user/Downloads/aim-browser');
+});
+
+test('BrowserPane wires Download Folder settings modal and chrome://settings shortcut (#399)', () => {
+  const paneJsx = fs.readFileSync(path.join(__dirname, 'components', 'BrowserPane.jsx'), 'utf8');
+  assert.match(paneJsx, /\/api\/browser\/settings/);
+  assert.match(paneJsx, /showDownloadSettingsModal/);
+  assert.match(paneJsx, /chrome:\/\/settings/);
 });

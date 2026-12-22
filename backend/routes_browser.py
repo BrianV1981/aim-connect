@@ -11,6 +11,7 @@ import shutil
 import signal
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -105,10 +106,104 @@ def _is_writable_directory(path: str) -> bool:
         return False
 
 
+def _browser_settings_path() -> str:
+    return os.path.join(_get_state_dir(), "browser_settings.json")
+
+
+def _read_browser_settings() -> dict:
+    raw = _read_json_file(_browser_settings_path(), {})
+    return raw if isinstance(raw, dict) else {}
+
+
+def _write_browser_settings(settings: dict) -> None:
+    _write_json_atomic(_browser_settings_path(), settings)
+
+
+_DISALLOWED_DOWNLOAD_PREFIXES = (
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/boot",
+    "/root",
+    "/var",
+    "/run",
+)
+
+
+def _expand_home_path(raw_path: str) -> str:
+    p = (raw_path or "").strip()
+    if p == "~":
+        return HOME_DIR
+    if p.startswith("~/"):
+        return os.path.join(HOME_DIR, p[2:])
+    return p
+
+
+def _validate_download_dir_candidate(raw_path: str) -> str:
+    """Validate a custom browser download folder path (#399)."""
+    expanded = _expand_home_path(raw_path)
+    if not expanded:
+        return ""
+    if not os.path.isabs(expanded):
+        raise ValueError("Download folder must be an absolute path or start with ~/")
+    if ".." in expanded.replace("\\", "/").split("/"):
+        raise ValueError("Path traversal ('..') is not allowed in download folder")
+    candidate = os.path.abspath(expanded)
+    resolved = os.path.realpath(candidate)
+
+    for target_check in (candidate, resolved):
+        for prefix in _DISALLOWED_DOWNLOAD_PREFIXES:
+            if target_check == prefix or target_check.startswith(prefix + os.sep):
+                raise ValueError(f"Download folder cannot point to protected system directory ({prefix})")
+
+    protected_home_dirs = (
+        os.path.join(HOME_DIR, ".ssh"),
+        os.path.join(HOME_DIR, ".gnupg"),
+        os.path.join(HOME_DIR, ".aim"),
+    )
+    for pdir in protected_home_dirs:
+        p_abs = os.path.abspath(pdir)
+        p_real = os.path.realpath(pdir)
+        if candidate == p_abs or candidate.startswith(p_abs + os.sep) or resolved == p_real or resolved.startswith(p_real + os.sep):
+            raise ValueError("Download folder cannot point inside protected credential/state directories")
+
+    allowed_roots = [
+        os.path.abspath(HOME_DIR),
+        os.path.realpath(HOME_DIR),
+        "/mnt",
+        os.path.abspath(tempfile.gettempdir()),
+        os.path.realpath(tempfile.gettempdir()),
+    ]
+    extra_root = (os.environ.get("AIM_EXTRA_ALLOWED_ROOT") or "").strip()
+    if extra_root:
+        allowed_roots.extend([os.path.abspath(extra_root), os.path.realpath(extra_root)])
+
+    if not any(
+        candidate == r or candidate.startswith(r + os.sep) or resolved == r or resolved.startswith(r + os.sep)
+        for r in allowed_roots
+        if r
+    ):
+        raise ValueError("Download folder must reside within your home directory, /mnt, or allowed root")
+
+    if os.path.exists(candidate) and not os.path.isdir(candidate):
+        raise ValueError("Download target exists and is not a directory")
+    if not _is_writable_directory(candidate):
+        raise ValueError(f"Download folder is not writable or has a broken symlink: {candidate}")
+    return candidate
+
+
 def _resolve_downloads_dir_with_status() -> tuple[str, str | None]:
-    """Resolve browser download directory, falling back safely if primary hits ELOOP or read-only (#398)."""
+    """Resolve browser download directory, falling back safely if primary hits ELOOP or read-only (#398, #399)."""
     custom = (os.environ.get("AIM_BROWSER_DOWNLOAD_DIR") or "").strip()
-    primary = os.path.abspath(custom) if custom else os.path.join(HOME_DIR, "Downloads", "aim-browser")
+    default_dir = os.path.join(HOME_DIR, "Downloads", "aim-browser")
+    saved_dir = str(_read_browser_settings().get("download_dir") or "").strip() if not custom else ""
+    primary = os.path.abspath(custom) if custom else (os.path.abspath(saved_dir) if saved_dir else default_dir)
     if _is_writable_directory(primary):
         return primary, None
     fallback = os.path.join(HOME_DIR, ".cache", "aim-connect", "browser-downloads")
@@ -1929,6 +2024,62 @@ async def save_annotated_or_pasted_screenshot(req: SaveShotImageRequest):
         "dims": f"{width}x{height}",
         "bytes": len(png_bytes),
     }
+
+
+class BrowserSettingsUpdateRequest(BaseModel):
+    download_dir: str = ""
+
+
+def _build_browser_settings_payload() -> dict:
+    env_custom = (os.environ.get("AIM_BROWSER_DOWNLOAD_DIR") or "").strip()
+    saved_dir = str(_read_browser_settings().get("download_dir") or "").strip()
+    default_dir = os.path.join(HOME_DIR, "Downloads", "aim-browser")
+    home_dl_dir = os.path.join(HOME_DIR, "Downloads")
+    eff_dir, dl_warn = _resolve_downloads_dir_with_status()
+    payload: dict[str, Any] = {
+        "download_dir": saved_dir or default_dir,
+        "effective_download_dir": eff_dir,
+        "default_download_dir": default_dir,
+        "home_downloads_dir": home_dl_dir,
+        "env_override": bool(env_custom),
+    }
+    if dl_warn:
+        payload["warning"] = dl_warn
+    return payload
+
+
+@router.get("/api/browser/settings", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def get_browser_settings():
+    """Return configured Co-Pilot browser download folder settings (#399)."""
+    return _build_browser_settings_payload()
+
+
+@router.put("/api/browser/settings", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def update_browser_settings(req: BrowserSettingsUpdateRequest):
+    """Persist custom Co-Pilot browser download folder and apply live to open CDP tabs (#399)."""
+    raw = (req.download_dir or "").strip()
+    if not raw:
+        clean_dir = ""
+    else:
+        try:
+            clean_dir = _validate_download_dir_candidate(raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    cur = _read_browser_settings()
+    if clean_dir:
+        cur["download_dir"] = clean_dir
+    else:
+        cur.pop("download_dir", None)
+    _write_browser_settings(cur)
+
+    for bridge in list(_ACTIVE_BROWSER_BRIDGES):
+        try:
+            await bridge._configure_downloads()
+        except Exception:
+            pass
+
+    return _build_browser_settings_payload()
 
 
 @router.get("/api/browser/downloads", dependencies=[Depends(verify_token), Depends(require_admin)])

@@ -165,3 +165,23 @@ export function describeDownloadEvent(ev) {
     message: `Downloading ${filename}${pct}...`,
   };
 }
+
+/**
+ * Build quick download-folder preset options from `/api/browser/settings` (#399).
+ */
+export function resolveDownloadDirPresets(settings) {
+  if (!settings || typeof settings !== 'object') return [];
+  const homeDl = String(settings.home_downloads_dir || '').trim();
+  const defDl = String(settings.default_download_dir || '').trim();
+  const seen = new Set();
+  const presets = [];
+  if (homeDl) {
+    seen.add(homeDl);
+    presets.push({ id: 'root', label: 'Downloads Root', path: homeDl });
+  }
+  if (defDl && !seen.has(defDl)) {
+    seen.add(defDl);
+    presets.push({ id: 'default', label: 'Default (aim-browser)', path: defDl });
+  }
+  return presets;
+}

@@ -16,6 +16,7 @@ import {
   describeBlankBrowserTabState,
   describeDownloadEvent,
   isBlankBrowserTabUrl,
+  resolveDownloadDirPresets,
   resolveScreencastFrameSrc,
   shouldAutoEnableOperatorControl,
   shouldHandleDocumentPaste,
@@ -61,6 +62,11 @@ export default function BrowserPane({
   const [downloads, setDownloads] = useState([]);
   const [dismissedDownloadIds, setDismissedDownloadIds] = useState([]);
   const [downloadNotice, setDownloadNotice] = useState(null);
+  const [browserSettings, setBrowserSettings] = useState(null);
+  const [showDownloadSettingsModal, setShowDownloadSettingsModal] = useState(false);
+  const [downloadDirInput, setDownloadDirInput] = useState('');
+  const [savingDownloadSettings, setSavingDownloadSettings] = useState(false);
+  const [downloadSettingsError, setDownloadSettingsError] = useState('');
   const [draggingTabId, setDraggingTabId] = useState('');
   const [dragOverTabId, setDragOverTabId] = useState('');
   const [stoppingDaemon, setStoppingDaemon] = useState(false);
@@ -1413,6 +1419,16 @@ export default function BrowserPane({
     sendWs({ type: 'navigate', url: fav.url });
   };
 
+  const fetchBrowserSettings = useCallback(async () => {
+    try {
+      const res = await fetch('/api/browser/settings');
+      if (res.ok) {
+        const data = await res.json();
+        setBrowserSettings(data);
+      }
+    } catch {}
+  }, []);
+
   const fetchDownloads = useCallback(async () => {
     try {
       const res = await fetch('/api/browser/downloads');
@@ -1429,10 +1445,60 @@ export default function BrowserPane({
   useEffect(() => {
     if (!isOpen) return undefined;
     fetchDownloads();
+    fetchBrowserSettings();
     if (!showDownloadsPopover && !hasStreamingDl) return undefined;
     const timer = setInterval(fetchDownloads, 3000);
     return () => clearInterval(timer);
-  }, [isOpen, showDownloadsPopover, hasStreamingDl, fetchDownloads]);
+  }, [isOpen, showDownloadsPopover, hasStreamingDl, fetchDownloads, fetchBrowserSettings]);
+
+  const handleOpenDownloadSettingsModal = () => {
+    const currentDir =
+      browserSettings?.effective_download_dir ||
+      browserSettings?.download_dir ||
+      browserSettings?.default_download_dir ||
+      '';
+    setDownloadDirInput(currentDir);
+    setDownloadSettingsError('');
+    setShowDownloadsPopover(false);
+    setShowDownloadSettingsModal(true);
+    fetchBrowserSettings();
+  };
+
+  const handleSaveDownloadDir = async (nextDir) => {
+    setSavingDownloadSettings(true);
+    setDownloadSettingsError('');
+    try {
+      const res = await fetch('/api/browser/settings', {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify({ download_dir: String(nextDir ?? '') }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setDownloadSettingsError(data?.detail || `HTTP ${res.status}`);
+        return;
+      }
+      setBrowserSettings(data);
+      setDownloadDirInput(data.effective_download_dir || '');
+      setShowDownloadSettingsModal(false);
+      setStatusMsg(`Download folder set to ${data.effective_download_dir}`);
+      setTimeout(() => setStatusMsg(''), 3500);
+      fetchDownloads();
+    } catch (err) {
+      setDownloadSettingsError(err?.message || 'Failed to update download folder');
+    } finally {
+      setSavingDownloadSettings(false);
+    }
+  };
+
+  const handleOpenChromeSettings = async () => {
+    setShowDownloadsPopover(false);
+    setShowDownloadSettingsModal(false);
+    if (!daemonRunning) {
+      await handleStartBrowser();
+    }
+    await handleNewTab('chrome://settings');
+  };
 
   const handleOpenExternalBrowser = () => {
     const targetUrl = candidateUrl && candidateUrl !== 'about:blank' ? candidateUrl : 'https://example.com';
@@ -2028,7 +2094,7 @@ export default function BrowserPane({
 
           {visibleDownloads.length === 0 ? (
             <div style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-muted)', padding: '8px 2px' }}>
-              No recent downloads in ~/Downloads/aim-browser.
+              No recent downloads in {browserSettings?.effective_download_dir || '~/Downloads/aim-browser'}.
             </div>
           ) : (
             visibleDownloads.map((d) => (
@@ -2116,8 +2182,182 @@ export default function BrowserPane({
             ))
           )}
 
-          <div style={{ fontFamily: 'var(--font-mono)', fontSize: '9.5px', color: 'var(--text-muted)', paddingTop: '2px' }}>
-            DIR: ~/Downloads/aim-browser (--headless=new CDP)
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px',
+              paddingTop: '4px',
+              borderTop: '1px solid var(--border-hairline)',
+              flexWrap: 'wrap',
+            }}
+          >
+            <span
+              style={{
+                fontFamily: 'var(--font-mono)',
+                fontSize: '9.5px',
+                color: 'var(--text-muted)',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                maxWidth: '210px',
+              }}
+              title={browserSettings?.effective_download_dir || '~/Downloads/aim-browser'}
+            >
+              DIR: {browserSettings?.effective_download_dir || '~/Downloads/aim-browser'}
+            </span>
+            <div style={{ display: 'flex', gap: '4px' }}>
+              <button
+                type="button"
+                className="fav-chip"
+                onClick={handleOpenDownloadSettingsModal}
+                title="Change where Co-Pilot Chrome saves downloaded files"
+              >
+                CHANGE FOLDER
+              </button>
+              <button
+                type="button"
+                className="fav-chip"
+                onClick={handleOpenChromeSettings}
+                title="Open chrome://settings inside Co-Pilot Browser"
+              >
+                CHROME SETTINGS
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showDownloadSettingsModal && (
+        <div
+          className="modal-backdrop"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(2, 6, 12, 0.72)',
+            zIndex: 1200,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+          }}
+          onClick={() => setShowDownloadSettingsModal(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Co-Pilot Download Folder Settings"
+            style={{
+              width: '100%',
+              maxWidth: '480px',
+              background: 'var(--bg-elevated, #0b1220)',
+              border: '1px solid var(--border-accent, rgba(0, 255, 163, 0.35))',
+              borderRadius: '10px',
+              padding: '16px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '12px',
+              boxShadow: '0 20px 50px rgba(0,0,0,0.6)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11.5px', fontWeight: 700, color: 'var(--accent)', letterSpacing: '0.08em' }}>
+                CO-PILOT DOWNLOAD FOLDER
+              </span>
+              <button
+                type="button"
+                className="ghost-btn"
+                style={{ height: '22px', padding: '0 6px' }}
+                onClick={() => setShowDownloadSettingsModal(false)}
+                aria-label="Close download folder modal"
+              >
+                ×
+              </button>
+            </div>
+
+            <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-muted)', lineHeight: 1.45 }}>
+              Co-Pilot Chrome routes all downloads directly to this server folder (applied immediately to open tabs).
+              {browserSettings?.env_override && (
+                <div style={{ marginTop: '4px', color: '#fbbf24' }}>
+                  Note: AIM_BROWSER_DOWNLOAD_DIR environment variable is set and overrides saved settings.
+                </div>
+              )}
+            </div>
+
+            {resolveDownloadDirPresets(browserSettings).length > 0 && (
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                {resolveDownloadDirPresets(browserSettings).map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`fav-chip ${downloadDirInput === preset.path ? 'active' : ''}`}
+                    onClick={() => setDownloadDirInput(preset.path)}
+                    title={preset.path}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSaveDownloadDir(downloadDirInput);
+              }}
+              style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
+            >
+              <input
+                type="text"
+                className="cp-url-input"
+                value={downloadDirInput}
+                onChange={(e) => setDownloadDirInput(e.target.value)}
+                placeholder="~/Downloads or ~/Downloads/aim-browser"
+                aria-label="Download folder path"
+                autoFocus
+              />
+              {downloadSettingsError && (
+                <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: '#fca5a5' }}>
+                  {downloadSettingsError}
+                </div>
+              )}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="fav-chip"
+                  onClick={handleOpenChromeSettings}
+                  title="Open chrome://settings in a new Co-Pilot tab"
+                >
+                  OPEN chrome://settings
+                </button>
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <button
+                    type="button"
+                    className="fav-chip"
+                    disabled={savingDownloadSettings}
+                    onClick={() => handleSaveDownloadDir('')}
+                  >
+                    RESET DEFAULT
+                  </button>
+                  <button
+                    type="button"
+                    className="fav-chip"
+                    onClick={() => setShowDownloadSettingsModal(false)}
+                  >
+                    CANCEL
+                  </button>
+                  <button
+                    type="submit"
+                    className="subbar-util-btn active"
+                    disabled={savingDownloadSettings}
+                  >
+                    {savingDownloadSettings ? 'SAVING...' : 'SAVE FOLDER'}
+                  </button>
+                </div>
+              </div>
+            </form>
           </div>
         </div>
       )}
