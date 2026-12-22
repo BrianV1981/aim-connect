@@ -509,6 +509,25 @@ def list_files(path: str = DEFAULT_WORKSPACE) -> dict:
     except Exception as e:
         return handle_file_error(e)
 
+@router.get("/api/file/stat", dependencies=[Depends(verify_token), Depends(require_admin)])
+def stat_file(path: str):
+    """Return lightweight mtime & byte size metadata for open-tab disk-sync checks (#397)."""
+    try:
+        safe_path = secure_path(path, allow_home=True)
+        if os.path.isdir(safe_path):
+            raise IsADirectoryError(f"Is a directory: {path}")
+        if not os.path.isfile(safe_path):
+            raise FileNotFoundError(f"File not found: {path}")
+        st = os.stat(safe_path)
+        return {
+            "path": safe_path,
+            "mtime": st.st_mtime,
+            "size_bytes": st.st_size,
+        }
+    except Exception as e:
+        return handle_file_error(e)
+
+
 @router.get("/api/file", dependencies=[Depends(verify_token), Depends(require_admin)])
 def read_file(path: str):
     try:

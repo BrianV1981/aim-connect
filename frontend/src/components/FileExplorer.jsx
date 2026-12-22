@@ -22,6 +22,11 @@ import {
   appendTabWithLimitAndRevoke,
   createAsyncRequestGate,
 } from '../asyncSessionGuards';
+import {
+  FILE_DISK_POLL_MS,
+  decideDiskSyncAction,
+  isSyncableFileTab,
+} from '../fileSyncUtils';
 
 const MAX_TABS = 20;
 
@@ -302,6 +307,11 @@ export default function FileExplorer({
   }, []);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || null;
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const activeTabIdRef = useRef(activeTabId);
+  activeTabIdRef.current = activeTabId;
+  const syncInFlightRef = useRef(new Set());
 
   const revokeTrackedBlobUrls = useCallback(() => {
     const urls = blobUrlsRef.current;
@@ -565,6 +575,7 @@ export default function FileExplorer({
             setShowMobileTree(false);
           }
           expandAncestorsToFile(existingReader.path, rootPath);
+          void syncTabFromDisk(existingReader);
           return;
         }
       } else {
@@ -575,6 +586,7 @@ export default function FileExplorer({
             setShowMobileTree(false);
           }
           expandAncestorsToFile(existing.path, rootPath);
+          void syncTabFromDisk(existing);
           return;
         }
       }
@@ -994,29 +1006,39 @@ export default function FileExplorer({
     }
   };
 
-  const reloadActiveTabFromDisk = async () => {
-    if (!activeTab) return;
-    if (activeTab.type === 'diff') {
-      await openDiffTab(activeTab.path);
+  const reloadTabFromDisk = useCallback(async (targetTab = activeTab) => {
+    if (!targetTab) return;
+    if (targetTab.type === 'diff') {
+      await openDiffTab(targetTab.path);
       return;
     }
-    if (activeTab.type === 'image' || activeTab.type === 'audio' || activeTab.type === 'video') {
+    if (targetTab.type === 'image' || targetTab.type === 'audio' || targetTab.type === 'video') {
       try {
-        const res = await fetch(`/api/file/raw?path=${encodeURIComponent(activeTab.path)}`);
-        if (!res.ok) return;
-        const blob = await res.blob();
+        const [rawRes, statRes] = await Promise.all([
+          fetch(`/api/file/raw?path=${encodeURIComponent(targetTab.path)}`),
+          fetch(`/api/file/stat?path=${encodeURIComponent(targetTab.path)}`).catch(() => null),
+        ]);
+        if (!rawRes.ok) return;
+        const blob = await rawRes.blob();
+        const statData = statRes && statRes.ok ? await statRes.json().catch(() => null) : null;
         const nextBlobUrl = URL.createObjectURL(blob);
         blobUrlsRef.current.add(nextBlobUrl);
-        if (activeTab.blobUrl) {
+        if (targetTab.blobUrl) {
           try {
-            URL.revokeObjectURL(activeTab.blobUrl);
+            URL.revokeObjectURL(targetTab.blobUrl);
           } catch {}
-          blobUrlsRef.current.delete(activeTab.blobUrl);
+          blobUrlsRef.current.delete(targetTab.blobUrl);
         }
         setTabs((prev) =>
           prev.map((t) =>
-            t.id === activeTab.id
-              ? { ...t, blobUrl: nextBlobUrl, sizeBytes: blob.size, mimeType: blob.type || t.mimeType }
+            t.id === targetTab.id && t.path === targetTab.path
+              ? {
+                  ...t,
+                  blobUrl: nextBlobUrl,
+                  sizeBytes: blob.size,
+                  mtime: typeof statData?.mtime === 'number' ? statData.mtime : t.mtime,
+                  mimeType: blob.type || t.mimeType,
+                }
               : t
           )
         );
@@ -1024,12 +1046,12 @@ export default function FileExplorer({
       return;
     }
     try {
-      const res = await fetch(`/api/file?path=${encodeURIComponent(activeTab.path)}`);
+      const res = await fetch(`/api/file?path=${encodeURIComponent(targetTab.path)}`);
       const data = await res.json();
       if (res.status === 415 || res.status === 413 || data?.is_binary) {
         setTabs((prev) =>
           prev.map((t) =>
-            t.id === activeTab.id
+            t.id === targetTab.id && t.path === targetTab.path
               ? {
                   ...t,
                   type: 'binary',
@@ -1046,13 +1068,14 @@ export default function FileExplorer({
       if (data.content !== undefined) {
         setTabs((prev) =>
           prev.map((t) =>
-            t.id === activeTab.id
+            t.id === targetTab.id && t.path === targetTab.path
               ? {
                   ...t,
                   type: 'file',
                   content: data.content,
                   savedContent: data.content,
                   mtime: data.mtime || null,
+                  language: data.language || t.language || 'markdown',
                   conflict: null,
                 }
               : t
@@ -1062,7 +1085,72 @@ export default function FileExplorer({
     } catch (e) {
       console.error('Failed to reload file', e);
     }
-  };
+  }, [activeTab]);
+
+  const reloadActiveTabFromDisk = () => reloadTabFromDisk(activeTab);
+
+  const syncTabFromDisk = useCallback(async (targetTab) => {
+    if (!isSyncableFileTab(targetTab)) return;
+    const syncKey = `${targetTab.id}::${targetTab.path}`;
+    if (syncInFlightRef.current.has(syncKey)) return;
+    syncInFlightRef.current.add(syncKey);
+    try {
+      const res = await fetch(`/api/file/stat?path=${encodeURIComponent(targetTab.path)}`);
+      if (!res.ok) return;
+      const statData = await res.json();
+      const latestTab = tabsRef.current.find(
+        (t) => t.id === targetTab.id && t.path === targetTab.path
+      );
+      const action = decideDiskSyncAction(latestTab, statData);
+      if (action === 'reload') {
+        await reloadTabFromDisk(latestTab);
+      } else if (action === 'conflict') {
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === latestTab.id && t.path === latestTab.path
+              ? {
+                  ...t,
+                  conflict: 'File was modified on disk by another process.',
+                }
+              : t
+          )
+        );
+      }
+    } catch {
+      // Ignore transient stat poll errors
+    } finally {
+      syncInFlightRef.current.delete(syncKey);
+    }
+  }, [reloadTabFromDisk]);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const syncCurrentActive = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const current = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+      if (current) {
+        void syncTabFromDisk(current);
+      }
+    };
+    syncCurrentActive();
+    const timer = setInterval(syncCurrentActive, FILE_DISK_POLL_MS);
+    const handleVisibilityOrFocus = () => syncCurrentActive();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleVisibilityOrFocus);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    }
+    return () => {
+      clearInterval(timer);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleVisibilityOrFocus);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      }
+    };
+  }, [isOpen, activeTabId, activeTab?.path, syncTabFromDisk]);
 
   const saveActiveTab = async (forceOverwrite = false) => {
     if (!activeTab || activeTab.type !== 'file') return;
@@ -1142,6 +1230,9 @@ export default function FileExplorer({
       await fetchDirectoryEntries(d);
     }
     loadGitStatus();
+    if (activeTab) {
+      void syncTabFromDisk(activeTab);
+    }
   };
 
   const createItem = async (isDir) => {
@@ -1776,6 +1867,7 @@ export default function FileExplorer({
                         });
                       } else {
                         setActiveTabId(t.id);
+                        void syncTabFromDisk(t);
                       }
                     }}
                     title={t.path}

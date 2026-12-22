@@ -896,6 +896,16 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
     const dedup = Array.from(new Map(entries.map((e) => [e.path, e])).values());
     return { status: 200, body: { current_path: dir, parent_path: '/workspace', items: dedup } };
   }
+  if (path === '/api/file/stat' && m === 'GET') {
+    const fpath = parsed.searchParams.get('path') || '/workspace/aim-connect/README.md';
+    const entry = state.filesByPath[fpath] || {
+      content: `# ${fpath.split('/').pop()}\n`,
+      language: 'markdown',
+      mtime: 1733076000,
+    };
+    const size = typeof entry.content === 'string' ? entry.content.length : 0;
+    return { status: 200, body: { path: fpath, mtime: entry.mtime || 1733076000, size_bytes: size } };
+  }
   if (path === '/api/file' && m === 'GET') {
     const fpath = parsed.searchParams.get('path') || '/workspace/aim-connect/README.md';
     const entry = state.filesByPath[fpath] || {
