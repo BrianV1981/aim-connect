@@ -179,6 +179,50 @@ export function resolveGateBannerModel(fleetItem) {
     };
   }
 
+  if (kind === 'cursor_list') {
+    const rawOpts = Array.isArray(gate?.options) ? gate.options : [];
+    const fallbackSel = rawOpts.findIndex((o) => Boolean(o?.selected));
+    const selectedIndex = Number.isInteger(gate?.selected_index)
+      ? gate.selected_index
+      : fallbackSel >= 0
+        ? fallbackSel
+        : 0;
+    const optionCards = rawOpts.slice(0, 12).map((opt, idx) => {
+      const optIndex = Number.isInteger(opt?.index) ? opt.index : idx;
+      const delta = optIndex - selectedIndex;
+      const arrowSeq =
+        delta < 0 ? '\x1b[A'.repeat(-delta) : delta > 0 ? '\x1b[B'.repeat(delta) : '';
+      return {
+        id: `cursor-opt-${optIndex}`,
+        key: String(opt?.key || optIndex + 1),
+        label: String(opt?.label || '').trim(),
+        description: String(opt?.description || '').trim(),
+        payload: `${arrowSeq}\r`,
+        selected: Boolean(opt?.selected || optIndex === selectedIndex),
+        checked: false,
+        disabled: Boolean(opt?.disabled),
+        isWriteIn: false,
+      };
+    });
+    return {
+      kind: 'cursor_list',
+      title: String(gate?.title || 'SELECT ITEM').trim().toUpperCase(),
+      question,
+      details,
+      multiSelect: false,
+      writeInActive: false,
+      hasWriteIn: false,
+      writeInKey: '',
+      optionCards,
+      actions: [
+        { id: 'cursor-up', label: '↑ UP', payload: '\x1b[A', variant: 'secondary' },
+        { id: 'cursor-down', label: '↓ DOWN', payload: '\x1b[B', variant: 'secondary' },
+        { id: 'cursor-select', label: 'SELECT (ENTER)', payload: '\r', variant: 'primary' },
+        { id: 'cursor-cancel', label: 'CANCEL (ESC)', payload: '\x1b', variant: 'danger' },
+      ],
+    };
+  }
+
   if (kind === 'numbered_choice' && Array.isArray(gate?.options) && gate.options.length >= 2) {
     const directDigit = Boolean(gate?.direct_digit);
     const numActions = gate.options.slice(0, 6).map((opt, idx) => ({

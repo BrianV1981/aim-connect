@@ -5377,6 +5377,11 @@ mark.find-hit-mark.active-hit {
   background: rgba(var(--accent-rgb), 0.11);
 }
 
+.chat-gate-option-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .chat-gate-opt-key {
   flex-shrink: 0;
   min-width: 19px;

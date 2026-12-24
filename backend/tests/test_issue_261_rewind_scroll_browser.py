@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
+import routes_forensics
 
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[2]
@@ -121,6 +122,8 @@ def test_live_turns_and_history_cleanly_erase_rewound_step_index_ranges(
 
     monkeypatch.setenv("AIM_AGY_APP_DATA_DIR", str(agy_dir))
     monkeypatch.setenv("AIM_FORENSICS_DIR", str(tmp_path / "empty_vault"))
+    monkeypatch.setattr(routes_forensics, "_detect_active_session_pane_hint", lambda *_a, **_kw: (None, None))
+    monkeypatch.setattr(routes_forensics, "_detect_active_pane_session_id", lambda *_a, **_kw: None)
 
     resp = client.get(
         "/api/sessions/aim-connect/live-turns",
@@ -199,6 +202,8 @@ def test_live_turns_immediately_erases_rewound_steps_via_sqlite_ceiling_before_n
 
     monkeypatch.setenv("AIM_AGY_APP_DATA_DIR", str(agy_dir))
     monkeypatch.setenv("AIM_FORENSICS_DIR", str(tmp_path / "empty_vault_b"))
+    monkeypatch.setattr(routes_forensics, "_detect_active_session_pane_hint", lambda *_a, **_kw: (None, None))
+    monkeypatch.setattr(routes_forensics, "_detect_active_pane_session_id", lambda *_a, **_kw: None)
 
     resp = client.get(
         "/api/sessions/aim-connect/live-turns",

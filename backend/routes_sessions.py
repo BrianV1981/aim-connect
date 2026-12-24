@@ -45,11 +45,11 @@ THINKING_TEXT_RE = re.compile(
 OPENCODE_BUSY_BAR_RE = re.compile(r"[⬝■]{4,}")
 GROK_BUSY_ROW_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟]\s+\S.*\[stop\]")
 WAITING_TEXT_RE = re.compile(
-    r"(?:\[[yY]/[nN]\]|\(y/n\)|\(yes/no\)|Allow once|Allow always|Permission required|Confirm\s+Cancel|Tell OpenCode what to do differently|Do you want to proceed|Select an option|Enter to select|Approve\?|Proceed\?|↑/↓\s*Navigate|\benter\s+Select\b|\bspace\s+Toggle\b|\besc\s+Skip\b|\btab\s+Amend\b|\benter\s+Submit(?:\s+All)?\s*·\s*esc\b|\bYour answer:|⇆\s*tab\b|\benter\s+confirm\b|\besc\s+dismiss\b)",
+    r"(?:\[[yY]/[nN]\]|\(y/n\)|\(yes/no\)|Allow once|Allow always|Permission required|Confirm\s+Cancel|Tell OpenCode what to do differently|Do you want to proceed|Select an option|Enter to select|Enter to continue|Esc to exit|y/enter\s+confirm|n/esc\s+cancel|Approve\?|Proceed\?|↑/↓\s*(?:to\s+)?Navigate|\benter\s+Select\b|\bspace\s+Toggle\b|\besc\s+Skip\b|\btab\s+Amend\b|\benter\s+Submit(?:\s+All)?\s*·\s*esc\b|\bYour answer:|⇆\s*tab\b|\benter\s+confirm\b|\besc\s+dismiss\b)",
     re.IGNORECASE,
 )
 _AGY_MODAL_PROMPT_RE = re.compile(
-    r"(?:^Question\s+\d+/\d+:|^Accept this file edit\?|^Allow access to this file\?|Allow sandbox bypass for command|Confirm the command is safe to run|^Run this command\?|^Allow administrator elevation\?|^Grant requested permission\?|^Allow creation of this file\?)",
+    r"(?:^Question\s+\d+/\d+:|^Accept this file edit\?|^Allow access to this file\?|Allow sandbox bypass for command|Confirm the command is safe to run|^Run this command\?|^Allow administrator elevation\?|^Grant requested permission\?|^Allow creation of this file\?|^Rewind\s+Conversation|^Rewind\s+to:)",
     re.IGNORECASE,
 )
 ERROR_TEXT_RE = re.compile(
@@ -279,6 +279,19 @@ _OPENCODE_QUESTION_HINT_RE = re.compile(
 )
 _OPENCODE_QUESTION_OPTION_RE = re.compile(r"^(?P<key>[1-9])[.)]\s+(?P<label>.+)$")
 _OPENCODE_QUESTION_TAB_SPLIT_RE = re.compile(r"\s{2,}")
+_REWIND_HEADER_RE = re.compile(
+    r"^Rewind(?:\s+Conversation(?:\s+\(chat only\))?|\s+to:|\s+conversation.*)?$",
+    re.IGNORECASE,
+)
+_CURSOR_LIST_FOOTER_RE = re.compile(
+    r"(?:↑/↓\s*(?:to\s+)?navigate|\benter\s+to\s+(?:select|continue|rewind)\b|\besc\s+to\s+(?:cancel|exit|close)\b|y/enter\s+confirm|n/esc\s+cancel|\benter\s+confirm\b)",
+    re.IGNORECASE,
+)
+_CURSOR_ROW_PREFIX_RE = re.compile(r"^(?P<cursor>[❯>▶›])\s+(?P<label>.+)$")
+_DISABLED_REWIND_ROW_RE = re.compile(
+    r"(?:can't rewind here|cleared to save space|still sending)",
+    re.IGNORECASE,
+)
 
 
 def _strip_gate_line(raw: str) -> str:
@@ -618,6 +631,109 @@ def _extract_agy_question_gate(tail: list[str]) -> dict | None:
     }
 
 
+def _extract_cursor_list_or_rewind_gate(tail: list[str]) -> dict | None:
+    """Parse /rewind turn pickers, Rewind confirm prompts, and cursor-navigated TUI lists (#401)."""
+    if not tail:
+        return None
+    tail_joined = "\n".join(tail)
+    has_footer = bool(_CURSOR_LIST_FOOTER_RE.search(tail_joined))
+    header_idx: int | None = None
+    header_title = ""
+    for i in range(len(tail) - 1, -1, -1):
+        cleaned = _strip_gate_line(tail[i])
+        if _REWIND_HEADER_RE.match(cleaned):
+            header_idx = i
+            header_title = cleaned.rstrip(":")
+            break
+
+    if header_idx is None and not has_footer:
+        return None
+
+    start_idx = header_idx + 1 if header_idx is not None else max(0, len(tail) - 20)
+    slice_rows = tail[start_idx:]
+
+    # Trim footer hints from bottom
+    end_idx = len(slice_rows)
+    while end_idx > 0:
+        cand = _strip_gate_line(slice_rows[end_idx - 1])
+        if not cand or HORIZONTAL_BORDER_RE.match(cand) or _CURSOR_LIST_FOOTER_RE.search(cand) or _AGY_GATE_HINT_OR_STATUS_RE.search(cand):
+            end_idx -= 1
+            continue
+        break
+
+    body_rows = slice_rows[:end_idx]
+    is_rewind = header_idx is not None
+    raw_items: list[dict] = []
+    has_cursor = False
+
+    for raw_ln in body_rows:
+        stripped_borders = raw_ln.strip(_GATE_BORDER_STRIP)
+        if not stripped_borders or HORIZONTAL_BORDER_RE.match(stripped_borders):
+            continue
+        if _is_tui_chrome_line(stripped_borders):
+            continue
+        m_cur = _CURSOR_ROW_PREFIX_RE.match(stripped_borders.strip())
+        if m_cur:
+            has_cursor = True
+            label = m_cur.group("label").strip()
+            raw_items.append(
+                {
+                    "label": label,
+                    "selected": True,
+                    "disabled": bool(_DISABLED_REWIND_ROW_RE.search(label)),
+                }
+            )
+        else:
+            label = stripped_borders.strip()
+            if label:
+                raw_items.append(
+                    {
+                        "label": label,
+                        "selected": False,
+                        "disabled": bool(_DISABLED_REWIND_ROW_RE.search(label)),
+                    }
+                )
+
+    # Case 1: Cursor-selected list (/rewind turn list, Rewind to:, etc.)
+    if (has_cursor and len(raw_items) >= 2) or (is_rewind and has_cursor and len(raw_items) >= 1):
+        selected_idx = next((idx for idx, it in enumerate(raw_items) if it["selected"]), 0)
+        options = [
+            {
+                "key": str(idx + 1),
+                "index": idx,
+                "label": it["label"][:240],
+                "selected": idx == selected_idx,
+                "disabled": it["disabled"],
+            }
+            for idx, it in enumerate(raw_items[:12])
+        ]
+        return {
+            "kind": "cursor_list",
+            "title": header_title or "Select Item",
+            "question": (
+                "Select a turn or session checkpoint to rewind to:"
+                if is_rewind
+                else "Select an item to continue:"
+            ),
+            "details": [],
+            "selected_index": selected_idx,
+            "options": options,
+        }
+
+    # Case 2: Rewind Conversation confirmation step (`y/enter confirm · n/esc cancel`, no cursor list)
+    if is_rewind or re.search(r"y/enter\s+confirm", tail_joined, re.IGNORECASE):
+        summary = " · ".join(it["label"][:180] for it in raw_items[:3]) if raw_items else "Confirm rewind action?"
+        return {
+            "kind": "opencode_confirm",
+            "title": header_title or "Rewind Conversation",
+            "question": summary,
+            "details": [it["label"][:200] for it in raw_items[3:6]],
+            "options": [],
+        }
+
+    return None
+
+
 def extract_waiting_gate_info(lines: list[str], vessel: str = "") -> dict | None:
     """Extract structured question, details, and gate kind from a WAITING terminal pane (#308)."""
     if not lines:
@@ -778,6 +894,11 @@ def extract_waiting_gate_info(lines: list[str], vessel: str = "") -> dict | None
             "details": details,
             "options": parsed_opts[:6],
         }
+
+    # 2.5. Cursor-navigated pickers & /rewind selection/confirm modals (#401)
+    cursor_gate = _extract_cursor_list_or_rewind_gate(tail)
+    if cursor_gate is not None:
+        return cursor_gate
 
     # 3. Standard [y/n] / (yes/no) / Approve? / Proceed? prompt
     prompt_idx = None

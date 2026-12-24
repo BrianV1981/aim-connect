@@ -293,3 +293,38 @@ test('maps numbered_choice with direct_digit vs line-buffered \\r and standard y
   assert.equal(yn.actions[0].payload, 'y\r');
   assert.equal(yn.actions[1].payload, 'n\r');
 });
+
+test('maps cursor_list (/rewind picker) to arrow-delta optionCards + Up/Down/Select/Cancel actions (#401)', () => {
+  const rewind = resolveGateBannerModel({
+    status: 'WAITING',
+    vessel: 'agy',
+    gate_info: {
+      kind: 'cursor_list',
+      title: 'Rewind Conversation',
+      question: 'Select a turn or checkpoint to rewind to:',
+      details: [],
+      selected_index: 2,
+      options: [
+        { key: '1', index: 0, label: '5m ago  Initial bootstrap', selected: false, disabled: false },
+        { key: '2', index: 1, label: '3m ago  Cleared turn', selected: false, disabled: true },
+        { key: '3', index: 2, label: '1m ago  Fix the rewind popup', selected: true, disabled: false },
+      ],
+    },
+  });
+  assert.equal(rewind.kind, 'cursor_list');
+  assert.equal(rewind.title, 'REWIND CONVERSATION');
+  assert.equal(rewind.optionCards.length, 3);
+  assert.equal(rewind.optionCards[0].payload, '\x1b[A\x1b[A\r');
+  assert.equal(rewind.optionCards[1].disabled, true);
+  assert.equal(rewind.optionCards[2].selected, true);
+  assert.equal(rewind.optionCards[2].payload, '\r');
+  assert.deepEqual(
+    rewind.actions.map((a) => [a.id, a.payload]),
+    [
+      ['cursor-up', '\x1b[A'],
+      ['cursor-down', '\x1b[B'],
+      ['cursor-select', '\r'],
+      ['cursor-cancel', '\x1b'],
+    ]
+  );
+});

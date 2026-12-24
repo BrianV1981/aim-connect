@@ -887,8 +887,10 @@ export default function LiveTranscriptStage({
                     <button
                       key={opt.id}
                       type="button"
+                      disabled={Boolean(opt.disabled)}
                       className={`chat-gate-option-btn ${opt.selected ? 'is-selected' : ''} ${opt.checked ? 'is-checked' : ''}`}
                       onClick={() => {
+                        if (opt.disabled) return;
                         if (opt.isWriteIn) {
                           if (!gateModel.writeInActive) {
                             onSendRawCommand?.(opt.payload);
