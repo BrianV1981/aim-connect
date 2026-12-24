@@ -27,6 +27,13 @@ import {
   decideDiskSyncAction,
   isSyncableFileTab,
 } from '../fileSyncUtils';
+import {
+  buildFileUri,
+  clampFloatingMenuPosition,
+  downloadWorkspacePath,
+  mintAndOpenInLocalBrowser,
+  revealFileOnHostPc,
+} from '../fileContextUtils';
 
 const MAX_TABS = 20;
 
@@ -159,6 +166,8 @@ export default function FileExplorer({
   editorRef,
   savedFilesState = null,
   onFilesStateChange = null,
+  onOpenInBrowser = null,
+  onAttachToComposer = null,
 }) {
   const [navMode, setNavMode] = useState('files'); // files | git
   const [rootPath, setRootPath] = useState('');
@@ -187,6 +196,9 @@ export default function FileExplorer({
   });
   const [isResizingTree, setIsResizingTree] = useState(false);
   const [showMobileTree, setShowMobileTree] = useState(true);
+  const [treeContextMenu, setTreeContextMenu] = useState(null);
+  const [explorerNotice, setExplorerNotice] = useState(null);
+  const explorerPaneRef = useRef(null);
   const splitBodyRef = useRef(null);
   const selectSurfaceRef = useRef(null);
   const mediaPlayerRef = useRef(null);
@@ -1235,10 +1247,10 @@ export default function FileExplorer({
     }
   };
 
-  const createItem = async (isDir) => {
-    const targetDir = currentPath || rootPath;
+  const createItemInDir = async (targetDir, isDir) => {
+    if (!targetDir) return;
     const name = window.prompt(`New ${isDir ? 'Folder' : 'File'} Name in ${targetDir.split('/').pop() || '/'}:`);
-    if (!name || !targetDir) return;
+    if (!name) return;
     try {
       await fetch('/api/file', {
         method: 'POST',
@@ -1252,6 +1264,173 @@ export default function FileExplorer({
       console.error(e);
     }
   };
+
+  const createItem = async (isDir) => {
+    await createItemInDir(currentPath || rootPath, isDir);
+  };
+
+  const showExplorerToast = (text, extra = null) => {
+    setExplorerNotice({ text, ...(extra || {}) });
+    setTimeout(() => {
+      setExplorerNotice((cur) => (cur?.text === text ? null : cur));
+    }, 5500);
+  };
+
+  const handleOpenInLocalBrowser = async (targetPath) => {
+    if (!targetPath) return;
+    try {
+      await mintAndOpenInLocalBrowser(targetPath);
+      showExplorerToast(`Opened ${targetPath.split('/').pop() || targetPath} in local PC browser.`);
+    } catch (err) {
+      showExplorerToast(`Local browser open failed: ${err.message}`);
+    }
+  };
+
+  const handleOpenInCopilotBrowser = (targetPath) => {
+    if (!targetPath) return;
+    const fileUrl = buildFileUri(targetPath);
+    if (onOpenInBrowser && fileUrl) {
+      onOpenInBrowser(fileUrl);
+    }
+  };
+
+  const handleRevealOnHost = async (targetPath) => {
+    if (!targetPath) return;
+    try {
+      const info = await revealFileOnHostPc(targetPath);
+      const bestPath = info.windows_path || info.linux_path || targetPath;
+      await copyTextToClipboard(bestPath);
+      showExplorerToast(
+        info.revealed
+          ? `Revealed on PC (${info.method}) & copied path.`
+          : 'Copied location path (click below to copy Linux/Win path).',
+        {
+          linuxPath: info.linux_path || targetPath,
+          windowsPath: info.windows_path || '',
+        }
+      );
+    } catch (err) {
+      showExplorerToast(`Reveal failed: ${err.message}`);
+    }
+  };
+
+  const handleRenameItem = async (item) => {
+    if (!item?.path) return;
+    const curName = item.name || item.path.split('/').pop() || '';
+    const nextName = window.prompt(`Rename ${curName} to:`, curName);
+    if (!nextName || nextName.trim() === curName) return;
+    try {
+      const res = await fetch('/api/file/rename', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: item.path, new_name: nextName.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showExplorerToast(data?.error || 'Rename failed');
+        return;
+      }
+      const parentDir = item.path.slice(0, Math.max(0, item.path.lastIndexOf('/'))) || rootPath;
+      if (parentDir) await fetchDirectoryEntries(parentDir);
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.path === item.path
+            ? { ...t, path: data.new_path, label: data.new_path.split('/').pop() || t.label }
+            : t
+        )
+      );
+      loadGitStatus();
+      showExplorerToast(`Renamed to ${data.new_path.split('/').pop()}`);
+    } catch (err) {
+      showExplorerToast(`Rename failed: ${err.message}`);
+    }
+  };
+
+  const handleDuplicateItem = async (item) => {
+    if (!item?.path || item.isDir) return;
+    try {
+      const res = await fetch('/api/file/duplicate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: item.path }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showExplorerToast(data?.error || 'Duplicate failed');
+        return;
+      }
+      const parentDir = item.path.slice(0, Math.max(0, item.path.lastIndexOf('/'))) || rootPath;
+      if (parentDir) await fetchDirectoryEntries(parentDir);
+      loadGitStatus();
+      await openFileTab(data.path);
+      showExplorerToast(`Duplicated as ${data.path.split('/').pop()}`);
+    } catch (err) {
+      showExplorerToast(`Duplicate failed: ${err.message}`);
+    }
+  };
+
+  const handleAttachToChat = (item) => {
+    if (!item?.path || !onAttachToComposer) return;
+    onAttachToComposer({
+      id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      filename: item.name || item.path.split('/').pop() || 'file',
+      path: item.path,
+      kind: item.isDir ? 'folder' : 'file',
+      isDir: Boolean(item.isDir),
+    });
+    showExplorerToast(`Attached @${item.name || item.path.split('/').pop()} to Chat.`);
+  };
+
+  const openItemContextMenu = (e, item) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const paneRect = explorerPaneRef.current?.getBoundingClientRect();
+    const rawX = paneRect ? e.clientX - paneRect.left : e.clientX;
+    const rawY = paneRect ? e.clientY - paneRect.top : e.clientY;
+    const { left, top } = clampFloatingMenuPosition(
+      rawX,
+      rawY,
+      paneRect?.width || 800,
+      paneRect?.height || 600,
+      236,
+      360
+    );
+    setTreeContextMenu({
+      left,
+      top,
+      path: item.path,
+      name: item.name || item.path.split('/').pop() || '/',
+      isDir: Boolean(item.isDir),
+    });
+  };
+
+  const handleTreeDragStart = (e, item) => {
+    if (!e?.dataTransfer || !item?.path) return;
+    const payload = {
+      path: item.path,
+      name: item.name || item.path.split('/').pop() || 'file',
+      isDir: Boolean(item.isDir),
+    };
+    try {
+      e.dataTransfer.setData('application/x-aim-file', JSON.stringify(payload));
+      e.dataTransfer.setData('text/plain', item.path);
+      e.dataTransfer.effectAllowed = 'copy';
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (!treeContextMenu) return undefined;
+    const closeMenu = () => setTreeContextMenu(null);
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') setTreeContextMenu(null);
+    };
+    window.addEventListener('mousedown', closeMenu);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', closeMenu);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [treeContextMenu]);
 
   const deleteItem = async (path, e) => {
     e.stopPropagation();
@@ -1360,8 +1539,11 @@ export default function FileExplorer({
           <div
             className={`tree-file-btn ${isSelected ? 'active' : ''}`}
             style={{ paddingLeft: `${7 + Math.min(depth, 7) * 13}px` }}
+            draggable
+            onDragStart={(e) => handleTreeDragStart(e, { path: item.path, name: item.name, isDir: item.is_dir })}
+            onContextMenu={(e) => openItemContextMenu(e, { path: item.path, name: item.name, isDir: item.is_dir })}
             onClick={() => (item.is_dir ? handleToggleDirectory(item.path) : openFileTab(item.path))}
-            title={item.path}
+            title={`${item.path}\nRight-click for actions · Drag to Chat to attach`}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', minWidth: 0, flex: 1 }}>
               {item.is_dir ? (
@@ -1411,7 +1593,7 @@ export default function FileExplorer({
   const showMarkdownPreview = activeIsMarkdown && mdViewMode === 'preview' && !isSelectMode;
 
   return (
-    <div className={`file-explorer-pane ${splitMode ? 'split-mode' : 'full-mode'}`}>
+    <div ref={explorerPaneRef} className={`file-explorer-pane ${splitMode ? 'split-mode' : 'full-mode'}`}>
       {/* Emerald Matrix Co-Pilot Top Bar (#260, #266, #279) */}
       <div className="copilot-top-bar files-top-bar">
         <div className="copilot-top-left">
@@ -1769,6 +1951,21 @@ export default function FileExplorer({
                     <div
                       key={`${gf.path}:${idx}`}
                       className={`tree-file-btn ${isSelected ? 'active' : ''}`}
+                      draggable
+                      onDragStart={(e) =>
+                        handleTreeDragStart(e, {
+                          path: gf.path,
+                          name: gf.rel_path.split('/').pop() || gf.rel_path,
+                          isDir: isDirEntry,
+                        })
+                      }
+                      onContextMenu={(e) =>
+                        openItemContextMenu(e, {
+                          path: gf.path,
+                          name: gf.rel_path.split('/').pop() || gf.rel_path,
+                          isDir: isDirEntry,
+                        })
+                      }
                       onClick={async () => {
                         if (isDirEntry) {
                           setNavMode('files');
@@ -1858,6 +2055,13 @@ export default function FileExplorer({
                   <div
                     key={t.id}
                     className={`cp-tab ${isSelected ? 'active' : ''}`}
+                    draggable
+                    onDragStart={(e) =>
+                      handleTreeDragStart(e, { path: t.path, name: t.label, isDir: false })
+                    }
+                    onContextMenu={(e) =>
+                      openItemContextMenu(e, { path: t.path, name: t.label, isDir: false })
+                    }
                     onClick={() => {
                       if (t.lazyPending) {
                         openFileTab(t.path, t.label, {
@@ -2048,14 +2252,62 @@ export default function FileExplorer({
                 )}
 
                 {activeTab && (
-                  <button
-                    type="button"
-                    className="fav-chip"
-                    onClick={reloadActiveTabFromDisk}
-                    title="Reload latest file content from disk"
-                  >
-                    <Icon name="refresh" size={11} />
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="fav-chip"
+                      onClick={() => handleOpenInLocalBrowser(activeTab.path)}
+                      title="View file in your local PC browser tab"
+                    >
+                      <Icon name="globe" size={11} />
+                      <span style={{ marginLeft: '4px' }}>PC BROWSER</span>
+                    </button>
+                    {onOpenInBrowser && (
+                      <button
+                        type="button"
+                        className="fav-chip"
+                        onClick={() => handleOpenInCopilotBrowser(activeTab.path)}
+                        title="Open file in Co-Pilot Browser (aim-browser)"
+                      >
+                        <Icon name="eye" size={11} />
+                        <span style={{ marginLeft: '4px' }}>CO-PILOT</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="fav-chip"
+                      onClick={() => handleRevealOnHost(activeTab.path)}
+                      title="Reveal file location on PC / Copy host paths"
+                    >
+                      <Icon name="folder" size={11} />
+                      <span style={{ marginLeft: '4px' }}>LOCATE</span>
+                    </button>
+                    {onAttachToComposer && (
+                      <button
+                        type="button"
+                        className="fav-chip"
+                        onClick={() =>
+                          handleAttachToChat({
+                            path: activeTab.path,
+                            name: activeTab.label,
+                            isDir: false,
+                          })
+                        }
+                        title="Attach @file to Chat composer (or drag from tree)"
+                      >
+                        <Icon name="link" size={11} />
+                        <span style={{ marginLeft: '4px' }}>@CHAT</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="fav-chip"
+                      onClick={reloadActiveTabFromDisk}
+                      title="Reload latest file content from disk"
+                    >
+                      <Icon name="refresh" size={11} />
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -2401,6 +2653,239 @@ export default function FileExplorer({
           </div>
         </div>
       </div>
+
+      {treeContextMenu && (
+        <div
+          role="menu"
+          data-testid="files-context-menu"
+          className="files-context-menu"
+          style={{ left: `${treeContextMenu.left}px`, top: `${treeContextMenu.top}px` }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="pop-item"
+            onClick={() => {
+              const target = treeContextMenu;
+              setTreeContextMenu(null);
+              if (target.isDir) handleToggleDirectory(target.path);
+              else openFileTab(target.path, target.name);
+            }}
+          >
+            <span>{treeContextMenu.isDir ? 'Open / Toggle Folder' : 'Open in Files Editor'}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="pop-item"
+            onClick={() => {
+              const p = treeContextMenu.path;
+              setTreeContextMenu(null);
+              handleOpenInLocalBrowser(p);
+            }}
+          >
+            <span>Open in Local PC Browser</span>
+          </button>
+          {onOpenInBrowser && (
+            <button
+              type="button"
+              role="menuitem"
+              className="pop-item"
+              onClick={() => {
+                const p = treeContextMenu.path;
+                setTreeContextMenu(null);
+                handleOpenInCopilotBrowser(p);
+              }}
+            >
+              <span>Open in Co-Pilot Browser</span>
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            className="pop-item"
+            onClick={() => {
+              const p = treeContextMenu.path;
+              setTreeContextMenu(null);
+              handleRevealOnHost(p);
+            }}
+          >
+            <span>Reveal on PC (Explorer / Locate)</span>
+          </button>
+          {onAttachToComposer && (
+            <button
+              type="button"
+              role="menuitem"
+              className="pop-item"
+              onClick={() => {
+                const target = treeContextMenu;
+                setTreeContextMenu(null);
+                handleAttachToChat(target);
+              }}
+            >
+              <span>Attach to Chat (@file)</span>
+            </button>
+          )}
+          <div className="files-ctx-sep" />
+          <button
+            type="button"
+            role="menuitem"
+            className="pop-item"
+            onClick={async () => {
+              const p = treeContextMenu.path;
+              setTreeContextMenu(null);
+              await copyTextToClipboard(p);
+              showExplorerToast(`Copied path: ${p}`);
+            }}
+          >
+            <span>Copy Linux Path</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="pop-item"
+            onClick={async () => {
+              const p = treeContextMenu.path;
+              setTreeContextMenu(null);
+              const uri = buildFileUri(p);
+              await copyTextToClipboard(uri);
+              showExplorerToast(`Copied URI: ${uri}`);
+            }}
+          >
+            <span>Copy file:// URI</span>
+          </button>
+          <div className="files-ctx-sep" />
+          <button
+            type="button"
+            role="menuitem"
+            className="pop-item"
+            onClick={() => {
+              const target = treeContextMenu;
+              setTreeContextMenu(null);
+              const dir = target.isDir
+                ? target.path
+                : target.path.slice(0, Math.max(0, target.path.lastIndexOf('/'))) || rootPath;
+              createItemInDir(dir, false);
+            }}
+          >
+            <span>New File Here...</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="pop-item"
+            onClick={() => {
+              const target = treeContextMenu;
+              setTreeContextMenu(null);
+              const dir = target.isDir
+                ? target.path
+                : target.path.slice(0, Math.max(0, target.path.lastIndexOf('/'))) || rootPath;
+              createItemInDir(dir, true);
+            }}
+          >
+            <span>New Folder Here...</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="pop-item"
+            onClick={() => {
+              const target = treeContextMenu;
+              setTreeContextMenu(null);
+              handleRenameItem(target);
+            }}
+          >
+            <span>Rename...</span>
+          </button>
+          {!treeContextMenu.isDir && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="pop-item"
+                onClick={() => {
+                  const target = treeContextMenu;
+                  setTreeContextMenu(null);
+                  handleDuplicateItem(target);
+                }}
+              >
+                <span>Duplicate</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="pop-item"
+                onClick={async () => {
+                  const target = treeContextMenu;
+                  setTreeContextMenu(null);
+                  try {
+                    await downloadWorkspacePath(target.path, target.name);
+                  } catch (err) {
+                    showExplorerToast(`Download failed: ${err.message}`);
+                  }
+                }}
+              >
+                <span>Download</span>
+              </button>
+            </>
+          )}
+          <div className="files-ctx-sep" />
+          <button
+            type="button"
+            role="menuitem"
+            className="pop-item danger"
+            onClick={(e) => {
+              const target = treeContextMenu;
+              setTreeContextMenu(null);
+              deleteItem(target.path, e);
+            }}
+          >
+            <span>Delete</span>
+          </button>
+        </div>
+      )}
+
+      {explorerNotice && (
+        <div className="files-action-toast" role="status">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+            <span>{explorerNotice.text}</span>
+            <button
+              type="button"
+              className="ghost-btn"
+              style={{ height: '18px', padding: '0 4px' }}
+              onClick={() => setExplorerNotice(null)}
+            >
+              ×
+            </button>
+          </div>
+          {(explorerNotice.linuxPath || explorerNotice.windowsPath) && (
+            <div className="files-toast-paths">
+              {explorerNotice.linuxPath && (
+                <button
+                  type="button"
+                  className="fav-chip"
+                  onClick={() => copyTextToClipboard(explorerNotice.linuxPath)}
+                  title={explorerNotice.linuxPath}
+                >
+                  Copy Linux Path
+                </button>
+              )}
+              {explorerNotice.windowsPath && (
+                <button
+                  type="button"
+                  className="fav-chip"
+                  onClick={() => copyTextToClipboard(explorerNotice.windowsPath)}
+                  title={explorerNotice.windowsPath}
+                >
+                  Copy Windows Path
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

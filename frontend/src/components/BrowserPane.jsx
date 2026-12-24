@@ -23,6 +23,13 @@ import {
   shouldReadClipboardFallback,
 } from '../browserFrameUtils';
 import { computeBrowserWsReconnectDelay } from '../asyncSessionGuards';
+import {
+  downloadWorkspacePath,
+  extractLocalPathFromBrowserUrl,
+  isFilePreviewUrl,
+  mintAndOpenInLocalBrowser,
+  revealFileOnHostPc,
+} from '../fileContextUtils';
 import Icon from './Icons';
 
 export default function BrowserPane({
@@ -37,6 +44,8 @@ export default function BrowserPane({
   onActiveTargetChange,
   onToggleSplitMode,
   onClose,
+  requestedUrl = null,
+  onOpenFileInExplorer,
 }) {
   const [daemonRunning, setDaemonRunning] = useState(false);
   const [startingDaemon, setStartingDaemon] = useState(false);
@@ -87,6 +96,7 @@ export default function BrowserPane({
   const [showErrorsPopover, setShowErrorsPopover] = useState(false);
   const [recentlyClosedTabs, setRecentlyClosedTabs] = useState([]);
   const [contextMenu, setContextMenu] = useState(null);
+  const lastHandledRequestedUrlSeqRef = useRef(0);
   const recentlyClosedRef = useRef([]);
 
   const canvasRef = useRef(null);
@@ -778,6 +788,44 @@ export default function BrowserPane({
     }
     await refreshStatus();
   };
+
+  useEffect(() => {
+    if (!isOpen || !requestedUrl?.url || !requestedUrl?.seq) return;
+    if (lastHandledRequestedUrlSeqRef.current === requestedUrl.seq) return;
+    lastHandledRequestedUrlSeqRef.current = requestedUrl.seq;
+    const targetUrl = requestedUrl.url;
+    (async () => {
+      if (!daemonRunning) {
+        setStartingDaemon(true);
+        setStatusMsg('Starting Co-Pilot Browser to open local file...');
+        try {
+          const res = await fetch('/api/browser/start', {
+            method: 'POST',
+            headers: authHeaders(),
+            body: JSON.stringify({ mode: 'auto', url: targetUrl }),
+          });
+          const data = await res.json();
+          if (res.ok) {
+            setDaemonRunning(true);
+            setTabs(data.tabs || []);
+            const tid = data.tabs?.[0]?.id || '';
+            setActiveTargetId(tid);
+            setControlMode(true);
+            setStatusMsg('');
+            connectScreencast(tid);
+          } else {
+            setStatusMsg(data?.detail || 'Failed to open URL in Co-Pilot Browser');
+          }
+        } catch (err) {
+          setStatusMsg(`Open failed: ${err.message}`);
+        } finally {
+          setStartingDaemon(false);
+        }
+      } else {
+        await handleNewTab(targetUrl);
+      }
+    })();
+  }, [isOpen, requestedUrl?.seq]);
 
   const handleStopBrowser = async () => {
     if (stoppingDaemon) return;
@@ -2700,6 +2748,39 @@ export default function BrowserPane({
         <button type="submit" className="subbar-util-btn active">
           GO
         </button>
+        {isFilePreviewUrl(activeTabObj?.url || addressInput) && (
+          <>
+            {onOpenFileInExplorer && (
+              <button
+                type="button"
+                className="fav-chip"
+                onClick={() => {
+                  const p = extractLocalPathFromBrowserUrl(activeTabObj?.url || addressInput);
+                  if (p) onOpenFileInExplorer(p);
+                }}
+                title="Open this file in the Files Explorer & Editor"
+              >
+                FILES
+              </button>
+            )}
+            <button
+              type="button"
+              className="fav-chip"
+              onClick={async () => {
+                const p = extractLocalPathFromBrowserUrl(activeTabObj?.url || addressInput);
+                if (!p) return;
+                try {
+                  await mintAndOpenInLocalBrowser(p);
+                } catch (err) {
+                  setStatusMsg(err.message);
+                }
+              }}
+              title="Open this file in your local PC browser tab"
+            >
+              PC TAB
+            </button>
+          </>
+        )}
       </form>
 
       {/* Compact Persistent Favorites Bar with Folders, Rename & Drag-and-Drop (#250, #329) */}
@@ -3347,7 +3428,11 @@ export default function BrowserPane({
               onPaste={handleCanvasPaste}
             />
 
-            {contextMenu && (
+            {contextMenu && (() => {
+              const fileContextPath = extractLocalPathFromBrowserUrl(
+                contextMenu.linkHref || activeTabObj?.url || addressInput
+              );
+              return (
               <div
                 role="menu"
                 data-testid="browser-context-menu"
@@ -3445,6 +3530,91 @@ export default function BrowserPane({
                     <span>Open Image in New Tab</span>
                   </button>
                 )}
+                {fileContextPath && (
+                  <>
+                    <div style={{ height: '1px', background: 'var(--border-hairline)', margin: '2px 4px' }} />
+                    {onOpenFileInExplorer && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="pop-item"
+                        style={{ height: '30px', padding: '0 8px' }}
+                        onClick={() => {
+                          setContextMenu(null);
+                          onOpenFileInExplorer(fileContextPath);
+                        }}
+                      >
+                        <span>Open in Files Editor</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pop-item"
+                      style={{ height: '30px', padding: '0 8px' }}
+                      onClick={async () => {
+                        setContextMenu(null);
+                        try {
+                          await mintAndOpenInLocalBrowser(fileContextPath);
+                        } catch (err) {
+                          setStatusMsg(err.message);
+                        }
+                      }}
+                    >
+                      <span>Open in Local PC Browser</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pop-item"
+                      style={{ height: '30px', padding: '0 8px' }}
+                      onClick={async () => {
+                        setContextMenu(null);
+                        try {
+                          const info = await revealFileOnHostPc(fileContextPath);
+                          const best = info.windows_path || info.linux_path || fileContextPath;
+                          navigator.clipboard?.writeText?.(best).catch(() => {});
+                          setStatusMsg(info.revealed ? `Revealed on PC & copied ${best}` : `Path: ${best}`);
+                          setTimeout(() => setStatusMsg(''), 2400);
+                        } catch (err) {
+                          setStatusMsg(err.message);
+                        }
+                      }}
+                    >
+                      <span>Reveal on PC (Explorer)</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pop-item"
+                      style={{ height: '30px', padding: '0 8px' }}
+                      onClick={() => {
+                        setContextMenu(null);
+                        navigator.clipboard?.writeText?.(fileContextPath).catch(() => {});
+                        setStatusMsg(`Copied path: ${fileContextPath}`);
+                        setTimeout(() => setStatusMsg(''), 1800);
+                      }}
+                    >
+                      <span>Copy File Path</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pop-item"
+                      style={{ height: '30px', padding: '0 8px' }}
+                      onClick={async () => {
+                        setContextMenu(null);
+                        try {
+                          await downloadWorkspacePath(fileContextPath);
+                        } catch (err) {
+                          setStatusMsg(err.message);
+                        }
+                      }}
+                    >
+                      <span>Download File</span>
+                    </button>
+                  </>
+                )}
                 <div style={{ height: '1px', background: 'var(--border-hairline)', margin: '2px 4px' }} />
                 <div style={{ display: 'flex', gap: '4px', padding: '1px 2px' }}>
                   <button
@@ -3496,7 +3666,8 @@ export default function BrowserPane({
                   <span style={{ fontSize: '9.5px' }}>Shift+R</span>
                 </button>
               </div>
-            )}
+              );
+            })()}
 
             {blankTabState && activeTabObj && (
               <div

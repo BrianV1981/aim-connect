@@ -596,9 +596,21 @@ def _normalize_nav_url(raw_url: str) -> str:
     u = (raw_url or "").strip()
     if not u:
         return "about:blank"
-    bad_scheme = re.match(r"^(javascript|vbscript|file|data):", u, re.IGNORECASE)
+    bad_scheme = re.match(r"^(javascript|vbscript|data):", u, re.IGNORECASE)
     if bad_scheme:
         raise ValueError(f"Disallowed URL scheme: {bad_scheme.group(1)}")
+    if u.lower().startswith("file:"):
+        from feature_flags import is_hosted_modules_enabled
+        from routes_files import secure_path
+
+        if is_hosted_modules_enabled():
+            raise ValueError("Disallowed URL scheme: file")
+        parsed_file = urllib.parse.urlparse(u)
+        if parsed_file.netloc not in ("", "localhost"):
+            raise ValueError("Remote file:// hosts are not permitted")
+        local_path = urllib.parse.unquote(parsed_file.path or "")
+        safe_path = secure_path(local_path, allow_home=True)
+        return f"file://{urllib.parse.quote(safe_path, safe='/')}"
     if u in ("about:blank", "chrome://version") or "://" in u:
         parsed = urllib.parse.urlparse(u)
         if parsed.scheme.lower() not in ("http", "https", "about", "chrome"):

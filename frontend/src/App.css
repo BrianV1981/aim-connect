@@ -5925,6 +5925,83 @@ mark.find-hit-mark.active-hit {
   filter: brightness(1.1);
 }
 
+.files-context-menu {
+  position: absolute;
+  z-index: 65;
+  width: 236px;
+  padding: 5px;
+  border-radius: 10px;
+  background: rgba(10, 15, 20, 0.96);
+  border: 1px solid rgba(0, 255, 163, 0.34);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.files-context-menu .pop-item {
+  height: 28px;
+  padding: 0 9px;
+}
+
+.files-context-menu .pop-item.danger {
+  color: #fca5a5;
+}
+
+.files-ctx-sep {
+  height: 1px;
+  background: var(--border-hairline);
+  margin: 2px 4px;
+}
+
+.files-action-toast {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 60;
+  max-width: 380px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: rgba(10, 15, 20, 0.96);
+  border: 1px solid rgba(0, 255, 163, 0.4);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.files-toast-paths {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chat-file-drop-overlay {
+  position: absolute;
+  inset: 10px;
+  z-index: 55;
+  border-radius: 12px;
+  border: 2px dashed var(--accent);
+  background: rgba(6, 12, 16, 0.84);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: var(--accent);
+  pointer-events: none;
+}
+
 /* #314: Plain-English Settings help — tap-friendly ⓘ bubbles + always-visible summaries */
 .setting-help {
   font-family: var(--font-sans);

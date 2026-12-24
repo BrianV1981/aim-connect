@@ -66,6 +66,10 @@ import TmuxServerStage from './components/TmuxServerStage';
 import ShotMarkupModal from './components/ShotMarkupModal';
 import { sanitizeAnsiScrollback, stripAnsiAndTrimLines } from './scrollbackSelection';
 import { normalizeWindowsPathsInText } from './shotMarkupUtils';
+import {
+  dedupeStagedAttachment,
+  parseDraggedAimFile,
+} from './fileContextUtils';
 import { E2EESocketWrapper } from './e2ee';
 import { getAgentColor } from './agentColors';
 import { useMatrixScramble, useStandaloneButtonScrambles } from './scramble';
@@ -414,6 +418,8 @@ function App() {
   const [scrollFocusSearch, setScrollFocusSearch] = useState(false);
   const [showFiles, setShowFiles] = useState(false);
   const [requestedExplorerFile, setRequestedExplorerFile] = useState(null);
+  const [requestedBrowserTarget, setRequestedBrowserTarget] = useState(null);
+  const [chatDragOver, setChatDragOver] = useState(false);
   const [showBrowser, setShowBrowser] = useState(false);
   const [preferredBrowserTargetId, setPreferredBrowserTargetId] = useState('');
   const [sessionLayoutMode, setSessionLayoutMode] = useState(() =>
@@ -3064,7 +3070,7 @@ function App() {
     const target = explicitSession || activeSessionRef.current || activeSession || 'default';
     setStagedAttachments((prev) => ({
       ...prev,
-      [target]: [...(prev[target] || []), attachment],
+      [target]: dedupeStagedAttachment(prev[target], attachment),
     }));
   }, [activeSession]);
 
@@ -3213,6 +3219,54 @@ function App() {
   const openSettingsModal = (tab = 'appearance') => {
     setSettingsInitialTab(tab);
     setShowSettings(true);
+  };
+
+  const handleOpenUrlInBrowser = useCallback((targetUrl) => {
+    if (!targetUrl) return;
+    const desktopSplit = typeof window !== 'undefined' ? window.innerWidth > 900 : true;
+    setShowBrowser(true);
+    setShowFiles(false);
+    setSplitMode(desktopSplit);
+    persistSessionLayout(activeSessionRef.current, {
+      pane: 'browser',
+      splitMode: desktopSplit,
+    });
+    setRequestedBrowserTarget({
+      url: targetUrl,
+      seq: Date.now(),
+    });
+    setTimeout(() => {
+      try {
+        fitAddon.current?.fit();
+      } catch {}
+    }, 80);
+  }, [persistSessionLayout]);
+
+  const handleChatStageDragOver = (e) => {
+    const dt = e?.dataTransfer;
+    if (!dt) return;
+    const types = Array.from(dt.types || []);
+    if (types.includes('application/x-aim-file') || types.includes('text/plain')) {
+      e.preventDefault();
+      dt.dropEffect = 'copy';
+      if (!chatDragOver) setChatDragOver(true);
+    }
+  };
+
+  const handleChatStageDrop = (e) => {
+    const dragged = parseDraggedAimFile(e?.dataTransfer);
+    setChatDragOver(false);
+    if (!dragged?.path) return;
+    e.preventDefault();
+    e.stopPropagation();
+    attachToActiveComposer({
+      id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      filename: dragged.name || dragged.path.split('/').pop() || 'file',
+      path: dragged.path,
+      kind: dragged.isDir ? 'folder' : 'file',
+      isDir: Boolean(dragged.isDir),
+    });
+    composerInputRef.current?.focus();
   };
 
   const handleOpenFileFromChat = useCallback((filePath, line = null, endLine = null) => {
@@ -3581,6 +3635,11 @@ function App() {
 
         <div
           ref={terminalColumnRef}
+          onDragOver={handleChatStageDragOver}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) setChatDragOver(false);
+          }}
+          onDrop={handleChatStageDrop}
           style={{
             display: (!showFiles && !showBrowser) || effectiveSplitMode ? 'flex' : 'none',
             flexDirection: 'column',
@@ -3588,8 +3647,15 @@ function App() {
             minHeight: 0,
             minWidth: 0,
             overflow: 'hidden',
+            position: 'relative',
           }}
         >
+          {chatDragOver && (
+            <div className="chat-file-drop-overlay" aria-hidden="true">
+              <Icon name="files" size={20} />
+              <span>DROP TO ATTACH @FILE TO CHAT</span>
+            </div>
+          )}
           {activeSession && (() => {
             const activeFleetItem = fleet.find((f) => f.session_name === activeSession);
             const isRawTmux =
@@ -4305,10 +4371,12 @@ function App() {
 
                 {curStaged.length > 0 && (
                   <div className="staged-attachments-row">
-                    {curStaged.map((att) => (
+                    {curStaged.map((att) => {
+                      const isFileRef = att.kind === 'file' || att.kind === 'folder';
+                      return (
                       <span key={att.id} className="staged-shot-chip" title={att.path}>
                         <span style={{ color: 'var(--accent)', display: 'inline-flex' }}>
-                          <Icon name="camera" size={12} />
+                          <Icon name={att.isDir ? 'folder' : isFileRef ? 'file' : 'camera'} size={12} />
                         </span>
                         <button
                           type="button"
@@ -4316,7 +4384,7 @@ function App() {
                           onClick={() => handleOpenFileFromChat(att.path)}
                           title={`Preview ${att.filename} in Files`}
                         >
-                          {att.filename}
+                          {isFileRef ? `@${att.filename}` : att.filename}
                         </button>
                         {att.annotated && (
                           <span className="mono-kbd" style={{ fontSize: '8.5px', color: 'var(--accent)' }}>
@@ -4324,24 +4392,28 @@ function App() {
                           </span>
                         )}
                         {att.dims && <span style={{ color: 'var(--text-muted)' }}>{att.dims}</span>}
-                        <button
-                          type="button"
-                          className="shot-chip-icon-btn"
-                          onClick={() => setEditingShot({ sessionKey: activeSession, attachment: att })}
-                          title="Open Visual Markup Studio (drop ① ② ③ pins, circles, or arrows)"
-                          aria-label={`Annotate ${att.filename}`}
-                        >
-                          <Icon name="edit" size={11} />
-                        </button>
-                        <button
-                          type="button"
-                          className="shot-chip-icon-btn"
-                          onClick={() => downloadShotFile(att)}
-                          title={`Download ${att.filename}`}
-                          aria-label={`Download ${att.filename}`}
-                        >
-                          <Icon name="downloadSm" size={11} />
-                        </button>
+                        {!isFileRef && (
+                          <button
+                            type="button"
+                            className="shot-chip-icon-btn"
+                            onClick={() => setEditingShot({ sessionKey: activeSession, attachment: att })}
+                            title="Open Visual Markup Studio (drop ① ② ③ pins, circles, or arrows)"
+                            aria-label={`Annotate ${att.filename}`}
+                          >
+                            <Icon name="edit" size={11} />
+                          </button>
+                        )}
+                        {!att.isDir && (
+                          <button
+                            type="button"
+                            className="shot-chip-icon-btn"
+                            onClick={() => downloadShotFile(att)}
+                            title={`Download ${att.filename}`}
+                            aria-label={`Download ${att.filename}`}
+                          >
+                            <Icon name="downloadSm" size={11} />
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="ghost-btn"
@@ -4352,7 +4424,8 @@ function App() {
                           ×
                         </button>
                       </span>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 
@@ -4575,6 +4648,8 @@ function App() {
           editorRef={editorRef}
           savedFilesState={activeSession ? sessionLayoutMapRef.current[activeSession]?.files || null : null}
           onFilesStateChange={handleFilesStateChange}
+          onOpenInBrowser={handleOpenUrlInBrowser}
+          onAttachToComposer={attachToActiveComposer}
         />
 
         <BrowserPane
@@ -4584,6 +4659,8 @@ function App() {
           activeSession={activeSession}
           preferredTargetId={preferredBrowserTargetId}
           fleet={fleet}
+          requestedUrl={requestedBrowserTarget}
+          onOpenFileInExplorer={handleOpenFileFromChat}
           onAttachToComposer={attachToActiveComposer}
           onSendSessionCommand={sendSessionCommand}
           onActiveTargetChange={handleBrowserTargetChange}

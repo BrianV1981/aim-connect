@@ -1,18 +1,28 @@
-import os
+import base64
+import datetime as dt
 import glob
+import hashlib
 import hmac
-import shutil
+import html
 import json
 import mimetypes
+import os
+import secrets
+import shutil
 import subprocess
+import time
+import urllib.parse
 from typing import Optional
 from pydantic import BaseModel
-from fastapi import APIRouter, UploadFile, File, Depends, HTTPException, Header, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi import APIRouter, UploadFile, File, Depends, HTTPException, Header, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from feature_flags import is_hosted_modules_enabled
 from main import verify_token, require_admin, DEFAULT_WORKSPACE, AIM_CONNECT_ROOT, HOME_DIR
 from routes_sessions import _get_git_branch
 
 router = APIRouter()
+_FALLBACK_FILE_VIEW_SECRET = secrets.token_bytes(32)
+_FILE_VIEW_TICKET_TTL_S = 900
 
 PROTECTED_HOME_SUBDIRS = (
     ".ssh",
@@ -660,6 +670,408 @@ def download_binary_file(path: str):
                 "Content-Security-Policy": "default-src 'none'",
             },
         )
+    except Exception as e:
+        return handle_file_error(e)
+
+
+def _get_file_view_secret() -> bytes:
+    import main as _main
+
+    seed = (getattr(_main, "E2EE_SECRET", "") or "").encode("utf-8")
+    if not seed:
+        seed = _FALLBACK_FILE_VIEW_SECRET
+    return hashlib.sha256(seed + b"|aim-file-view-v1").digest()
+
+
+def _b64_pad(s: str) -> str:
+    return s + "=" * (-len(s) % 4)
+
+
+def mint_admin_file_view_ticket(scope_root: str, *, user: str = "admin", ttl_seconds: int = _FILE_VIEW_TICKET_TTL_S) -> str:
+    """Mint a short-lived HMAC ticket scoped to `scope_root` for local PC browser viewing (#405)."""
+    real_scope = os.path.realpath(scope_root)
+    payload = {
+        "p": "admin-file-view",
+        "u": (user or "admin").strip(),
+        "scope": real_scope,
+        "exp": int(time.time()) + max(30, int(ttl_seconds)),
+    }
+    payload_b64 = base64.urlsafe_b64encode(
+        json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    mac = hmac.new(_get_file_view_secret(), payload_b64.encode("utf-8"), hashlib.sha256).digest()
+    sig_b64 = base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")
+    return f"{payload_b64}.{sig_b64}"
+
+
+def _verify_admin_file_view_ticket(raw_ticket: str, target_path: str) -> dict:
+    parts = (raw_ticket or "").strip().split(".")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise HTTPException(status_code=401, detail="Invalid file view ticket")
+    payload_b64, sig_b64 = parts
+    expected_mac = hmac.new(_get_file_view_secret(), payload_b64.encode("utf-8"), hashlib.sha256).digest()
+    expected_b64 = base64.urlsafe_b64encode(expected_mac).decode("ascii").rstrip("=")
+    if not hmac.compare_digest(sig_b64.rstrip("="), expected_b64):
+        raise HTTPException(status_code=401, detail="Unauthorized file view ticket")
+    try:
+        data = json.loads(base64.urlsafe_b64decode(_b64_pad(payload_b64)).decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Malformed file view ticket") from exc
+    if not isinstance(data, dict) or data.get("p") != "admin-file-view":
+        raise HTTPException(status_code=401, detail="Invalid file view ticket purpose")
+    try:
+        exp = float(data.get("exp") or 0)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=401, detail="Invalid file view ticket expiry") from exc
+    if time.time() > exp:
+        raise HTTPException(status_code=401, detail="File view ticket expired")
+    real_scope = os.path.realpath(str(data.get("scope") or ""))
+    real_target = os.path.realpath(target_path)
+    if not real_scope or (
+        real_scope != os.sep
+        and real_target != real_scope
+        and not real_target.startswith(real_scope + os.sep)
+    ):
+        raise HTTPException(status_code=403, detail="File view ticket out of scope")
+    return data
+
+
+def _authorize_file_view_request(request: Request, target_path: str, vt: str = "") -> str:
+    hdr_tok = (request.headers.get("x-api-token") or "").strip()
+    if hdr_tok:
+        verify_token(request, hdr_tok)
+        require_admin(hdr_tok)
+        return ""
+    if vt:
+        _verify_admin_file_view_ticket(vt, target_path)
+        return vt
+    raise HTTPException(status_code=401, detail="Unauthorized API Access")
+
+
+def _resolve_windows_path(linux_path: str) -> str:
+    if not shutil.which("wslpath"):
+        return ""
+    try:
+        res = subprocess.run(
+            ["wslpath", "-w", linux_path],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _fmt_human_size(num_bytes: int) -> str:
+    size = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{int(size)} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{int(num_bytes)} B"
+
+
+def _build_view_href(target_path: str, vt: str, raw: int = 0) -> str:
+    q = f"path={urllib.parse.quote(target_path, safe='')}"
+    if vt:
+        q += f"&vt={urllib.parse.quote(vt, safe='')}"
+    if raw:
+        q += "&raw=1"
+    return f"/api/file/view?{q}"
+
+
+def _render_file_view_shell(title: str, safe_path: str, vt: str, win_path: str, body_html: str) -> str:
+    parts = [p for p in safe_path.split(os.sep) if p]
+    crumb_items = []
+    acc = ""
+    for p in parts:
+        acc = f"{acc}/{p}"
+        crumb_items.append(
+            f'<a href="{html.escape(_build_view_href(acc, vt), quote=True)}">{html.escape(p)}</a>'
+        )
+    crumbs_html = ' <span class="sep">/</span> '.join(crumb_items) or html.escape(safe_path)
+    win_row = (
+        f'<div class="meta-line"><span>WIN:</span><code>{html.escape(win_path)}</code></div>'
+        if win_path
+        else ""
+    )
+    return (
+        "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+        f"<title>{html.escape(title)} — A.I.M. File Viewer</title>"
+        "<style>"
+        "body{margin:0;background:#060a0e;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;}"
+        ".hdr{position:sticky;top:0;z-index:5;background:#0a1118;border-bottom:1px solid rgba(0,255,163,.25);padding:12px 18px;display:flex;flex-direction:column;gap:8px;}"
+        ".crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-weight:700;}"
+        ".crumbs a{color:#00ffa3;text-decoration:none;} .crumbs a:hover{text-decoration:underline;} .sep{color:#64748b;}"
+        ".meta{display:flex;flex-wrap:wrap;gap:12px;align-items:center;color:#94a3b8;font-size:11.5px;}"
+        ".meta-line{display:inline-flex;align-items:center;gap:6px;} code{background:#111a24;padding:2px 6px;border-radius:5px;color:#cbd5e1;}"
+        ".btn{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:6px;border:1px solid rgba(0,255,163,.4);background:rgba(0,255,163,.12);color:#00ffa3;text-decoration:none;cursor:pointer;font:inherit;font-size:11px;font-weight:700;}"
+        ".btn:hover{background:rgba(0,255,163,.22);} .wrap{padding:16px 20px;}"
+        "table{width:100%;border-collapse:collapse;} th,td{text-align:left;padding:7px 10px;border-bottom:1px solid rgba(148,163,184,.12);}"
+        "th{color:#94a3b8;font-size:11px;text-transform:uppercase;letter-spacing:.08em;}"
+        "td a{color:#e2e8f0;text-decoration:none;font-weight:600;} td a.dir{color:#00ffa3;} td a:hover{text-decoration:underline;}"
+        "pre{margin:0;background:#090f15;border:1px solid rgba(148,163,184,.18);border-radius:8px;padding:14px 16px;overflow:auto;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;}"
+        "</style></head><body>"
+        f"<div class='hdr'><div class='crumbs'>{crumbs_html}</div>"
+        "<div class='meta'>"
+        f"<div class='meta-line'><span>LINUX:</span><code>{html.escape(safe_path)}</code></div>"
+        f"{win_row}"
+        f"<button type='button' class='btn' onclick=\"navigator.clipboard?.writeText({json.dumps(safe_path)})\">Copy Linux Path</button>"
+        + (
+            f"<button type='button' class='btn' onclick=\"navigator.clipboard?.writeText({json.dumps(win_path)})\">Copy Windows Path</button>"
+            if win_path
+            else ""
+        )
+        + "</div></div>"
+        f"<div class='wrap'>{body_html}</div></body></html>"
+    )
+
+
+class PathRequest(BaseModel):
+    path: str
+
+
+class RenameFileRequest(BaseModel):
+    path: str
+    new_name: str
+
+
+@router.post("/api/file/view-ticket", dependencies=[Depends(verify_token), Depends(require_admin)])
+def create_file_view_ticket(req: PathRequest):
+    """Mint a short-lived local PC browser view ticket for a validated path (#405)."""
+    try:
+        safe_path = secure_path(req.path, allow_home=True)
+        if not os.path.exists(safe_path):
+            raise FileNotFoundError(f"Path not found: {req.path}")
+        scope_root = safe_path if os.path.isdir(safe_path) else os.path.dirname(safe_path)
+        vt = mint_admin_file_view_ticket(scope_root)
+        return {
+            "ticket": vt,
+            "path": safe_path,
+            "view_url": _build_view_href(safe_path, vt),
+        }
+    except Exception as e:
+        return handle_file_error(e)
+
+
+@router.get("/api/file/view")
+def view_file_in_browser(
+    path: str,
+    request: Request,
+    vt: str = Query(default=""),
+    raw: int = Query(default=0),
+):
+    """View a workspace file or directory safely in the local PC browser (#405)."""
+    _authorize_file_view_request(request, path, vt=vt)
+    try:
+        safe_path = secure_path(path, allow_home=True)
+        if not os.path.exists(safe_path):
+            raise FileNotFoundError(f"Path not found: {path}")
+        win_path = _resolve_windows_path(safe_path)
+        base_headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+        if os.path.isdir(safe_path):
+            parent_dir = os.path.dirname(safe_path)
+            rows_html = []
+            if parent_dir and parent_dir != safe_path:
+                try:
+                    secure_path(parent_dir, allow_home=True)
+                    rows_html.append(
+                        f"<tr><td><a class='dir' href='{html.escape(_build_view_href(parent_dir, vt), quote=True)}'>..</a></td>"
+                        "<td>folder</td><td>-</td><td>-</td></tr>"
+                    )
+                except Exception:
+                    pass
+            entries = sorted(os.scandir(safe_path), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+            for entry in entries[:1000]:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    href = _build_view_href(entry.path, vt)
+                    mtime_str = dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+                    size_str = "-" if is_dir else _fmt_human_size(st.st_size)
+                    cls = "dir" if is_dir else "file"
+                    kind = "folder" if is_dir else (os.path.splitext(entry.name)[1].lstrip(".").lower() or "file")
+                    rows_html.append(
+                        f"<tr><td><a class='{cls}' href='{html.escape(href, quote=True)}'>{html.escape(entry.name)}{'/' if is_dir else ''}</a></td>"
+                        f"<td>{html.escape(kind)}</td><td>{html.escape(size_str)}</td><td>{html.escape(mtime_str)}</td></tr>"
+                    )
+                except OSError:
+                    continue
+            body_html = (
+                "<table><thead><tr><th>Name</th><th>Type</th><th>Size</th><th>Modified</th></tr></thead>"
+                f"<tbody>{''.join(rows_html) or '<tr><td colspan=4>Empty directory</td></tr>'}</tbody></table>"
+            )
+            return HTMLResponse(
+                _render_file_view_shell(os.path.basename(safe_path) or "/", safe_path, vt, win_path, body_html),
+                headers={**base_headers, "Content-Security-Policy": "default-src 'self' 'unsafe-inline'"},
+            )
+
+        _, ext = os.path.splitext(safe_path.lower())
+        size = os.path.getsize(safe_path)
+        if ext in RAW_MEDIA_MIME_BY_EXT:
+            if size > MAX_RAW_MEDIA_BYTES:
+                return JSONResponse(status_code=413, content={"error": "Media file exceeds 250 MB cap."})
+            media_type = RAW_MEDIA_MIME_BY_EXT[ext]
+            range_header = request.headers.get("range")
+            common = {**base_headers, "Accept-Ranges": "bytes", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"}
+            if range_header:
+                parsed_range = _parse_byte_range(range_header, size)
+                if parsed_range is not None:
+                    start, end = parsed_range
+                    chunk_len = end - start + 1
+                    return StreamingResponse(
+                        _iter_file_range(safe_path, start, chunk_len),
+                        status_code=206,
+                        media_type=media_type,
+                        headers={**common, "Content-Range": f"bytes {start}-{end}/{size}", "Content-Length": str(chunk_len)},
+                    )
+            return FileResponse(safe_path, media_type=media_type, headers=common)
+
+        if ext == ".pdf" and raw != 1:
+            return FileResponse(safe_path, media_type="application/pdf", headers=base_headers)
+
+        if ext in (".html", ".htm") and raw != 1:
+            return FileResponse(
+                safe_path,
+                media_type="text/html; charset=utf-8",
+                headers={
+                    **base_headers,
+                    "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups",
+                },
+            )
+
+        if size > MAX_TEXT_EDITOR_BYTES:
+            return JSONResponse(status_code=413, content={"error": "File exceeds 10 MB inline preview cap."})
+        with open(safe_path, "rb") as fh:
+            raw_bytes = fh.read(BINARY_SNIFF_BYTES)
+        if b"\x00" in raw_bytes:
+            return FileResponse(
+                safe_path,
+                media_type="application/octet-stream",
+                filename=os.path.basename(safe_path),
+                headers={**base_headers, "Content-Security-Policy": "default-src 'none'"},
+            )
+        if raw == 1:
+            return FileResponse(
+                safe_path,
+                media_type="text/plain; charset=utf-8",
+                headers={**base_headers, "Content-Security-Policy": "default-src 'none'"},
+            )
+        with open(safe_path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        raw_link = html.escape(_build_view_href(safe_path, vt, raw=1), quote=True)
+        body_html = (
+            f"<div style='margin-bottom:10px'><a class='btn' href='{raw_link}'>View Raw Text</a></div>"
+            f"<pre>{html.escape(text)}</pre>"
+        )
+        return HTMLResponse(
+            _render_file_view_shell(os.path.basename(safe_path), safe_path, vt, win_path, body_html),
+            headers={**base_headers, "Content-Security-Policy": "default-src 'self' 'unsafe-inline'"},
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        return handle_file_error(e)
+
+
+@router.post("/api/file/reveal", dependencies=[Depends(verify_token), Depends(require_admin)])
+def reveal_file_on_host(req: PathRequest):
+    """Reveal a file or directory in the host PC file manager (WSL2 Explorer / xdg-open) & return paths (#405)."""
+    try:
+        safe_path = secure_path(req.path, allow_home=True)
+        if not os.path.exists(safe_path):
+            raise FileNotFoundError(f"Path not found: {req.path}")
+        win_path = _resolve_windows_path(safe_path)
+        file_uri = f"file://{urllib.parse.quote(safe_path, safe='/')}"
+        revealed = False
+        method = "paths_only"
+
+        allow_host_launch = not is_hosted_modules_enabled() and os.environ.get("AIM_CONNECT_TEST") != "1"
+        if allow_host_launch:
+            if win_path and shutil.which("explorer.exe"):
+                arg = f"/select,{win_path}" if os.path.isfile(safe_path) else win_path
+                try:
+                    subprocess.Popen(
+                        ["explorer.exe", arg],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    revealed = True
+                    method = "explorer.exe"
+                except OSError:
+                    pass
+            elif (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("xdg-open"):
+                target_dir = safe_path if os.path.isdir(safe_path) else os.path.dirname(safe_path)
+                try:
+                    subprocess.Popen(
+                        ["xdg-open", target_dir],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    revealed = True
+                    method = "xdg-open"
+                except OSError:
+                    pass
+
+        return {
+            "revealed": revealed,
+            "method": method,
+            "linux_path": safe_path,
+            "windows_path": win_path,
+            "file_uri": file_uri,
+        }
+    except Exception as e:
+        return handle_file_error(e)
+
+
+@router.post("/api/file/rename", dependencies=[Depends(verify_token), Depends(require_admin)])
+def rename_file_or_dir(req: RenameFileRequest):
+    """Rename a file or directory safely within secure_path (#405)."""
+    try:
+        clean_name = (req.new_name or "").strip()
+        if not clean_name or clean_name in (".", "..") or "/" in clean_name or "\\" in clean_name:
+            return JSONResponse(status_code=400, content={"error": "Invalid target filename."})
+        src = secure_path(req.path, allow_home=True, for_write=True)
+        if not os.path.exists(src):
+            raise FileNotFoundError(f"Path not found: {req.path}")
+        dst = secure_path(os.path.join(os.path.dirname(src), clean_name), allow_home=True, for_write=True)
+        if src == dst:
+            return {"renamed": False, "old_path": src, "new_path": dst}
+        if os.path.exists(dst):
+            return JSONResponse(status_code=409, content={"error": f"Target already exists: {clean_name}"})
+        os.rename(src, dst)
+        return {"renamed": True, "old_path": src, "new_path": dst}
+    except Exception as e:
+        return handle_file_error(e)
+
+
+@router.post("/api/file/duplicate", dependencies=[Depends(verify_token), Depends(require_admin)])
+def duplicate_file_item(req: PathRequest):
+    """Duplicate a file inside the same directory safely within secure_path (#405)."""
+    try:
+        src = secure_path(req.path, allow_home=True, for_write=True)
+        if os.path.isdir(src):
+            raise IsADirectoryError(f"Cannot duplicate directory: {req.path}")
+        if not os.path.isfile(src):
+            raise FileNotFoundError(f"File not found: {req.path}")
+        parent = os.path.dirname(src)
+        base = os.path.basename(src)
+        stem, ext = os.path.splitext(base)
+        if not stem:
+            stem, ext = base, ""
+        dst = secure_path(os.path.join(parent, f"{stem}_copy{ext}"), allow_home=True, for_write=True)
+        idx = 2
+        while os.path.exists(dst):
+            dst = secure_path(os.path.join(parent, f"{stem}_copy_{idx}{ext}"), allow_home=True, for_write=True)
+            idx += 1
+        shutil.copy2(src, dst)
+        return {"duplicated": True, "source_path": src, "path": dst}
     except Exception as e:
         return handle_file_error(e)
 
