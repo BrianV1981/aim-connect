@@ -2325,9 +2325,11 @@ export default function FileExplorer({
             ) : showMarkdownPreview ? (
               <div className="files-md-preview">
                 <MarkdownBody
+                  key={activeTab.id}
                   content={activeTab.content}
                   fontSize={editorFontSize + 1}
                   baseFilePath={activeTab.path}
+                  onSwitchToCode={() => setMdViewMode('code')}
                   onOpenFileLink={(targetPath, line) => {
                     const hasLine = Boolean(line && line > 0);
                     const inPlaceDocs =

@@ -1,11 +1,16 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  parseMarkdownBlocks,
+  DEFAULT_INLINE_MARKDOWN_MAX_CHARS,
+  DEFAULT_MARKDOWN_MAX_CHARS,
+  MARKDOWN_SHOW_MORE_STEP_CHARS,
+  parseMarkdownDocument,
   resolveRelativeFileHref,
   tokenizeInlineMarkdown,
 } from '../markdownParser';
 import { copyTextToClipboard } from '../scrollbackSelection';
 import Icon from './Icons';
+
+export const DEFAULT_MARKDOWN_BLOCK_CHUNK = 500;
 
 function renderInlineTokens(tokens, onOpenFileLink, baseFilePath = '', keyPrefix = 'in') {
   if (!Array.isArray(tokens) || tokens.length === 0) return null;
@@ -105,8 +110,13 @@ function renderInlineTokens(tokens, onOpenFileLink, baseFilePath = '', keyPrefix
   });
 }
 
-function renderInlineText(text, onOpenFileLink, baseFilePath, keyPrefix) {
-  return renderInlineTokens(tokenizeInlineMarkdown(text), onOpenFileLink, baseFilePath, keyPrefix);
+function renderInlineText(text, onOpenFileLink, baseFilePath, keyPrefix, maxInlineChars) {
+  return renderInlineTokens(
+    tokenizeInlineMarkdown(text, 0, { maxChars: maxInlineChars }),
+    onOpenFileLink,
+    baseFilePath,
+    keyPrefix
+  );
 }
 
 function CodeBlockCard({ lang, code }) {
@@ -141,7 +151,13 @@ function CodeBlockCard({ lang, code }) {
   );
 }
 
-function renderBlockNodes(blocks, onOpenFileLink, baseFilePath = '', keyPrefix = 'md') {
+function renderBlockNodes(
+  blocks,
+  onOpenFileLink,
+  baseFilePath = '',
+  keyPrefix = 'md',
+  maxInlineChars = DEFAULT_INLINE_MARKDOWN_MAX_CHARS
+) {
   return blocks.map((blk, bIdx) => {
     const key = `${keyPrefix}-${bIdx}`;
     if (blk.type === 'code') {
@@ -154,14 +170,14 @@ function renderBlockNodes(blocks, onOpenFileLink, baseFilePath = '', keyPrefix =
       const Tag = `h${Math.min(6, Math.max(1, blk.level))}`;
       return (
         <Tag key={key} className={`md-heading md-h${blk.level}`}>
-          {renderInlineText(blk.text, onOpenFileLink, baseFilePath, key)}
+          {renderInlineText(blk.text, onOpenFileLink, baseFilePath, key, maxInlineChars)}
         </Tag>
       );
     }
     if (blk.type === 'blockquote') {
       return (
         <blockquote key={key} className="md-blockquote">
-          {renderInlineText(blk.text, onOpenFileLink, baseFilePath, key)}
+          {renderInlineText(blk.text, onOpenFileLink, baseFilePath, key, maxInlineChars)}
         </blockquote>
       );
     }
@@ -173,7 +189,7 @@ function renderBlockNodes(blocks, onOpenFileLink, baseFilePath = '', keyPrefix =
               <tr>
                 {blk.headers.map((hCell, cIdx) => (
                   <th key={`${key}-th-${cIdx}`}>
-                    {renderInlineText(hCell, onOpenFileLink, baseFilePath, `${key}-th-${cIdx}`)}
+                    {renderInlineText(hCell, onOpenFileLink, baseFilePath, `${key}-th-${cIdx}`, maxInlineChars)}
                   </th>
                 ))}
               </tr>
@@ -183,7 +199,7 @@ function renderBlockNodes(blocks, onOpenFileLink, baseFilePath = '', keyPrefix =
                 <tr key={`${key}-tr-${rIdx}`}>
                   {rCells.map((cell, cIdx) => (
                     <td key={`${key}-td-${rIdx}-${cIdx}`}>
-                      {renderInlineText(cell, onOpenFileLink, baseFilePath, `${key}-td-${rIdx}-${cIdx}`)}
+                      {renderInlineText(cell, onOpenFileLink, baseFilePath, `${key}-td-${rIdx}-${cIdx}`, maxInlineChars)}
                     </td>
                   ))}
                 </tr>
@@ -208,12 +224,19 @@ function renderBlockNodes(blocks, onOpenFileLink, baseFilePath = '', keyPrefix =
                   item.textLines.join(' '),
                   onOpenFileLink,
                   baseFilePath,
-                  `${key}-li-${iIdx}`
+                  `${key}-li-${iIdx}`,
+                  maxInlineChars
                 )}
               </div>
               {Array.isArray(item.subBlocks) && item.subBlocks.length > 0 && (
                 <div className="ld-markdown-body">
-                  {renderBlockNodes(item.subBlocks, onOpenFileLink, baseFilePath, `${key}-sub-${iIdx}`)}
+                  {renderBlockNodes(
+                    item.subBlocks,
+                    onOpenFileLink,
+                    baseFilePath,
+                    `${key}-sub-${iIdx}`,
+                    maxInlineChars
+                  )}
                 </div>
               )}
             </li>
@@ -226,7 +249,7 @@ function renderBlockNodes(blocks, onOpenFileLink, baseFilePath = '', keyPrefix =
         {blk.lines.map((ln, lIdx) => (
           <span key={`${key}-ln-${lIdx}`}>
             {lIdx > 0 && <br />}
-            {renderInlineText(ln, onOpenFileLink, baseFilePath, `${key}-ln-${lIdx}`)}
+            {renderInlineText(ln, onOpenFileLink, baseFilePath, `${key}-ln-${lIdx}`, maxInlineChars)}
           </span>
         ))}
       </p>
@@ -234,13 +257,130 @@ function renderBlockNodes(blocks, onOpenFileLink, baseFilePath = '', keyPrefix =
   });
 }
 
-export default function MarkdownBody({ content, fontSize = 14, baseFilePath = '', onOpenFileLink }) {
-  const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
-  if (blocks.length === 0) return null;
+export default function MarkdownBody({
+  content,
+  fontSize = 14,
+  baseFilePath = '',
+  onOpenFileLink,
+  onSwitchToCode,
+  maxChars = DEFAULT_MARKDOWN_MAX_CHARS,
+  maxInlineChars = DEFAULT_INLINE_MARKDOWN_MAX_CHARS,
+  chunkSize = DEFAULT_MARKDOWN_BLOCK_CHUNK,
+}) {
+  const [extraChars, setExtraChars] = useState(0);
+  const [extraInlineChars, setExtraInlineChars] = useState(0);
+  const [visibleBlockCount, setVisibleBlockCount] = useState(chunkSize);
+  const chunkSentinelRef = useRef(null);
+
+  useEffect(() => {
+    setExtraChars(0);
+    setExtraInlineChars(0);
+    setVisibleBlockCount(chunkSize);
+  }, [baseFilePath, content, chunkSize]);
+
+  const effectiveMaxChars = Number.isFinite(maxChars) ? maxChars + extraChars : maxChars;
+  const effectiveMaxInlineChars = Number.isFinite(maxInlineChars)
+    ? maxInlineChars + extraInlineChars
+    : maxInlineChars;
+
+  const doc = useMemo(
+    () =>
+      parseMarkdownDocument(content, {
+        maxChars: effectiveMaxChars,
+        maxInlineChars: effectiveMaxInlineChars,
+      }),
+    [content, effectiveMaxChars, effectiveMaxInlineChars]
+  );
+
+  const hasMoreBlocks = visibleBlockCount < doc.blocks.length;
+  const renderedBlocks = useMemo(
+    () => (hasMoreBlocks ? doc.blocks.slice(0, visibleBlockCount) : doc.blocks),
+    [doc.blocks, hasMoreBlocks, visibleBlockCount]
+  );
+
+  useEffect(() => {
+    if (!hasMoreBlocks || typeof IntersectionObserver === 'undefined') return undefined;
+    const node = chunkSentinelRef.current;
+    if (!node) return undefined;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleBlockCount((prev) => Math.min(doc.blocks.length, prev + chunkSize));
+        }
+      },
+      { rootMargin: '400px 0px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMoreBlocks, doc.blocks.length, chunkSize]);
+
+  if (doc.blocks.length === 0) return null;
+
+  const remainingChars = Math.max(0, doc.totalChars - doc.shownChars);
 
   return (
     <div className="ld-markdown-body" style={{ fontSize: `${fontSize}px` }}>
-      {renderBlockNodes(blocks, onOpenFileLink, baseFilePath, 'md')}
+      {renderBlockNodes(renderedBlocks, onOpenFileLink, baseFilePath, 'md', effectiveMaxInlineChars)}
+      {hasMoreBlocks && (
+        <div ref={chunkSentinelRef} className="md-chunk-sentinel">
+          <span>
+            Rendering {renderedBlocks.length.toLocaleString()} / {doc.blocks.length.toLocaleString()} blocks
+          </span>
+          <div className="md-truncation-actions">
+            <button
+              type="button"
+              className="md-truncation-btn"
+              onClick={() =>
+                setVisibleBlockCount((prev) => Math.min(doc.blocks.length, prev + chunkSize))
+              }
+            >
+              Render More
+            </button>
+            <button
+              type="button"
+              className="md-truncation-btn secondary"
+              onClick={() => setVisibleBlockCount(doc.blocks.length)}
+            >
+              Render All
+            </button>
+          </div>
+        </div>
+      )}
+      {doc.truncated && (
+        <div className="md-truncation-banner" role="status">
+          <div className="md-truncation-msg">
+            Preview truncated at {doc.shownChars.toLocaleString()} / {doc.totalChars.toLocaleString()} chars — click{' '}
+            {onSwitchToCode ? 'EDIT CODE or ' : ''}Show More to view the full file
+            {remainingChars > 0 ? ` (${remainingChars.toLocaleString()} chars remaining)` : ''}.
+          </div>
+          <div className="md-truncation-actions">
+            <button
+              type="button"
+              className="md-truncation-btn"
+              onClick={() => {
+                if (doc.blockTruncated) {
+                  setExtraChars((prev) => prev + MARKDOWN_SHOW_MORE_STEP_CHARS);
+                }
+                if (doc.inlineTruncated) {
+                  setExtraInlineChars((prev) => prev + Math.max(effectiveMaxInlineChars, doc.totalChars));
+                }
+                setVisibleBlockCount((prev) => prev + chunkSize);
+              }}
+            >
+              Show More
+            </button>
+            {onSwitchToCode && (
+              <button
+                type="button"
+                className="md-truncation-btn secondary"
+                onClick={onSwitchToCode}
+              >
+                EDIT CODE
+              </button>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

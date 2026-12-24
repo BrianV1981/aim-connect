@@ -5864,6 +5864,67 @@ mark.find-hit-mark.active-hit {
   color: var(--accent);
 }
 
+.ld-markdown-body .md-chunk-sentinel,
+.ld-markdown-body .md-truncation-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.ld-markdown-body .md-chunk-sentinel {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+}
+
+.ld-markdown-body .md-truncation-banner {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.52);
+  color: #fbbf24;
+}
+
+.ld-markdown-body .md-truncation-msg {
+  flex: 1 1 260px;
+  font-weight: 600;
+}
+
+.ld-markdown-body .md-truncation-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ld-markdown-body .md-truncation-btn {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.22);
+  color: inherit;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ld-markdown-body .md-truncation-btn.secondary {
+  border-color: var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.ld-markdown-body .md-truncation-btn:hover {
+  filter: brightness(1.1);
+}
+
 /* #314: Plain-English Settings help — tap-friendly ⓘ bubbles + always-visible summaries */
 .setting-help {
   font-family: var(--font-sans);

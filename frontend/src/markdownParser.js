@@ -66,10 +66,46 @@ export function resolveRelativeFileHref(rawHref, baseFilePath = '') {
   return { path: `/${segments.join('/')}`, line, endLine };
 }
 
-export function tokenizeInlineMarkdown(text, depth = 0) {
-  const str = String(text || '').slice(0, 32000);
-  if (!str) return [];
-  if (depth > 5) return [{ type: 'text', value: str }];
+export const DEFAULT_MARKDOWN_MAX_CHARS = 2 * 1024 * 1024;
+export const DEFAULT_INLINE_MARKDOWN_MAX_CHARS = 128000;
+export const MARKDOWN_SHOW_MORE_STEP_CHARS = 2 * 1024 * 1024;
+
+function safeSliceText(text, maxChars) {
+  const raw = String(text || '');
+  if (!Number.isFinite(maxChars) || maxChars <= 0 || raw.length <= maxChars) {
+    return { text: raw, truncated: false };
+  }
+  let cut = Math.floor(maxChars);
+  if (cut > 0) {
+    const code = raw.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      cut -= 1;
+    }
+  }
+  return { text: raw.slice(0, Math.max(0, cut)), truncated: true };
+}
+
+function sliceAtCleanLineBoundary(normalizedText, maxChars) {
+  const { text: sliced, truncated } = safeSliceText(normalizedText, maxChars);
+  if (!truncated) {
+    return { text: sliced, truncated: false };
+  }
+  const minCut = Math.floor(sliced.length * 0.75);
+  const lastNewline = sliced.lastIndexOf('\n');
+  if (lastNewline >= minCut && lastNewline > 0) {
+    return { text: sliced.slice(0, lastNewline), truncated: true };
+  }
+  return { text: sliced, truncated: true };
+}
+
+export function tokenizeInlineMarkdownWithMeta(text, depth = 0, options = {}) {
+  const maxChars = options?.maxChars ?? DEFAULT_INLINE_MARKDOWN_MAX_CHARS;
+  const rawStr = String(text || '');
+  const totalChars = rawStr.length;
+  const { text: str, truncated } = safeSliceText(rawStr, maxChars);
+  const shownChars = str.length;
+  if (!str) return { tokens: [], truncated, shownChars, totalChars };
+  if (depth > 5) return { tokens: [{ type: 'text', value: str }], truncated, shownChars, totalChars };
 
   // CRITICAL (#265): Always create a fresh local RegExp per stack frame so recursive
   // calls never reset or mutate the caller's .lastIndex cursor.
@@ -114,7 +150,7 @@ export function tokenizeInlineMarkdown(text, depth = 0) {
           tokens.push({
             type: 'ext_link',
             href: rawHref,
-            children: tokenizeInlineMarkdown(rawLabel, depth + 1),
+            children: tokenizeInlineMarkdownWithMeta(rawLabel, depth + 1, options).tokens,
           });
         } else if (!rawHref.startsWith('#') && !rawHref.startsWith('//') && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawHref)) {
           tokens.push({
@@ -131,7 +167,7 @@ export function tokenizeInlineMarkdown(text, depth = 0) {
     } else if (tok.startsWith('***') && tok.endsWith('***') && tok.length > 6) {
       tokens.push({
         type: 'bold_italic',
-        children: tokenizeInlineMarkdown(tok.slice(3, -3), depth + 1),
+        children: tokenizeInlineMarkdownWithMeta(tok.slice(3, -3), depth + 1, options).tokens,
       });
     } else if (
       ((tok.startsWith('**') && tok.endsWith('**')) ||
@@ -140,17 +176,17 @@ export function tokenizeInlineMarkdown(text, depth = 0) {
     ) {
       tokens.push({
         type: 'bold',
-        children: tokenizeInlineMarkdown(tok.slice(2, -2), depth + 1),
+        children: tokenizeInlineMarkdownWithMeta(tok.slice(2, -2), depth + 1, options).tokens,
       });
     } else if (tok.startsWith('~~') && tok.endsWith('~~') && tok.length > 4) {
       tokens.push({
         type: 'strike',
-        children: tokenizeInlineMarkdown(tok.slice(2, -2), depth + 1),
+        children: tokenizeInlineMarkdownWithMeta(tok.slice(2, -2), depth + 1, options).tokens,
       });
     } else if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
       tokens.push({
         type: 'italic',
-        children: tokenizeInlineMarkdown(tok.slice(1, -1), depth + 1),
+        children: tokenizeInlineMarkdownWithMeta(tok.slice(1, -1), depth + 1, options).tokens,
       });
     } else if (/^https?:\/\//i.test(tok)) {
       tokens.push({
@@ -168,7 +204,11 @@ export function tokenizeInlineMarkdown(text, depth = 0) {
   if (lastIdx < str.length) {
     tokens.push({ type: 'text', value: str.slice(lastIdx) });
   }
-  return tokens;
+  return { tokens, truncated, shownChars, totalChars };
+}
+
+export function tokenizeInlineMarkdown(text, depth = 0, options = {}) {
+  return tokenizeInlineMarkdownWithMeta(text, depth, options).tokens;
 }
 
 const FENCE_OPEN_RE = /^(\s*)(`{3,}|~{3,})([A-Za-z0-9_+.-]*)\s*$/;
@@ -197,8 +237,7 @@ function isBlockBoundary(line, nextLine = '') {
   return false;
 }
 
-export function parseMarkdownBlocks(rawText, depth = 0) {
-  const safeRaw = String(rawText || '').slice(0, 64000).replace(/\r\n/g, '\n');
+function parseBlocksInternal(safeRaw, depth = 0) {
   if (!safeRaw.trim()) return [];
   if (depth > 4) {
     return [{ type: 'paragraph', lines: safeRaw.split('\n') }];
@@ -325,7 +364,7 @@ export function parseMarkdownBlocks(rawText, depth = 0) {
             }
             if (subLines.length > 0) {
               items[items.length - 1].subBlocks.push(
-                ...parseMarkdownBlocks(subLines.join('\n'), depth + 1)
+                ...parseBlocksInternal(subLines.join('\n'), depth + 1)
               );
             }
             continue;
@@ -359,4 +398,70 @@ export function parseMarkdownBlocks(rawText, depth = 0) {
   }
 
   return blocks;
+}
+
+function inspectInlineTruncation(blocks, maxInlineChars) {
+  if (!Number.isFinite(maxInlineChars) || maxInlineChars <= 0) {
+    return { inlineTruncated: false, droppedChars: 0 };
+  }
+  let inlineTruncated = false;
+  let droppedChars = 0;
+
+  const checkStr = (s) => {
+    const str = String(s || '');
+    if (str.length > maxInlineChars) {
+      inlineTruncated = true;
+      droppedChars += str.length - maxInlineChars;
+    }
+  };
+
+  const walk = (blks) => {
+    for (const blk of blks) {
+      if (blk.type === 'heading' || blk.type === 'blockquote') {
+        checkStr(blk.text);
+      } else if (blk.type === 'paragraph') {
+        for (const ln of blk.lines) checkStr(ln);
+      } else if (blk.type === 'table') {
+        for (const hCell of blk.headers) checkStr(hCell);
+        for (const row of blk.rows) {
+          for (const cell of row) checkStr(cell);
+        }
+      } else if (blk.type === 'list') {
+        for (const item of blk.items) {
+          checkStr(item.textLines.join(' '));
+          if (item.subBlocks?.length) walk(item.subBlocks);
+        }
+      }
+    }
+  };
+
+  walk(blocks);
+  return { inlineTruncated, droppedChars };
+}
+
+export function parseMarkdownDocument(rawText, options = {}) {
+  const maxChars = options?.maxChars ?? DEFAULT_MARKDOWN_MAX_CHARS;
+  const maxInlineChars = options?.maxInlineChars ?? DEFAULT_INLINE_MARKDOWN_MAX_CHARS;
+  const normalized = String(rawText || '').replace(/\r\n/g, '\n');
+  const totalChars = normalized.length;
+  const { text: docInput, truncated: blockTruncated } = sliceAtCleanLineBoundary(normalized, maxChars);
+  const blocks = parseBlocksInternal(docInput, 0);
+  const { inlineTruncated, droppedChars } = inspectInlineTruncation(blocks, maxInlineChars);
+  const shownChars = Math.max(0, docInput.length - droppedChars);
+
+  return {
+    blocks,
+    truncated: blockTruncated || inlineTruncated,
+    blockTruncated,
+    inlineTruncated,
+    shownChars,
+    totalChars,
+  };
+}
+
+export function parseMarkdownBlocks(rawText, depth = 0, options = {}) {
+  if (depth > 0) {
+    return parseBlocksInternal(String(rawText || '').replace(/\r\n/g, '\n'), depth);
+  }
+  return parseMarkdownDocument(rawText, options).blocks;
 }
