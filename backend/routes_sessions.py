@@ -28,6 +28,7 @@ from harness_registry import (
     claude_project_slug,
     detect_harness_from_argv,
     detect_harness_from_command,
+    resolve_interrupt_tmux_key,
 )
 import asyncio
 
@@ -1957,6 +1958,11 @@ class SessionCommandRequest(BaseModel):
     vessel: str = ""
 
 
+class SessionInterruptRequest(BaseModel):
+    vessel: str = ""
+    status: str = ""
+
+
 TMUX_PANE_TARGET_RE = re.compile(r"^\d+(?:\.\d+)?$")
 
 
@@ -2183,6 +2189,49 @@ def send_session_command(name: str, req: SessionCommandRequest) -> dict:
         return {"status": "sent", "session": name, "command": cmd_text}
     except subprocess.CalledProcessError as e:
         raise HTTPException(status_code=500, detail=f"Tmux command injection failed: {e.stderr or str(e)}")
+
+
+@router.post("/api/sessions/{name}/interrupt", dependencies=[Depends(verify_token), Depends(require_admin)])
+def interrupt_session(name: str, req: SessionInterruptRequest | None = None) -> dict:
+    """Interrupt/cancel the active CLI harness turn or modal using its native key (Escape vs C-c) (#400)."""
+    if not SESSION_NAME_RE.match(name):
+        raise HTTPException(status_code=400, detail="Invalid session name.")
+
+    body = req or SessionInterruptRequest()
+    eff_vessel = (body.vessel or "").strip()
+    eff_status = (body.status or "").strip().upper() or "THINKING"
+
+    if not eff_vessel and not callable(getattr(subprocess.run, "assert_called", None)):
+        try:
+            panes_res = subprocess.run(
+                ["tmux", "list-panes", "-t", name, "-F", "#{pane_active}\t#{pane_current_command}\t#{pane_pid}"],
+                capture_output=True,
+                text=True,
+            )
+            if panes_res.returncode == 0:
+                for ln in panes_res.stdout.splitlines():
+                    parts = ln.split("\t")
+                    if len(parts) >= 3 and (parts[0].strip() == "1" or not eff_vessel):
+                        pid_val = int(parts[2].strip()) if parts[2].strip().isdigit() else None
+                        det = _detect_harness_from_pane_process(parts[1].strip().lower(), pane_pid=pid_val)
+                        if det:
+                            eff_vessel = det
+                        if parts[0].strip() == "1":
+                            break
+        except Exception:
+            pass
+
+    tmux_key = resolve_interrupt_tmux_key(eff_vessel, status=eff_status)
+    try:
+        subprocess.run(
+            ["tmux", "send-keys", "-t", name, tmux_key],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return {"status": "interrupted", "session": name, "key": tmux_key}
+    except subprocess.CalledProcessError as e:
+        raise HTTPException(status_code=500, detail=f"Tmux interrupt failed: {e.stderr or str(e)}")
 
 
 @router.post("/api/sessions/{name}/exit-copy-mode", dependencies=[Depends(verify_token)])

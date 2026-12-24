@@ -111,7 +111,40 @@ export function resolveComposerActionsLayout(heightPx, currentLayout = 'row') {
   return 'row';
 }
 
-export function classifyComposerKeyAction(eventLike, { slashMenuOpen = false } = {}) {
+export function resolveSessionInterruptSequence({ vessel = '', status = 'THINKING' } = {}) {
+  const st = String(status || '').trim().toUpperCase();
+  if (st === 'WAITING') return '\x1b';
+  const v = String(vessel || '').trim().toLowerCase();
+  if (v === 'grok' || v === 'aider' || v === 'shell' || v === 'bash' || v === 'zsh' || v === 'service') {
+    return '\x03';
+  }
+  return '\x1b';
+}
+
+export function isSessionInterruptible({ status = '', pendingOptimisticCount = 0 } = {}) {
+  const st = String(status || '').trim().toUpperCase();
+  return st === 'THINKING' || st === 'WAITING' || Number(pendingOptimisticCount) > 0;
+}
+
+export function shouldHandleChatViewEscape({
+  isAuthenticated = false,
+  showLiveChat = false,
+  hasOpenModal = false,
+  slashMenuOpen = false,
+  canInterrupt = false,
+  targetInOtherPane = false,
+  targetIsOtherTextInput = false,
+} = {}) {
+  if (!isAuthenticated || !showLiveChat) return false;
+  if (hasOpenModal || slashMenuOpen || !canInterrupt) return false;
+  if (targetInOtherPane || targetIsOtherTextInput) return false;
+  return true;
+}
+
+export function classifyComposerKeyAction(
+  eventLike,
+  { slashMenuOpen = false, canInterrupt = false } = {}
+) {
   if (!eventLike || typeof eventLike !== 'object') return 'none';
   if (eventLike.isComposing || eventLike.keyCode === 229) return 'none';
 
@@ -129,6 +162,10 @@ export function classifyComposerKeyAction(eventLike, { slashMenuOpen = false } =
       if (!hasMod) return 'slash_select';
     }
     return 'none';
+  }
+
+  if (key === 'Escape' && canInterrupt && !hasMod) {
+    return 'interrupt';
   }
 
   if (key === 'Enter') {

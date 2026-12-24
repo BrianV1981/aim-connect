@@ -31,6 +31,7 @@ class HarnessSpec:
     open_file_pattern: re.Pattern[str] | None = None
     screen_markers: tuple[str, ...] = ()
     resumable: bool = True
+    interrupt_key: str = "Escape"
 
 
 HARNESS_SPECS: dict[str, HarnessSpec] = {
@@ -59,6 +60,7 @@ HARNESS_SPECS: dict[str, HarnessSpec] = {
         id_flags=("-r", "--resume"),
         open_file_pattern=re.compile(r"/\.grok/sessions/[^/]+/([^/]+)/[^/]+$"),
         screen_markers=("Grok CLI", "Grok 4", "xAI"),
+        interrupt_key="C-c",
     ),
     "opencode": HarnessSpec(
         id="opencode",
@@ -125,6 +127,7 @@ HARNESS_SPECS: dict[str, HarnessSpec] = {
         open_file_pattern=None,
         screen_markers=(),
         resumable=False,
+        interrupt_key="C-c",
     ),
 }
 
@@ -226,3 +229,18 @@ def detect_harness_from_command(command: str | None) -> str | None:
 def claude_project_slug(cwd: str) -> str:
     """Convert an absolute working directory into Claude Code's ~/.claude/projects/<slug> folder name."""
     return re.sub(r"[^A-Za-z0-9]", "-", cwd or "")
+
+
+def resolve_interrupt_tmux_key(vessel_or_harness: str | None, status: str = "THINKING") -> str:
+    """Return the tmux send-keys token ('Escape' or 'C-c') that cancels/interrupts the given harness (#400)."""
+    st = (status or "").strip().upper()
+    if st == "WAITING":
+        return "Escape"
+    raw = (vessel_or_harness or "").strip().lower()
+    hid = HARNESS_ID_BY_ALIAS.get(raw, raw)
+    spec = HARNESS_SPECS.get(hid)
+    if spec is not None:
+        return spec.interrupt_key
+    if hid in ("shell", "bash", "zsh", "sh", "service"):
+        return "C-c"
+    return "Escape"

@@ -92,10 +92,13 @@ import {
 import {
   classifyComposerKeyAction,
   computeResizedComposerHeight,
+  isSessionInterruptible,
   loadComposerCustomHeight,
   resolveComposerActionsLayout,
   resolveComposerTextareaLayout,
+  resolveSessionInterruptSequence,
   saveComposerCustomHeight,
+  shouldHandleChatViewEscape,
 } from './composerUtils';
 import { computeMobileViewportState, isTextInputElement } from './mobileViewportUtils';
 import {
@@ -2666,8 +2669,14 @@ function App() {
   }, []);
 
   const handleComposerKeyDown = (e) => {
+    const activeFleet = fleet.find((f) => f.session_name === activeSession);
+    const pendingOpt = (optimisticChatBySession[activeSession] || []).length;
+    const canInterrupt =
+      agentStageMode === 'chat' &&
+      isSessionInterruptible({ status: activeFleet?.status, pendingOptimisticCount: pendingOpt });
     const action = classifyComposerKeyAction(e, {
       slashMenuOpen: slashDropdownItems.length > 0,
+      canInterrupt,
     });
     if (action === 'slash_next') {
       e.preventDefault();
@@ -2684,6 +2693,9 @@ function App() {
     } else if (action === 'slash_dismiss') {
       e.preventDefault();
       setSlashDismissed(true);
+    } else if (action === 'interrupt') {
+      e.preventDefault();
+      interruptActiveSession();
     } else if (action === 'submit') {
       e.preventDefault();
       submitComposerPrompt();
@@ -2916,8 +2928,119 @@ function App() {
     if (ws.current && ws.current.readyState === WebSocket.OPEN) {
       ws.current.send(JSON.stringify({ type: 'input', payload: cmd }));
       lastVoiceEndedWithSpace.current = false;
+      return true;
     }
+    return false;
   };
+
+  const [interruptFlash, setInterruptFlash] = useState(false);
+
+  const interruptActiveSession = useCallback(async () => {
+    const target = activeSessionRef.current || activeSession;
+    if (!target) return;
+    const matched = fleet.find((f) => f.session_name === target);
+    const seq = resolveSessionInterruptSequence({
+      vessel: matched?.vessel || '',
+      status: matched?.status || 'THINKING',
+    });
+    const sentViaWs = sendCommand(seq);
+    if (!sentViaWs) {
+      try {
+        await fetch(`/api/sessions/${encodeURIComponent(target)}/interrupt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            vessel: matched?.vessel || '',
+            status: matched?.status || 'THINKING',
+          }),
+        });
+      } catch {}
+    }
+    setInterruptFlash(true);
+    setTimeout(() => setInterruptFlash(false), 900);
+    scheduleFastFleetRefresh();
+  }, [activeSession, fleet, scheduleFastFleetRefresh]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !activeSession) return undefined;
+    const handleChatEscape = (ev) => {
+      if (ev.key !== 'Escape' || ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) {
+        return;
+      }
+      const matched = fleet.find((f) => f.session_name === activeSession);
+      const isRawTmux =
+        matched &&
+        (matched.vessel === 'service' || (matched.vessel === 'shell' && !matched.tokens_used));
+      const inLiveChat =
+        !isRawTmux && agentStageMode === 'chat' && !showHistory && !isNativeScrollMode;
+      const pendingOpt = (optimisticChatBySession[activeSession] || []).length;
+      const canInterrupt = isSessionInterruptible({
+        status: matched?.status,
+        pendingOptimisticCount: pendingOpt,
+      });
+      const hasOpenModal = Boolean(
+        showCommandPalette ||
+          showSettings ||
+          showForensics ||
+          showTokenGrabber ||
+          showMacroLibrary ||
+          isSpawnModalOpen ||
+          isDeleteSessionModalOpen ||
+          Boolean(resurrectConfirmState) ||
+          isSelectiveRestoreOpen ||
+          showBoltPopover ||
+          editingShot ||
+          document.querySelector('.modal-overlay, .modal-backdrop, [role="dialog"]')
+      );
+      const tgt = ev.target;
+      const targetInOtherPane = Boolean(
+        tgt?.closest?.('.browser-copilot-pane, .file-explorer-pane, .fleet-sidebar')
+      );
+      const tag = String(tgt?.tagName || '').toUpperCase();
+      const targetIsOtherTextInput = Boolean(
+        tgt &&
+          tgt !== composerInputRef.current &&
+          (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tgt.isContentEditable)
+      );
+      if (
+        shouldHandleChatViewEscape({
+          isAuthenticated,
+          showLiveChat: inLiveChat,
+          hasOpenModal,
+          slashMenuOpen: slashDropdownItems.length > 0,
+          canInterrupt,
+          targetInOtherPane,
+          targetIsOtherTextInput,
+        })
+      ) {
+        ev.preventDefault();
+        interruptActiveSession();
+      }
+    };
+    window.addEventListener('keydown', handleChatEscape);
+    return () => window.removeEventListener('keydown', handleChatEscape);
+  }, [
+    isAuthenticated,
+    activeSession,
+    fleet,
+    agentStageMode,
+    showHistory,
+    isNativeScrollMode,
+    optimisticChatBySession,
+    showCommandPalette,
+    showSettings,
+    showForensics,
+    showTokenGrabber,
+    showMacroLibrary,
+    isSpawnModalOpen,
+    isDeleteSessionModalOpen,
+    resurrectConfirmState,
+    isSelectiveRestoreOpen,
+    showBoltPopover,
+    editingShot,
+    slashDropdownItems.length,
+    interruptActiveSession,
+  ]);
 
   const pasteToTerminal = (rawText, opts = {}) => {
     if (!rawText) return;
@@ -3952,6 +4075,7 @@ function App() {
                       onDownloadAttachment={downloadShotFile}
                       onSpeakText={(txt) => speakSummaryText(txt)}
                       onSendRawCommand={sendCommand}
+                      onInterruptSession={interruptActiveSession}
                       onPasteText={pasteToTerminal}
                       onGateActionSent={scheduleFastFleetRefresh}
                       onSwitchToTerminal={() => {
@@ -4331,6 +4455,28 @@ function App() {
                       </div>
                     )}
                     <div className="composer-actions-group" data-actions-layout={composerActionsLayout}>
+                      {(() => {
+                        const activeFleet = fleet.find((f) => f.session_name === activeSession);
+                        const pendingOpt = (optimisticChatBySession[activeSession] || []).length;
+                        const canStop =
+                          agentStageMode === 'chat' &&
+                          isSessionInterruptible({
+                            status: activeFleet?.status,
+                            pendingOptimisticCount: pendingOpt,
+                          });
+                        if (!canStop) return null;
+                        return (
+                          <button
+                            type="button"
+                            className="subbar-util-btn chat-gate-reject-btn"
+                            style={{ height: '26px', padding: '0 8px', fontSize: '10px', flexShrink: 0 }}
+                            onClick={() => interruptActiveSession()}
+                            title="Cancel / Interrupt active turn (Esc)"
+                          >
+                            {interruptFlash ? 'SENT ESC' : 'STOP (ESC)'}
+                          </button>
+                        );
+                      })()}
                       <button
                         type="button"
                         className={`composer-icon-btn composer-mic-btn ${isListening ? 'mic-on' : ''}`}

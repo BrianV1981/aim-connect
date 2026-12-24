@@ -53,6 +53,7 @@ export default function LiveTranscriptStage({
   onDownloadAttachment,
   onSpeakText,
   onSendRawCommand,
+  onInterruptSession,
   onPasteText,
   onGateActionSent,
   onSwitchToTerminal,
@@ -671,21 +672,34 @@ export default function LiveTranscriptStage({
                       {thinkingHud.thoughtPreview || `${activeSession} is executing tools / reasoning...`}
                     </span>
                   </div>
-                  {thinkingHud.elapsed && (
-                    <span
-                      style={{
-                        flexShrink: 0,
-                        padding: '1px 7px',
-                        borderRadius: '999px',
-                        border: '1px solid var(--border-hairline, rgba(255,255,255,0.12))',
-                        background: 'rgba(255, 255, 255, 0.04)',
-                        color: 'var(--text-muted, #94a3b8)',
-                        fontSize: '10px',
-                      }}
-                    >
-                      {thinkingHud.elapsed}
-                    </span>
-                  )}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                    {thinkingHud.elapsed && (
+                      <span
+                        style={{
+                          flexShrink: 0,
+                          padding: '1px 7px',
+                          borderRadius: '999px',
+                          border: '1px solid var(--border-hairline, rgba(255,255,255,0.12))',
+                          background: 'rgba(255, 255, 255, 0.04)',
+                          color: 'var(--text-muted, #94a3b8)',
+                          fontSize: '10px',
+                        }}
+                      >
+                        {thinkingHud.elapsed}
+                      </span>
+                    )}
+                    {onInterruptSession && (
+                      <button
+                        type="button"
+                        className="subbar-util-btn chat-gate-reject-btn"
+                        style={{ height: '22px', padding: '0 8px', fontSize: '10px' }}
+                        onClick={() => onInterruptSession()}
+                        title="Cancel / Interrupt active turn (Esc)"
+                      >
+                        CANCEL (ESC)
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {thinkingHud.checklist.length > 0 && (
@@ -747,9 +761,22 @@ export default function LiveTranscriptStage({
                 )}
               </div>
             ) : (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--accent-secondary)' }}>
-                <span className="state-indicator thinking" />
-                <span>{activeSession} is executing tools / reasoning...</span>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--accent-secondary)', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <span className="state-indicator thinking" />
+                  <span>{activeSession} is executing tools / reasoning...</span>
+                </div>
+                {onInterruptSession && (
+                  <button
+                    type="button"
+                    className="subbar-util-btn chat-gate-reject-btn"
+                    style={{ height: '22px', padding: '0 8px', fontSize: '10px' }}
+                    onClick={() => onInterruptSession()}
+                    title="Cancel / Interrupt active turn (Esc)"
+                  >
+                    CANCEL (ESC)
+                  </button>
+                )}
               </div>
             )
           )}
