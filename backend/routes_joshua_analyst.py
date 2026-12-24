@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import csv
 import datetime as dt
 import functools
 import hashlib
@@ -38,7 +37,6 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
-import zipfile
 from email import encoders
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
@@ -47,12 +45,58 @@ from email.utils import formatdate, make_msgid, parseaddr
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Mapping
-from xml.sax.saxutils import escape as xml_escape
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+
+from joshua_exports import (
+    DEFAULT_EXPORT_RATE_LIMIT_PER_MIN,
+    DEFAULT_MAX_EXPORT_BYTES,
+    DEFAULT_MAX_EXPORT_FILES,
+    EXPORT_RATE_WINDOW_S,
+    FORBIDDEN_EXPORT_COLUMN_NAMES,
+    _ALLOWED_EMAIL_ATTACHMENT_EXTS,
+    _CSV_FORMULA_LEAD_CHARS,
+    _PLAIN_NEGATIVE_NUM_RE,
+    _analyst_export_timestamps,
+    _archive_sent_email_report,
+    _check_export_rate_limit,
+    _enforce_exports_dir_quota,
+    _excel_col_letter,
+    _export_rows_to_workspace,
+    _extract_email_claim_unverified,
+    _is_allowed_export_column,
+    _markdown_to_email_html,
+    _neutralize_csv_formula_cell,
+    _pad_b64,
+    _render_inline_email_html,
+    _resolve_allowed_email_export_attachment,
+    _secure_ws_path,
+    write_minimal_xlsx,
+)
+from joshua_sql import (
+    ALLOWED_TABLES,
+    DEFAULT_SQL_TIMEOUT_MS,
+    MAX_SQL_LIMIT,
+    RAW_QUERY_ALLOWED_DOSSIER_COLUMNS,
+    RAW_QUERY_ALLOWED_MASTER_COLUMNS,
+    SAFE_DOSSIER_COLUMNS_SET,
+    SAFE_MASTER_COLUMNS,
+    SAFE_MASTER_COLUMNS_SET,
+    SAFE_WATER_CONTACT_COLUMNS_SET,
+    SAFE_WATER_ORG_COLUMNS_SET,
+    _ALLOWED_SQLITE_ACTIONS,
+    _get_sql_timeout_ms,
+    _get_table_columns,
+    _is_recursive_sql_allowed,
+    _make_sqlite_authorizer,
+    _scrub_row,
+    build_google_maps_route_url,
+    build_google_maps_url,
+    execute_safe_joshua_sql,
+)
 
 from main import AGENT_WORKSPACES_DIR, HOME_DIR
 from routes_agents import _send_sandbox_relay_mime
@@ -76,14 +120,8 @@ DEFAULT_MONTHLY_QUERY_LIMIT = 250
 DEFAULT_LLM_BASE_URL = "https://api.deepseek.com"
 DEFAULT_LLM_MODEL = "deepseek-flash"
 MAX_TOOL_ROUNDS = 12
-MAX_SQL_LIMIT = 150
 EMAIL_RATE_LIMIT_PER_HOUR = 15
 EMAIL_RATE_WINDOW_S = 3600
-DEFAULT_SQL_TIMEOUT_MS = 2500
-DEFAULT_EXPORT_RATE_LIMIT_PER_MIN = 20
-EXPORT_RATE_WINDOW_S = 60.0
-DEFAULT_MAX_EXPORT_FILES = 50
-DEFAULT_MAX_EXPORT_BYTES = 50 * 1024 * 1024
 DEFAULT_IO_POOL_WORKERS = 6
 DEFAULT_TURN_MAX_WALL_S = 180.0
 INBOUND_EMAIL_ALLOWED_TOOLS = frozenset(
@@ -187,7 +225,6 @@ def _build_inbound_email_context_block(envelope: Mapping[str, Any]) -> str:
 TURN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 ORPHANED_TURN_ERROR_MSG = "Turn interrupted by server restart — please resend your prompt."
 _analyst_email_timestamps: dict[str, list[float]] = {}
-_analyst_export_timestamps: dict[str, list[float]] = {}
 _SEAT_TURN_LOCKS: dict[str, asyncio.Lock] = {}
 
 _JOSHUA_IO_POOL = ThreadPoolExecutor(
@@ -221,239 +258,8 @@ ALLOWED_TOKEN_PURPOSES = frozenset(
     {"ai-analyst", "mcp-access", "web-session", "ai-database"}
 )
 
-# Subscriber column allowlist (identical to aim-mcp SAFE_MASTER_COLUMNS; #586 exposes
-# full public-record module provenance, permit fields, and raw column names while
-# keeping internal system flags like muted, operator_email, pf_*, and audit_* hidden).
-SAFE_MASTER_COLUMNS: tuple[str, ...] = (
-    # Identity & Geography
-    "business_name",
-    "entity_name",
-    "address",
-    "canonical_address",
-    "mailing_address",
-    "city",
-    "state",
-    "zip",
-    "county",
-    "entity_key",
-    # Module & Provenance
-    "contract_name",
-    "source",
-    "source_feed",
-    "source_provenance",
-    "priority_class",
-    "total_signals",
-    "signal_type",
-    "status",
-    "entity_source",
-    "co_tenant_count",
-    "is_shared_address",
-    "last_signal_increase_date",
-    # Principals, Contacts & Socials
-    "owner_name",
-    "owner_title",
-    "contact_role",
-    "corp_officer1_name",
-    "corp_officer1_title",
-    "officer1_name",
-    "officer1_title",
-    "officer2_name",
-    "secondary_contacts",
-    "candidate_contacts",
-    "owner_profile",
-    "bio_url",
-    "contact_phone",
-    "primary_phone",
-    "secondary_phone",
-    "phone",
-    "contact_email",
-    "email",
-    "website_url",
-    "website",
-    "website_status",
-    "linkedin_url",
-    "facebook_url",
-    "instagram_url",
-    "yelp_url",
-    "tiktok_url",
-    "signal_date_owner_contact",
-    # Permits
-    "recent_permit",
-    "permits_permit_number",
-    "permits_type",
-    "permits_description",
-    "permits_est_cost",
-    "permits_contractor",
-    "signal_date_permits",
-    "issue_date",
-    "permit_number",
-    "permit_type",
-    "description",
-    "estimated_cost",
-    "contractor",
-    "permit_status",
-    "permit_segment",
-    "permit_dedupe_key",
-    # DBPR / ABT / FIC / CORP / UCC / LoopNet / News
-    "dbpr_match",
-    "dbpr_license_number",
-    "dbpr_license_type",
-    "dbpr_application_type",
-    "dbpr_rank",
-    "dbpr_primary_status",
-    "dbpr_secondary_status",
-    "dbpr_seats",
-    "signal_date_dbpr",
-    "license_number",
-    "licensee_name",
-    "application_number",
-    "application_type",
-    "approval_date",
-    "abt_match",
-    "abt_license_number",
-    "abt_license_type",
-    "abt_series",
-    "abt_series_class",
-    "abt_action_code",
-    "abt_action_description",
-    "signal_date_abt",
-    "series",
-    "series_class",
-    "action_code",
-    "action_description",
-    "activity_date",
-    "sunbiz_fic_match",
-    "fic_document_number",
-    "fic_event_type",
-    "fic_status",
-    "fic_dor_use_code",
-    "fic_dor_description",
-    "fic_structure_type",
-    "signal_date_fic",
-    "corp_match",
-    "corp_doc_number",
-    "corp_filing_type",
-    "corp_status",
-    "corp_ra_name",
-    "signal_date_corp",
-    "document_number",
-    "filing_type",
-    "file_date",
-    "ra_name",
-    "registered_agent_name",
-    "ucc_match",
-    "ucc_filing_number",
-    "ucc_secured_party",
-    "ucc_debtor_name",
-    "ucc_collateral",
-    "ucc_filing_status",
-    "signal_date_ucc",
-    "active_on_loopnet",
-    "recently_removed",
-    "loopnet_property_type",
-    "loopnet_submarket",
-    "loopnet_asking_rate",
-    "loopnet_square_footage",
-    "broker_name",
-    "agent_name",
-    "first_seen",
-    "last_seen",
-    "removed_date",
-    "url",
-    "signal_date_loopnet",
-    "news_match",
-    "news_source",
-    "news_headline",
-    "news_url",
-    "news_address_quality",
-    "signal_date_news",
-    # Property, Water & Scoring Metadata
-    "anticipated_opening",
-    "feed_summary",
-    "seats",
-    "price",
-    "property_type",
-    "dor_use_code",
-    "dor_description",
-    "lnd_sqfoot",
-    "sales_angle",
-    "consultant_pitch",
-    "capacity_mgd",
-    "expiration_date",
-    "impacted_utility",
-    "lead_score",
-    "conviction_score",
-    "conviction_tier",
-    "conviction_factors",
-    "signal_modules",
-    "date_discovered",
-    "last_updated_date",
-)
-
-SAFE_MASTER_COLUMNS_SET = frozenset(c.lower() for c in SAFE_MASTER_COLUMNS)
-RAW_QUERY_ALLOWED_MASTER_COLUMNS = SAFE_MASTER_COLUMNS_SET | {"muted", "in_contract_territory"}
-SAFE_DOSSIER_COLUMNS_SET = frozenset({"date", "markdown_content"})
-RAW_QUERY_ALLOWED_DOSSIER_COLUMNS = SAFE_DOSSIER_COLUMNS_SET | {"emailed"}
-
-SAFE_WATER_ORG_COLUMNS_SET = frozenset(
-    {
-        "org_id",
-        "org_name",
-        "entity_type",
-        "county",
-        "city",
-        "zip",
-        "address",
-        "official_website",
-        "official_phone",
-        "emergency_phone",
-        "permit_count",
-        "verification_status",
-        "contact_count",
-    }
-)
-SAFE_WATER_CONTACT_COLUMNS_SET = frozenset(
-    {
-        "org_id",
-        "org_name",
-        "county",
-        "city",
-        "contact_rank",
-        "full_name",
-        "role_title",
-        "department",
-        "email",
-        "phone",
-        "linkedin_url",
-        "bio_summary",
-        "source_url",
-        "source_type",
-    }
-)
-
-ALLOWED_TABLES = frozenset(
-    {
-        "master_leads",
-        "daily_dossiers",
-        "water_crm_organizations",
-        "water_crm_contacts",
-    }
-)
-
-_ALLOWED_SQLITE_ACTIONS = {
-    sqlite3.SQLITE_SELECT,
-    sqlite3.SQLITE_READ,
-    sqlite3.SQLITE_FUNCTION,
-}
-if hasattr(sqlite3, "SQLITE_RECURSIVE"):
-    _ALLOWED_SQLITE_ACTIONS.add(sqlite3.SQLITE_RECURSIVE)
-
 
 # ── Auth & Workspace Helpers ───────────────────────────────────────────────
-
-
-def _pad_b64(s: str) -> str:
-    return s + "=" * (-len(s) % 4)
 
 
 def _is_truthy_ro_claim(payload: dict[str, Any]) -> bool:
@@ -531,17 +337,6 @@ def _resolve_seat_context(
         (ws_dir / "exports").mkdir(exist_ok=True, mode=0o750)
 
     return email, wid, ws_dir, raw_tok
-
-
-def _secure_ws_path(ws_dir: Path, rel_or_abs: str) -> Path:
-    root = ws_dir.resolve()
-    raw = (rel_or_abs or "").strip()
-    if not raw:
-        raise ValueError("Empty path")
-    candidate = (Path(raw) if os.path.isabs(raw) else (root / raw)).resolve()
-    if candidate != root and not candidate.is_relative_to(root):
-        raise PermissionError("Path traversal outside sovereign workspace blocked")
-    return candidate
 
 
 def _detect_workspace_pipeline(ws_dir: Path) -> str:
@@ -1282,720 +1077,6 @@ def reserve_or_increment_turn(
         seat_email,
         signed_quota_limit=signed_quota_limit,
     )
-
-
-# ── Read-Only SAFE_MASTER_COLUMNS SQLite Engine ────────────────────────────
-
-
-def _is_recursive_sql_allowed() -> bool:
-    raw = (os.environ.get("AIM_JOSHUA_ALLOW_RECURSIVE_SQL") or "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
-
-
-def _get_sql_timeout_ms() -> int:
-    raw = (os.environ.get("AIM_JOSHUA_SQL_TIMEOUT_MS") or "").strip()
-    if not raw:
-        return DEFAULT_SQL_TIMEOUT_MS
-    try:
-        return max(5, min(60_000, int(raw)))
-    except ValueError:
-        return DEFAULT_SQL_TIMEOUT_MS
-
-
-def _make_sqlite_authorizer(raw_user_query: bool):
-    allow_recursive = (not raw_user_query) or _is_recursive_sql_allowed()
-    recursive_action = getattr(sqlite3, "SQLITE_RECURSIVE", None)
-
-    def _authorizer(
-        action: int,
-        arg1: str | None,
-        arg2: str | None,
-        dbname: str | None,
-        source: str | None,
-    ) -> int:
-        if recursive_action is not None and action == recursive_action and not allow_recursive:
-            return sqlite3.SQLITE_DENY
-        if action not in _ALLOWED_SQLITE_ACTIONS:
-            return sqlite3.SQLITE_DENY
-        if action == sqlite3.SQLITE_FUNCTION:
-            fn = (arg2 or "").lower()
-            if fn in {"load_extension", "fts3_tokenizer"}:
-                return sqlite3.SQLITE_DENY
-            return sqlite3.SQLITE_OK
-        if action == sqlite3.SQLITE_READ:
-            tbl = (arg1 or "").lower()
-            col = (arg2 or "").lower()
-            if tbl.startswith("sqlite_") or tbl not in ALLOWED_TABLES:
-                return sqlite3.SQLITE_DENY
-            if raw_user_query and col:
-                if tbl == "master_leads" and col not in RAW_QUERY_ALLOWED_MASTER_COLUMNS:
-                    return sqlite3.SQLITE_IGNORE
-                if tbl == "daily_dossiers" and col not in RAW_QUERY_ALLOWED_DOSSIER_COLUMNS:
-                    return sqlite3.SQLITE_IGNORE
-                if tbl == "water_crm_organizations" and col not in SAFE_WATER_ORG_COLUMNS_SET:
-                    return sqlite3.SQLITE_IGNORE
-                if tbl == "water_crm_contacts" and col not in SAFE_WATER_CONTACT_COLUMNS_SET:
-                    return sqlite3.SQLITE_IGNORE
-        return sqlite3.SQLITE_OK
-
-    return _authorizer
-
-
-def _get_table_columns(db_path: Path, table_name: str) -> set[str]:
-    if table_name not in ALLOWED_TABLES or not db_path.is_file() or db_path.stat().st_size == 0:
-        return set()
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    try:
-        tables = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-                (table_name,),
-            ).fetchall()
-        }
-        if table_name not in tables:
-            return set()
-        return {
-            str(row[1])
-            for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
-        }
-    finally:
-        conn.close()
-
-
-def build_google_maps_url(
-    *,
-    business_name: Any = "",
-    address: Any = "",
-    city: Any = "",
-    state: Any = "",
-    zip_code: Any = "",
-) -> str:
-    b = str(business_name or "").strip()
-    a = str(address or "").strip()
-    c = str(city or "").strip()
-    s = str(state or "").strip()
-    z = str(zip_code or "").strip()
-    if not a and not (b and c):
-        return ""
-    loc_tail = " ".join(x for x in (s, z) if x).strip()
-    parts = [p for p in (b, a, c, loc_tail) if p]
-    q = ", ".join(parts)
-    return f"https://www.google.com/maps/search/?api=1&query={urllib.parse.quote_plus(q)}"
-
-
-def build_google_maps_route_url(stops: list[str]) -> str:
-    cleaned = [str(s or "").strip() for s in stops if str(s or "").strip()][:10]
-    if len(cleaned) < 2:
-        return ""
-    origin = urllib.parse.quote_plus(cleaned[0])
-    destination = urllib.parse.quote_plus(cleaned[-1])
-    middle = cleaned[1:-1]
-    if middle:
-        waypoints = urllib.parse.quote_plus("|".join(middle))
-        return f"https://www.google.com/maps/dir/?api=1&origin={origin}&destination={destination}&waypoints={waypoints}"
-    return f"https://www.google.com/maps/dir/?api=1&origin={origin}&destination={destination}"
-
-
-def _scrub_row(
-    raw_row: dict[str, Any],
-    *,
-    raw_user_query: bool,
-    table_hint: str,
-    disallowed_physical_cols: set[str],
-) -> dict[str, Any]:
-    if table_hint == "daily_dossiers":
-        return {k: v for k, v in raw_row.items() if k.lower() in SAFE_DOSSIER_COLUMNS_SET}
-    if table_hint == "water_crm_organizations":
-        return {k: v for k, v in raw_row.items() if k.lower() in SAFE_WATER_ORG_COLUMNS_SET}
-    if table_hint == "water_crm_contacts":
-        return {k: v for k, v in raw_row.items() if k.lower() in SAFE_WATER_CONTACT_COLUMNS_SET}
-
-    if raw_user_query:
-        out: dict[str, Any] = {}
-        for k, v in raw_row.items():
-            kl = k.lower()
-            if kl in disallowed_physical_cols or kl == "muted":
-                continue
-            out[k] = v
-        if out.get("address") and "google_maps_url" not in out:
-            gmap = build_google_maps_url(
-                business_name=out.get("business_name", ""),
-                address=out.get("address", ""),
-                city=out.get("city", ""),
-                state=out.get("state", ""),
-                zip_code=out.get("zip", ""),
-            )
-            if gmap:
-                out["google_maps_url"] = gmap
-        return out
-
-    # Semantic wrapper output (#586): preserve full raw SAFE_MASTER_COLUMNS fields directly.
-    cleaned: dict[str, Any] = {}
-    for k, v in raw_row.items():
-        if k.lower() not in SAFE_MASTER_COLUMNS_SET:
-            continue
-        if v is None or v == "":
-            continue
-        cleaned[k] = v
-
-    raw_seats = raw_row.get("seats")
-    raw_dbpr_seats = raw_row.get("dbpr_seats")
-    seating = (
-        str(raw_seats).strip()
-        if raw_seats not in (None, "")
-        else (str(raw_dbpr_seats).strip() if raw_dbpr_seats not in (None, "") else "")
-    )
-    if seating:
-        cleaned["seating_capacity"] = seating
-    raw_priority = raw_row.get("priority_class")
-    if raw_priority not in (None, ""):
-        cleaned["signal_tier"] = str(raw_priority).strip()
-    gmap = build_google_maps_url(
-        business_name=cleaned.get("business_name", ""),
-        address=cleaned.get("address", ""),
-        city=cleaned.get("city", ""),
-        state=cleaned.get("state", ""),
-        zip_code=cleaned.get("zip", ""),
-    )
-    if gmap:
-        cleaned["google_maps_url"] = gmap
-    return cleaned
-
-
-def execute_safe_joshua_sql(
-    db_path: Path,
-    query: str,
-    *,
-    raw_user_query: bool = True,
-    params: tuple[Any, ...] = (),
-    table_hint: str = "master_leads",
-    max_rows: int = 100,
-) -> dict[str, Any]:
-    if not db_path.is_file() or db_path.stat().st_size == 0:
-        return {"ok": False, "error": "Territory database (joshua.db) is not provisioned yet.", "rows": []}
-
-    effective_query = (query or "").strip()
-    if raw_user_query:
-        if effective_query.endswith(";"):
-            effective_query = effective_query[:-1].strip()
-        if (
-            not effective_query
-            or ";" in effective_query
-            or not re.match(r"^\s*(SELECT|WITH)\b", effective_query, re.IGNORECASE)
-        ):
-            return {
-                "ok": False,
-                "error": "Only single-statement read-only SELECT queries are permitted.",
-                "rows": [],
-            }
-        # Block schema-qualified references (e.g. main.master_leads, "main"."master_leads", temp.*)
-        # that would bypass the muted='1' exclusion CTE (#353)
-        if re.search(
-            r'(?:\bmain\b|"main"|`main`|\[main\]|\btemp\b|"temp"|`temp`|\[temp\])\s*\.',
-            effective_query,
-            re.IGNORECASE,
-        ):
-            return {
-                "ok": False,
-                "error": "Schema-qualified table references (main./temp.) are not permitted.",
-                "rows": [],
-            }
-        if not re.search(r"\blimit\b", effective_query, re.IGNORECASE):
-            effective_query = f"{effective_query} LIMIT {min(max_rows, MAX_SQL_LIMIT)}"
-
-        ql = effective_query.lower()
-        if "daily_dossiers" in ql and "master_leads" not in ql:
-            table_hint = "daily_dossiers"
-        elif "water_crm_contacts" in ql and "master_leads" not in ql:
-            table_hint = "water_crm_contacts"
-        elif "water_crm_organizations" in ql and "master_leads" not in ql:
-            table_hint = "water_crm_organizations"
-
-    master_cols = {c.lower() for c in _get_table_columns(db_path, "master_leads")}
-    disallowed_physical_cols = master_cols - SAFE_MASTER_COLUMNS_SET
-
-    # Issue #585 & #753: Automatically exclude muted='1' and out-of-territory rows
-    # on raw SQL queries against master_leads while keeping hoarded rows in SQLite (0 DELETEs).
-    cte_preds: list[str] = []
-    if "muted" in master_cols:
-        cte_preds.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
-    if "in_contract_territory" in master_cols:
-        cte_preds.append("COALESCE(CAST(in_contract_territory AS TEXT), '1') NOT IN ('0', 'false', 'FALSE')")
-    if (
-        raw_user_query
-        and cte_preds
-        and re.search(r"\bmaster_leads\b", effective_query, re.IGNORECASE)
-        and "main.master_leads" not in effective_query.lower()
-    ):
-        cte_body = (
-            f"master_leads AS (SELECT * FROM main.master_leads WHERE {' AND '.join(cte_preds)})"
-        )
-        m_rec = re.match(r"^(\s*WITH\s+RECURSIVE\s+)", effective_query, re.IGNORECASE)
-        m_with = re.match(r"^(\s*WITH\s+)", effective_query, re.IGNORECASE)
-        if m_rec:
-            effective_query = f"{m_rec.group(1)}{cte_body}, {effective_query[m_rec.end():]}"
-        elif m_with:
-            effective_query = f"{m_with.group(1)}{cte_body}, {effective_query[m_with.end():]}"
-        else:
-            effective_query = f"WITH {cte_body} {effective_query}"
-
-    timeout_s = _get_sql_timeout_ms() / 1000.0
-    timed_out = False
-    deadline = time.monotonic() + timeout_s
-
-    def _progress_deadline_guard() -> int:
-        nonlocal timed_out
-        if time.monotonic() >= deadline:
-            timed_out = True
-            return 1
-        return 0
-
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        try:
-            if hasattr(conn, "enable_load_extension"):
-                try:
-                    conn.enable_load_extension(False)
-                except Exception:
-                    pass
-            conn.execute("PRAGMA query_only = ON")
-            conn.row_factory = sqlite3.Row
-            conn.set_authorizer(_make_sqlite_authorizer(raw_user_query=raw_user_query))
-            conn.set_progress_handler(_progress_deadline_guard, 2_000)
-            cur = conn.cursor()
-            cur.execute(effective_query, params)
-            fetched = cur.fetchmany(min(max_rows, MAX_SQL_LIMIT))
-            rows = [
-                _scrub_row(
-                    dict(r),
-                    raw_user_query=raw_user_query,
-                    table_hint=table_hint,
-                    disallowed_physical_cols=disallowed_physical_cols,
-                )
-                for r in fetched
-            ]
-        finally:
-            conn.close()
-        return {"ok": True, "rows": rows, "row_count": len(rows)}
-    except Exception as exc:
-        if timed_out or "interrupted" in str(exc).lower():
-            return {"ok": False, "error": "SQL query exceeded execution time limit.", "rows": []}
-        return {"ok": False, "error": f"SQL Error: {exc}", "rows": []}
-
-
-# ── Pure-Stdlib OpenXML XLSX Writer ────────────────────────────────────────
-
-
-def _excel_col_letter(col_idx_zero: int) -> str:
-    n = col_idx_zero + 1
-    letters: list[str] = []
-    while n > 0:
-        n, rem = divmod(n - 1, 26)
-        letters.append(chr(65 + rem))
-    return "".join(reversed(letters))
-
-
-def write_minimal_xlsx(out_path: Path, columns: list[str], rows: list[dict[str, Any]]) -> None:
-    """Write a clean, valid Excel .xlsx workbook using Python's built-in zipfile + XML."""
-    sheet_rows_xml: list[str] = []
-
-    def _cell_xml(r_idx: int, c_idx: int, val: Any) -> str:
-        ref = f"{_excel_col_letter(c_idx)}{r_idx}"
-        s = "" if val is None else str(val)
-        # Strip XML-illegal control characters
-        s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", s)
-        return f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">{xml_escape(s)}</t></is></c>'
-
-    header_cells = "".join(_cell_xml(1, i, col) for i, col in enumerate(columns))
-    sheet_rows_xml.append(f'<row r="1">{header_cells}</row>')
-
-    for row_num, row_dict in enumerate(rows, start=2):
-        cells = "".join(_cell_xml(row_num, i, row_dict.get(col, "")) for i, col in enumerate(columns))
-        sheet_rows_xml.append(f'<row r="{row_num}">{cells}</row>')
-
-    sheet_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        f"<sheetData>{''.join(sheet_rows_xml)}</sheetData>"
-        "</worksheet>"
-    )
-    workbook_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-        '<sheets><sheet name="Leads" sheetId="1" r:id="rId1"/></sheets>'
-        "</workbook>"
-    )
-    wb_rels_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" '
-        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
-        'Target="worksheets/sheet1.xml"/>'
-        "</Relationships>"
-    )
-    root_rels_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" '
-        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
-        'Target="xl/workbook.xml"/>'
-        "</Relationships>"
-    )
-    content_types_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-        '<Default Extension="xml" ContentType="application/xml"/>'
-        '<Override PartName="/xl/workbook.xml" '
-        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
-        '<Override PartName="/xl/worksheets/sheet1.xml" '
-        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
-        "</Types>"
-    )
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", content_types_xml)
-        zf.writestr("_rels/.rels", root_rels_xml)
-        zf.writestr("xl/workbook.xml", workbook_xml)
-        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels_xml)
-        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
-
-
-FORBIDDEN_EXPORT_COLUMN_NAMES = frozenset(
-    {
-        "operator_id",
-        "parent_operator_id",
-        "contract_name",
-        "muted",
-        "mute_reason",
-        "canonical_address",
-        "rowid",
-        "_rowid_",
-        "oid",
-        "password",
-        "secret",
-        "token",
-        "api_key",
-        "private_key",
-        "raw_json",
-        "raw_payload",
-    }
-)
-
-
-def _is_allowed_export_column(col_name: str, allowed_db_cols: set[str]) -> bool:
-    clean = str(col_name or "").strip()
-    if not clean or len(clean) > 80 or any(ord(ch) < 32 for ch in clean):
-        return False
-    norm = re.sub(r"[^a-z0-9]+", "_", clean.lower()).strip("_")
-    if not norm:
-        return False
-    if clean.lower() in FORBIDDEN_EXPORT_COLUMN_NAMES or norm in FORBIDDEN_EXPORT_COLUMN_NAMES:
-        return False
-    if norm.startswith(("internal_", "secret_", "raw_")) or norm.endswith(
-        ("_secret", "_token", "_password", "_api_key")
-    ):
-        return False
-    if clean.lower() in allowed_db_cols or norm in allowed_db_cols:
-        return True
-    return True
-
-
-def _check_export_rate_limit(operator_id: str) -> None:
-    """Enforce per-seat sliding-window rate limit on POST /api/joshua/export (#370 / CONN-026)."""
-    raw_limit = (os.environ.get("AIM_JOSHUA_EXPORT_RATE_LIMIT_PER_MIN") or "").strip()
-    try:
-        limit = max(1, int(raw_limit)) if raw_limit else DEFAULT_EXPORT_RATE_LIMIT_PER_MIN
-    except ValueError:
-        limit = DEFAULT_EXPORT_RATE_LIMIT_PER_MIN
-
-    key = (operator_id or "default").strip()
-    now = time.monotonic()
-    cutoff = now - EXPORT_RATE_WINDOW_S
-    if len(_analyst_export_timestamps) > 1024:
-        for k, vals in list(_analyst_export_timestamps.items()):
-            pruned = [t for t in vals if t > cutoff]
-            if pruned:
-                _analyst_export_timestamps[k] = pruned
-            else:
-                _analyst_export_timestamps.pop(k, None)
-    recent = [t for t in _analyst_export_timestamps.get(key, []) if t > cutoff]
-    if len(recent) >= limit:
-        _analyst_export_timestamps[key] = recent
-        raise HTTPException(
-            status_code=429,
-            detail=f"Export rate limit exceeded ({limit} exports/min). Please wait a moment before exporting again.",
-        )
-    recent.append(now)
-    _analyst_export_timestamps[key] = recent
-
-
-def _enforce_exports_dir_quota(exports_dir: Path, keep_newest: Path | None = None) -> None:
-    """Bound per-seat `exports/` file count and total bytes by evicting oldest artifacts (#370 / CONN-026)."""
-    if not exports_dir.is_dir():
-        return
-    try:
-        max_files = max(1, int(os.environ.get("AIM_JOSHUA_MAX_EXPORT_FILES") or DEFAULT_MAX_EXPORT_FILES))
-    except ValueError:
-        max_files = DEFAULT_MAX_EXPORT_FILES
-    try:
-        max_bytes = max(16_384, int(os.environ.get("AIM_JOSHUA_MAX_EXPORT_BYTES") or DEFAULT_MAX_EXPORT_BYTES))
-    except ValueError:
-        max_bytes = DEFAULT_MAX_EXPORT_BYTES
-
-    entries: list[tuple[float, int, Path]] = []
-    for child in exports_dir.iterdir():
-        try:
-            if not child.is_file() or child.is_symlink():
-                continue
-            st = child.stat()
-            entries.append((st.st_mtime, st.st_size, child))
-        except OSError:
-            continue
-
-    entries.sort(key=lambda item: (item[0], item[2].name))
-    total_bytes = sum(item[1] for item in entries)
-    while entries and (len(entries) > max_files or total_bytes > max_bytes):
-        if len(entries) == 1 and keep_newest is not None and entries[0][2] == keep_newest:
-            if total_bytes > max_bytes:
-                try:
-                    keep_newest.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise HTTPException(status_code=413, detail="Export exceeds per-seat storage quota.")
-            break
-        _, sz, victim = entries.pop(0)
-        if keep_newest is not None and victim == keep_newest and entries:
-            _, sz2, victim2 = entries.pop(0)
-            total_bytes -= sz2
-            try:
-                victim2.unlink(missing_ok=True)
-            except OSError:
-                pass
-            entries.insert(0, (time.time(), sz, keep_newest))
-            continue
-        total_bytes -= sz
-        try:
-            victim.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-_PLAIN_NEGATIVE_NUM_RE = re.compile(r"^-(?:\d+(?:\.\d+)?|\.\d+)$")
-_CSV_FORMULA_LEAD_CHARS = ("=", "+", "-", "@", "\t", "\r")
-
-
-def _neutralize_csv_formula_cell(val: Any) -> Any:
-    """Prefix leading spreadsheet formula triggers in CSV cells while preserving negative numbers (#373 / CONN-029)."""
-    if val is None:
-        return ""
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return val
-    text = str(val)
-    if not text:
-        return ""
-    if text[0] in _CSV_FORMULA_LEAD_CHARS:
-        if text[0] == "-" and _PLAIN_NEGATIVE_NUM_RE.fullmatch(text.strip()):
-            return text
-        return f"'{text}"
-    return text
-
-
-def _extract_email_claim_unverified(raw_token: str) -> str:
-    try:
-        parts = (raw_token or "").split(".")
-        if len(parts) != 2:
-            return ""
-        payload = json.loads(base64.urlsafe_b64decode(_pad_b64(parts[0])).decode("utf-8"))
-        if isinstance(payload, dict):
-            return str(payload.get("e") or "").strip().lower()
-    except Exception:
-        pass
-    return ""
-
-
-def _export_rows_to_workspace(
-    ws_dir: Path,
-    operator_id: str,
-    raw_token: str,
-    rows: list[dict[str, Any]],
-    filename_stem: str = "joshua_leads_export",
-    fmt: str = "csv",
-    *,
-    seat_email: str = "",
-) -> dict[str, Any]:
-    clean_fmt = "xlsx" if str(fmt or "").lower().strip() == "xlsx" else "csv"
-    safe_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", (filename_stem or "joshua_leads_export").strip()).strip("_")[:60]
-    if not safe_stem:
-        safe_stem = "joshua_leads_export"
-    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    rel_path = f"exports/{safe_stem}_{ts}.{clean_fmt}"
-    full_path = _secure_ws_path(ws_dir, rel_path)
-    full_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Scrub internal/sensitive DB fields while preserving custom human-readable call-sheet headers (#368)
-    allowed_export_cols = (
-        SAFE_MASTER_COLUMNS_SET
-        | SAFE_WATER_ORG_COLUMNS_SET
-        | SAFE_WATER_CONTACT_COLUMNS_SET
-        | SAFE_DOSSIER_COLUMNS_SET
-        | {"seating_capacity", "signal_tier", "google_maps_url", "transfer_signal"}
-    )
-    cleaned_rows: list[dict[str, Any]] = []
-    ordered_cols: list[str] = []
-    for r in rows[:500]:
-        if not isinstance(r, dict):
-            continue
-        cr: dict[str, Any] = {}
-        for k, v in r.items():
-            clean_key = str(k).strip()
-            if _is_allowed_export_column(clean_key, allowed_export_cols):
-                cr[clean_key] = v
-                if clean_key not in ordered_cols:
-                    ordered_cols.append(clean_key)
-        if cr:
-            cleaned_rows.append(cr)
-
-    if not ordered_cols:
-        ordered_cols = ["business_name", "address", "city", "zip", "owner_name", "contact_phone", "contact_email"]
-
-    if clean_fmt == "xlsx":
-        write_minimal_xlsx(full_path, ordered_cols, cleaned_rows)
-    else:
-        with open(full_path, "w", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=ordered_cols)
-            writer.writeheader()
-            for r in cleaned_rows:
-                writer.writerow({c: _neutralize_csv_formula_cell(r.get(c, "")) for c in ordered_cols})
-
-    _enforce_exports_dir_quota(full_path.parent, keep_newest=full_path)
-
-    from dashboard_jwt import mint_file_download_ticket
-
-    eff_email = (seat_email or "").strip().lower() or _extract_email_claim_unverified(raw_token) or f"{operator_id}@ticket.local"
-    dl_ticket = mint_file_download_ticket(
-        email=eff_email,
-        filepath=rel_path,
-        agent_id=f"agent-{operator_id}",
-        ttl_seconds=300,
-    )
-    download_path = (
-        f"/download/agent-{operator_id}"
-        f"?filepath={urllib.parse.quote(rel_path)}"
-        f"&token={urllib.parse.quote(dl_ticket)}"
-    )
-    public_base = (os.environ.get("AIM_PUBLIC_URL") or "").strip().rstrip("/")
-    download_url = f"{public_base}{download_path}" if public_base else download_path
-    return {
-        "filename": full_path.name,
-        "relative_path": rel_path,
-        "format": clean_fmt,
-        "row_count": len(cleaned_rows),
-        "columns": ordered_cols,
-        "download_path": download_path,
-        "download_url": download_url,
-        "file_uri": f"file://{rel_path}",
-    }
-
-
-_ALLOWED_EMAIL_ATTACHMENT_EXTS = frozenset({".csv", ".xlsx"})
-
-
-def _resolve_allowed_email_export_attachment(ws_dir: Path, raw_att: str) -> Path:
-    """Strictly scope email_lead_report attachments to non-symlink `exports/*.{csv,xlsx}` (#376 / P1-3)."""
-    norm = (raw_att or "").replace("\\", "/").strip()
-    if norm.startswith("file://"):
-        norm = norm[7:].strip()
-    norm = norm.lstrip("/")
-    parts = [p for p in norm.split("/") if p]
-    if len(parts) != 2 or parts[0] != "exports" or parts[1].startswith(".") or ".." in parts:
-        raise ValueError("Attachment must reside under exports/*.csv or exports/*.xlsx.")
-    ext = Path(parts[1]).suffix.lower()
-    if ext not in _ALLOWED_EMAIL_ATTACHMENT_EXTS:
-        raise ValueError("Attachment extension must be .csv or .xlsx.")
-    exports_dir = ws_dir / "exports"
-    if exports_dir.is_symlink():
-        raise ValueError("Symlinked exports directory is not permitted.")
-    candidate = exports_dir / parts[1]
-    if candidate.is_symlink() or not candidate.is_file():
-        raise ValueError("Attachment file does not exist or is a symlink.")
-    real_ws = ws_dir.resolve()
-    real_exports = (real_ws / "exports").resolve()
-    real_cand = candidate.resolve()
-    if not real_cand.is_relative_to(real_exports):
-        raise ValueError("Attachment path escaped exports boundary.")
-    if real_cand.stat().st_size > 8_000_000:
-        raise ValueError("Attachment exceeds 8 MB limit.")
-    return real_cand
-
-
-def _archive_sent_email_report(
-    ws_dir: Path,
-    *,
-    to_email: str,
-    from_addr: str,
-    subject: str,
-    md_body: str,
-    html_body: str,
-    message_id: str,
-    attachment_name: str = "",
-) -> dict[str, Any]:
-    """Persist exact .md, .html, and .json audit receipts under `sent_reports/` inside the workspace (#368)."""
-    now_utc = dt.datetime.now(dt.timezone.utc)
-    ts = now_utc.strftime("%Y%m%d_%H%M%S_%f")
-    safe_subj = re.sub(r"[^a-zA-Z0-9_-]+", "_", (subject or "report").strip()).strip("_")[:48] or "report"
-    stem = f"{ts}_{safe_subj}"
-
-    rel_md = f"sent_reports/{stem}.md"
-    rel_html = f"sent_reports/{stem}.html"
-    rel_json = f"sent_reports/{stem}.json"
-
-    md_path = _secure_ws_path(ws_dir, rel_md)
-    html_path = _secure_ws_path(ws_dir, rel_html)
-    json_path = _secure_ws_path(ws_dir, rel_json)
-    md_path.parent.mkdir(parents=True, exist_ok=True)
-
-    md_doc = (
-        "---\n"
-        f"to: {to_email}\n"
-        f"from: {from_addr}\n"
-        f"subject: {json.dumps(subject)}\n"
-        f"sent_at_utc: {now_utc.isoformat()}\n"
-        f"message_id: {message_id}\n"
-        f"attachment: {attachment_name}\n"
-        "---\n\n"
-        f"{md_body}\n"
-    )
-    if html_body.lstrip().lower().startswith("<!doctype html"):
-        html_doc = html_body if html_body.endswith("\n") else html_body + "\n"
-    else:
-        html_doc = (
-            "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">"
-            "<meta name=\"color-scheme\" content=\"light only\">"
-            "<meta name=\"supported-color-schemes\" content=\"light\">"
-            f"<title>{html.escape(subject)}</title></head>"
-            "<body style=\"margin:0;padding:0;background-color:#ffffff;color:#111827;\">\n"
-            f"{html_body}\n</body></html>\n"
-        )
-    receipt = {
-        "to": to_email,
-        "from": from_addr,
-        "subject": subject,
-        "sent_at_utc": now_utc.isoformat(),
-        "sent_epoch": now_utc.timestamp(),
-        "message_id": message_id,
-        "attachment": attachment_name,
-        "md_path": rel_md,
-        "html_path": rel_html,
-        "html_bytes": len(html_doc.encode("utf-8")),
-    }
-    md_path.write_text(md_doc, encoding="utf-8")
-    html_path.write_text(html_doc, encoding="utf-8")
-    json_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
-    return receipt
 
 
 # ── Rep Profile & Sandbox Memory Helpers ───────────────────────────────────
@@ -2976,95 +2057,6 @@ JOSHUA_TOOLS_SCHEMA: list[dict[str, Any]] = [
         },
     },
 ]
-
-
-def _render_inline_email_html(escaped_line: str) -> str:
-    def _link_repl(m: re.Match[str]) -> str:
-        label = m.group(1)
-        raw_url = html.unescape(m.group(2)).strip()
-        if not re.match(r"^(https?://|mailto:|tel:)", raw_url, flags=re.IGNORECASE):
-            return label
-        safe_url = html.escape(raw_url, quote=True)
-        return f'<a href="{safe_url}" style="color:#047857;font-weight:600;text-decoration:underline;">{label}</a>'
-
-    with_links = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", _link_repl, escaped_line)
-    return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", with_links)
-
-
-def _markdown_to_email_html(md_text: str) -> str:
-    """Render report Markdown into a full, print-friendly LIGHT HTML email (Issue #741).
-
-    Apple Mail on iCloud applies a dark canvas to HTML emails that omit an explicit
-    background. Every wrapper, heading, paragraph, table and cell therefore carries
-    inline light-mode colors (white background + near-black text), and the document
-    declares ``color-scheme: light`` so Apple Mail does not invert it into dark-on-dark.
-    """
-    escaped = html.escape(md_text or "")
-    brand_name = (os.environ.get("AIM_BRAND_NAME") or "J.O.S.H.U.A.").strip() or "J.O.S.H.U.A."
-    report_title = html.escape((os.environ.get("AIM_REPORT_TITLE") or f"{brand_name} Report").strip())
-    out = [
-        '<!DOCTYPE html>',
-        '<html lang="en">',
-        '<head>',
-        '<meta charset="utf-8">',
-        '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
-        '<meta name="color-scheme" content="light only">',
-        '<meta name="supported-color-schemes" content="light">',
-        f'<title>{report_title}</title>',
-        '</head>',
-        '<body style="margin:0;padding:0;background-color:#ffffff;color:#111827;">',
-        '<div style="background-color:#ffffff;color:#111827;margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.55;">',
-    ]
-    in_table = False
-    for raw_ln in escaped.splitlines():
-        s = raw_ln.strip()
-        if s.startswith("|") and s.endswith("|"):
-            cells = [_render_inline_email_html(c.strip()) for c in s.strip("|").split("|")]
-            if all(re.fullmatch(r"[-:\s]+", c or "-") for c in cells):
-                continue
-            if not in_table:
-                out.append(
-                    '<table role="presentation" cellpadding="0" cellspacing="0" '
-                    'style="border-collapse:collapse;width:100%;margin:12px 0;font-size:13px;'
-                    'background-color:#ffffff;color:#111827;">'
-                )
-                in_table = True
-            out.append(
-                "<tr>"
-                + "".join(
-                    f'<td style="border:1px solid #d1d5db;padding:6px 8px;background-color:#ffffff;color:#111827;">{c}</td>'
-                    for c in cells
-                )
-                + "</tr>"
-            )
-            continue
-        if in_table:
-            out.append("</table>")
-            in_table = False
-        if s.startswith("### "):
-            out.append(
-                f'<h3 style="color:#111827;margin:12px 0 6px 0;">{_render_inline_email_html(s[4:])}</h3>'
-            )
-        elif s.startswith("## "):
-            out.append(
-                f'<h2 style="color:#111827;margin:14px 0 6px 0;">{_render_inline_email_html(s[3:])}</h2>'
-            )
-        elif s.startswith("# "):
-            out.append(
-                f'<h1 style="color:#111827;margin:0 0 10px 0;">{_render_inline_email_html(s[2:])}</h1>'
-            )
-        elif s.startswith("- "):
-            out.append(
-                f'<li style="color:#111827;margin:4px 0;">{_render_inline_email_html(s[2:])}</li>'
-            )
-        elif s:
-            out.append(
-                f'<p style="margin:6px 0;color:#111827;">{_render_inline_email_html(s)}</p>'
-            )
-    if in_table:
-        out.append("</table>")
-    out.extend(['</div>', '</body>', '</html>'])
-    return "\n".join(out)
 
 
 async def dispatch_joshua_tool(
