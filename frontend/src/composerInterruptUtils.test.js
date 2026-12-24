@@ -59,11 +59,14 @@ test('shouldHandleChatViewEscape guards against modals, other panes, and non-cha
   assert.equal(shouldHandleChatViewEscape({ ...base, targetIsOtherTextInput: true }), false);
 });
 
-test('App.jsx and LiveTranscriptStage.jsx wire Chat View Escape & STOP button (#400)', () => {
+test('App.jsx and LiveTranscriptStage.jsx wire Chat View Escape & red Stop-sign button (#400, #406)', () => {
   const appJsx = fs.readFileSync(path.join(__dirname, 'App.jsx'), 'utf8');
   const stageJsx = fs.readFileSync(path.join(__dirname, 'components', 'LiveTranscriptStage.jsx'), 'utf8');
   assert.match(appJsx, /interruptActiveSession/);
   assert.match(appJsx, /shouldHandleChatViewEscape/);
+  assert.match(appJsx, /ld-send-btn is-stop/);
+  assert.match(appJsx, /stopSign/);
+  assert.doesNotMatch(appJsx, /STOP \(ESC\)/);
   assert.match(appJsx, /onInterruptSession/);
   assert.match(stageJsx, /onInterruptSession/);
   assert.match(stageJsx, /CANCEL \(ESC\)|STOP \(ESC\)/);

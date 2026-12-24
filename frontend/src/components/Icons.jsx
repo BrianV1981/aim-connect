@@ -272,6 +272,13 @@ export function Icon({ name, size, style }) {
           <polygon points="22 2 15 22 11 13 2 9 22 2" />
         </svg>
       );
+    case 'stopSign':
+      return (
+        <svg className="lucide" style={s} viewBox="0 0 24 24" aria-hidden="true">
+          <polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2" />
+          <rect x="9" y="9" width="6" height="6" rx="0.8" fill="currentColor" />
+        </svg>
+      );
     case 'cpu':
       return (
         <svg className="lucide" style={s} viewBox="0 0 24 24" aria-hidden="true">

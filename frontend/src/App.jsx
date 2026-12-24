@@ -4528,28 +4528,6 @@ function App() {
                       </div>
                     )}
                     <div className="composer-actions-group" data-actions-layout={composerActionsLayout}>
-                      {(() => {
-                        const activeFleet = fleet.find((f) => f.session_name === activeSession);
-                        const pendingOpt = (optimisticChatBySession[activeSession] || []).length;
-                        const canStop =
-                          agentStageMode === 'chat' &&
-                          isSessionInterruptible({
-                            status: activeFleet?.status,
-                            pendingOptimisticCount: pendingOpt,
-                          });
-                        if (!canStop) return null;
-                        return (
-                          <button
-                            type="button"
-                            className="subbar-util-btn chat-gate-reject-btn"
-                            style={{ height: '26px', padding: '0 8px', fontSize: '10px', flexShrink: 0 }}
-                            onClick={() => interruptActiveSession()}
-                            title="Cancel / Interrupt active turn (Esc)"
-                          >
-                            {interruptFlash ? 'SENT ESC' : 'STOP (ESC)'}
-                          </button>
-                        );
-                      })()}
                       <button
                         type="button"
                         className={`composer-icon-btn composer-mic-btn ${isListening ? 'mic-on' : ''}`}
@@ -4566,9 +4544,36 @@ function App() {
                       >
                         <Icon name={isSpeaking ? 'volumeOff' : 'volume'} size={14} />
                       </button>
-                      <button type="submit" className="ld-send-btn" title="Send Directive (Enter)">
-                        <Icon name="send" size={14} />
-                      </button>
+                      {(() => {
+                        const activeFleet = fleet.find((f) => f.session_name === activeSession);
+                        const pendingOpt = (optimisticChatBySession[activeSession] || []).length;
+                        const hasDraft = Boolean(composerText.trim()) || curStaged.length > 0;
+                        const showStopBtn =
+                          !hasDraft &&
+                          agentStageMode === 'chat' &&
+                          isSessionInterruptible({
+                            status: activeFleet?.status,
+                            pendingOptimisticCount: pendingOpt,
+                          });
+                        if (showStopBtn) {
+                          return (
+                            <button
+                              type="button"
+                              className={`ld-send-btn is-stop ${interruptFlash ? 'sent' : ''}`}
+                              onClick={() => interruptActiveSession()}
+                              title={interruptFlash ? 'Interrupt sent (Esc)' : 'Stop / Cancel active turn (Esc)'}
+                              aria-label="Stop active turn (Esc)"
+                            >
+                              <Icon name={interruptFlash ? 'check' : 'stopSign'} size={14} />
+                            </button>
+                          );
+                        }
+                        return (
+                          <button type="submit" className="ld-send-btn" title="Send Directive (Enter)">
+                            <Icon name="send" size={14} />
+                          </button>
+                        );
+                      })()}
                     </div>
                   </div>
                 </form>

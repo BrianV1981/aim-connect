@@ -3845,6 +3845,22 @@ mark.find-hit-mark.active-hit {
   cursor: pointer;
 }
 
+.ld-send-btn.is-stop {
+  border-color: rgba(248, 113, 113, 0.85);
+  background: #dc2626;
+  color: #ffffff;
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.28);
+}
+
+.ld-send-btn.is-stop:hover {
+  background: #ef4444;
+  border-color: #fca5a5;
+}
+
+.ld-send-btn.is-stop.sent {
+  background: #b91c1c;
+}
+
 .quick-actions-popover {
   position: absolute;
   left: 12px;
