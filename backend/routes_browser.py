@@ -184,11 +184,14 @@ def _validate_download_dir_candidate(raw_path: str) -> str:
     if extra_root:
         allowed_roots.extend([os.path.abspath(extra_root), os.path.realpath(extra_root)])
 
-    if not any(
-        candidate == r or candidate.startswith(r + os.sep) or resolved == r or resolved.startswith(r + os.sep)
-        for r in allowed_roots
-        if r
-    ):
+    def _is_within_allowed_roots(path_val: str) -> bool:
+        return any(
+            path_val == r or path_val.startswith(r + os.sep)
+            for r in allowed_roots
+            if r
+        )
+
+    if not (_is_within_allowed_roots(candidate) and _is_within_allowed_roots(resolved)):
         raise ValueError("Download folder must reside within your home directory, /mnt, or allowed root")
 
     if os.path.exists(candidate) and not os.path.isdir(candidate):

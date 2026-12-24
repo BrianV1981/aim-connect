@@ -172,6 +172,7 @@ def test_issue_275_browser_takeover_banner_ui_contracts():
     """#275: Verify BrowserPane, FleetSidebar, App, and App.css wire TAKE CONTROL & 2FA, RESUME AGENT, and amber tab pulse."""
     browser_jsx = (FRONTEND_SRC / "components" / "BrowserPane.jsx").read_text(encoding="utf-8")
     sidebar_jsx = (FRONTEND_SRC / "components" / "FleetSidebar.jsx").read_text(encoding="utf-8")
+    fleet_filter_js = (FRONTEND_SRC / "fleetFilterUtils.js").read_text(encoding="utf-8")
     app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
     css = (FRONTEND_SRC / "App.css").read_text(encoding="utf-8")
 
@@ -180,7 +181,8 @@ def test_issue_275_browser_takeover_banner_ui_contracts():
     assert "/clear-human" in browser_jsx
     assert "waiting-human-tab" in browser_jsx
     assert "browser-human-gate-banner" in browser_jsx
-    assert "BROWSER 2FA / LOGIN" in sidebar_jsx
+    assert "deriveFleetTaskChip" in sidebar_jsx
+    assert "BROWSER 2FA / LOGIN" in (sidebar_jsx + fleet_filter_js)
     assert "onSendSessionCommand={sendSessionCommand}" in app_jsx
     assert ".browser-human-gate-banner" in css
     assert ".cp-tab.waiting-human-tab" in css

@@ -136,6 +136,9 @@ def test_live_turns_and_history_turns_preserve_long_replies_and_spoken_summary(
         }
     ]
     monkeypatch.setattr(routes_forensics, "_collect_project_history_records", lambda: fake_records)
+    monkeypatch.setattr(routes_forensics, "_detect_active_session_pane_hint", lambda *_a, **_kw: (None, None))
+    monkeypatch.setattr(routes_forensics, "_detect_active_pane_session_id", lambda *_a, **_kw: None)
+    routes_forensics.clear_history_caches()
 
     live_resp = client.get(
         "/api/sessions/aim-connect/live-turns?limit=10",

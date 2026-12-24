@@ -70,6 +70,22 @@ def test_browser_settings_get_put_reset_and_security(client, admin_token, tmp_pa
     )
     assert r_ssh.status_code == 400
 
+    # Symlink inside HOME_DIR pointing outside allowed_roots must be rejected (#403 / CONN-033)
+    outside_dir = tmp_path / "outside_root"
+    outside_dir.mkdir()
+    allowed_tmp = tmp_path / "allowed_tmp"
+    allowed_tmp.mkdir()
+    monkeypatch.setattr(routes_browser.tempfile, "gettempdir", lambda: str(allowed_tmp))
+    symlink_escape = fake_home / "Downloads" / "escape_link"
+    symlink_escape.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(str(outside_dir), str(symlink_escape))
+    r_symlink = client.put(
+        "/api/browser/settings",
+        headers={"x-api-token": admin_token},
+        json={"download_dir": str(symlink_escape)},
+    )
+    assert r_symlink.status_code == 400
+
     # Valid update via ~/Downloads/flow-clips expands, creates dir, persists with 0600 perms
     r_put = client.put(
         "/api/browser/settings",

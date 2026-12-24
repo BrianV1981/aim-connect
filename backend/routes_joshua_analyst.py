@@ -3000,6 +3000,8 @@ def _markdown_to_email_html(md_text: str) -> str:
     declares ``color-scheme: light`` so Apple Mail does not invert it into dark-on-dark.
     """
     escaped = html.escape(md_text or "")
+    brand_name = (os.environ.get("AIM_BRAND_NAME") or "J.O.S.H.U.A.").strip() or "J.O.S.H.U.A."
+    report_title = html.escape((os.environ.get("AIM_REPORT_TITLE") or f"{brand_name} Report").strip())
     out = [
         '<!DOCTYPE html>',
         '<html lang="en">',
@@ -3008,7 +3010,7 @@ def _markdown_to_email_html(md_text: str) -> str:
         '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
         '<meta name="color-scheme" content="light only">',
         '<meta name="supported-color-schemes" content="light">',
-        '<title>LeadDeeds Report</title>',
+        f'<title>{report_title}</title>',
         '</head>',
         '<body style="margin:0;padding:0;background-color:#ffffff;color:#111827;">',
         '<div style="background-color:#ffffff;color:#111827;margin:0;padding:16px;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.55;">',

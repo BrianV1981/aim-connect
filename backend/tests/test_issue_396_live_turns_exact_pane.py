@@ -160,7 +160,7 @@ def test_live_turns_picks_exact_pane_conversation_when_sibling_shares_cwd(tmp_pa
 
 def test_live_turns_resolves_unindexed_active_agy_conversation_directly_by_id(tmp_path, monkeypatch, admin_token):
     """#396: When active pane holds an older conversation ID outside LIMIT 250, load its transcript directly."""
-    proj_dir = tmp_path / "aim-ayrianna"
+    proj_dir = tmp_path / "demo-project"
     proj_dir.mkdir(parents=True)
     agy_dir = tmp_path / "agy"
     agy_dir.mkdir(parents=True)
@@ -168,8 +168,8 @@ def test_live_turns_resolves_unindexed_active_agy_conversation_directly_by_id(tm
     _write_agy_transcript(
         agy_dir,
         CID_OLD_UNINDEXED,
-        "Standby status check for Ayrianna.",
-        "Ayrianna is standing by on clean tip.\n\n🔊 Standing by.",
+        "Standby status check for Demo Project.",
+        "Demo Project is standing by on clean tip.\n\n🔊 Standing by.",
         mtime=time.time() - 86400 * 20,
     )
     # Seed DB without CID_OLD_UNINDEXED (simulating >250 newer conversations pushing it out of LIMIT 250)
@@ -184,13 +184,13 @@ def test_live_turns_resolves_unindexed_active_agy_conversation_directly_by_id(tm
         patch("routes_forensics._detect_active_session_pane_hint", return_value=("AGY", str(proj_dir))),
         patch("routes_forensics._detect_active_pane_session_id", return_value=CID_OLD_UNINDEXED),
     ):
-        resp = client.get("/api/sessions/aim-ayrianna/live-turns?limit=24", headers={"x-api-token": admin_token})
+        resp = client.get("/api/sessions/demo-project/live-turns?limit=24", headers={"x-api-token": admin_token})
 
     assert resp.status_code == 200
     data = resp.json()
     assert CID_OLD_UNINDEXED in data["source"]
     assert not data["source"].startswith("tmux:")
-    assert data["turns"][0]["user"] == "Standby status check for Ayrianna."
+    assert data["turns"][0]["user"] == "Standby status check for Demo Project."
 
 
 def test_fleet_telemetry_uses_exact_pane_agy_tokens_when_two_sessions_share_cwd(tmp_path, monkeypatch):

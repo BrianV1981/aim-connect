@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
+import routes_forensics
 import routes_sessions
 
 
@@ -108,6 +109,9 @@ def test_live_turns_endpoint_strips_xml_envelopes_extracts_spoken_and_stays_pass
 
     monkeypatch.setenv("AIM_AGY_APP_DATA_DIR", str(agy_dir))
     monkeypatch.setenv("AIM_FORENSICS_DIR", str(tmp_path / "empty_vault"))
+    monkeypatch.setattr(routes_forensics, "_detect_active_session_pane_hint", lambda *_a, **_kw: (None, None))
+    monkeypatch.setattr(routes_forensics, "_detect_active_pane_session_id", lambda *_a, **_kw: None)
+    routes_forensics.clear_history_caches()
 
     before_exp = main.VALID_API_TOKENS[admin_token]["expires"]
     resp = client.get(

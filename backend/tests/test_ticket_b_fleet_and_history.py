@@ -211,13 +211,15 @@ def test_project_history_vault_endpoints_and_turn_weaver(
 def test_ticket_b_frontend_fleet_scrollback_and_history_contracts():
     """#257: Verify FleetSidebar, ScrollbackOverlay 2,000-line search, HistoryVault, & auto-collapse wiring."""
     sidebar_jsx = (FRONTEND_SRC / "components" / "FleetSidebar.jsx").read_text(encoding="utf-8")
+    fleet_filter_js = (FRONTEND_SRC / "fleetFilterUtils.js").read_text(encoding="utf-8")
     scroll_jsx = (FRONTEND_SRC / "components" / "ScrollbackOverlay.jsx").read_text(encoding="utf-8")
     history_jsx = (FRONTEND_SRC / "components" / "HistoryVault.jsx").read_text(encoding="utf-8")
     app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
 
     # 1. FleetSidebar strict alphabetical localeCompare, filters, Spotlight & daemon bars
     assert "localeCompare" in sidebar_jsx
-    assert "NO WEB" in sidebar_jsx
+    assert "deriveFleetTaskChip" in sidebar_jsx
+    assert "NO WEB" in (sidebar_jsx + fleet_filter_js)
     assert "TMUX" in sidebar_jsx
     assert "DAEMON ONLINE" in sidebar_jsx
     assert "has_browser_lease" in sidebar_jsx

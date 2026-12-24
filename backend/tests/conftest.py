@@ -11,7 +11,9 @@ so a local checkout's operator secrets are not left as test fixtures.
 
 import importlib
 import os
+import shutil
 import sys
+import tempfile
 
 import bcrypt
 import pyotp
@@ -98,6 +100,10 @@ def _bootstrap_app():
         sys.path.insert(0, backend_dir)
 
     os.environ.setdefault("AIM_CONNECT_TEST", "1")
+    prev_tmux = os.environ.pop("TMUX", None)
+    prev_tmux_tmpdir = os.environ.get("TMUX_TMPDIR")
+    isolated_tmux_dir = tempfile.mkdtemp(prefix="aim_test_tmux_")
+    os.environ["TMUX_TMPDIR"] = isolated_tmux_dir
 
     snap = _snapshot_files(backend_dir)
     _write_credential_files(backend_dir)
@@ -124,6 +130,13 @@ def _bootstrap_app():
         yield
     finally:
         _restore_files(backend_dir, snap)
+        if prev_tmux is not None:
+            os.environ["TMUX"] = prev_tmux
+        if prev_tmux_tmpdir is not None:
+            os.environ["TMUX_TMPDIR"] = prev_tmux_tmpdir
+        else:
+            os.environ.pop("TMUX_TMPDIR", None)
+        shutil.rmtree(isolated_tmux_dir, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)
