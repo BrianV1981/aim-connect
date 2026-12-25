@@ -141,3 +141,19 @@ export async function downloadWorkspacePath(targetPath, filenameHint = '') {
     setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
   }
 }
+
+export function preventMiddleClickAutoscroll(event) {
+  if (event?.button === 1) {
+    event.preventDefault?.();
+    return true;
+  }
+  return false;
+}
+
+export function handleTabAuxClose(event, onClose) {
+  if (!event || event.button !== 1) return false;
+  event.preventDefault?.();
+  event.stopPropagation?.();
+  onClose?.(event);
+  return true;
+}

@@ -9,8 +9,10 @@ import {
   clampFloatingMenuPosition,
   dedupeStagedAttachment,
   extractLocalPathFromBrowserUrl,
+  handleTabAuxClose,
   isFilePreviewUrl,
   parseDraggedAimFile,
+  preventMiddleClickAutoscroll,
 } from './fileContextUtils.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -102,4 +104,51 @@ test('FileExplorer, BrowserPane, and App wire context menus, Local Browser, Reve
   assert.match(appJsx, /parseDraggedAimFile/);
   assert.match(appJsx, /onOpenInBrowser=/);
   assert.match(appJsx, /onOpenFileInExplorer=/);
+});
+
+test('handleTabAuxClose & preventMiddleClickAutoscroll only intercept middle mouse clicks (#408)', () => {
+  let closedCount = 0;
+  let prevented = false;
+  let stopped = false;
+
+  const leftClick = {
+    button: 0,
+    preventDefault: () => { prevented = true; },
+    stopPropagation: () => { stopped = true; },
+  };
+  assert.equal(preventMiddleClickAutoscroll(leftClick), false);
+  assert.equal(handleTabAuxClose(leftClick, () => { closedCount += 1; }), false);
+  assert.equal(closedCount, 0);
+  assert.equal(prevented, false);
+
+  const middleClick = {
+    button: 1,
+    preventDefault: () => { prevented = true; },
+    stopPropagation: () => { stopped = true; },
+  };
+  assert.equal(preventMiddleClickAutoscroll(middleClick), true);
+  assert.equal(prevented, true);
+
+  prevented = false;
+  assert.equal(handleTabAuxClose(middleClick, () => { closedCount += 1; }), true);
+  assert.equal(closedCount, 1);
+  assert.equal(prevented, true);
+  assert.equal(stopped, true);
+});
+
+test('FileExplorer, BrowserPane, and App.css render enlarged .cp-tab-close button and coarse-pointer hit target (#408)', () => {
+  const explorerJsx = fs.readFileSync(path.join(__dirname, 'components', 'FileExplorer.jsx'), 'utf8');
+  const browserJsx = fs.readFileSync(path.join(__dirname, 'components', 'BrowserPane.jsx'), 'utf8');
+  const appCss = fs.readFileSync(path.join(__dirname, 'App.css'), 'utf8');
+
+  assert.match(explorerJsx, /className="cp-tab-close"/);
+  assert.match(explorerJsx, /handleTabAuxClose/);
+  assert.match(explorerJsx, /preventMiddleClickAutoscroll/);
+
+  assert.match(browserJsx, /className="cp-tab-close"/);
+  assert.match(browserJsx, /handleTabAuxClose/);
+  assert.match(browserJsx, /preventMiddleClickAutoscroll/);
+
+  assert.match(appCss, /\.cp-tab-close\s*\{[^}]*min-width:\s*22px/);
+  assert.match(appCss, /@media\s*\(pointer:\s*coarse\)[\s\S]*\.cp-tab-close\s*\{[^}]*min-width:\s*28px/);
 });

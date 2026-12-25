@@ -31,7 +31,9 @@ import {
   buildFileUri,
   clampFloatingMenuPosition,
   downloadWorkspacePath,
+  handleTabAuxClose,
   mintAndOpenInLocalBrowser,
+  preventMiddleClickAutoscroll,
   revealFileOnHostPc,
 } from '../fileContextUtils';
 
@@ -2062,6 +2064,8 @@ export default function FileExplorer({
                     onContextMenu={(e) =>
                       openItemContextMenu(e, { path: t.path, name: t.label, isDir: false })
                     }
+                    onMouseDown={preventMiddleClickAutoscroll}
+                    onAuxClick={(e) => handleTabAuxClose(e, (ev) => closeTab(ev, t.id))}
                     onClick={() => {
                       if (t.lazyPending) {
                         openFileTab(t.path, t.label, {
@@ -2085,13 +2089,20 @@ export default function FileExplorer({
                       {isDirty ? '● ' : ''}
                       {shownLabel}
                     </span>
-                    <span
-                      style={{ opacity: 0.65, paddingLeft: '3px' }}
+                    <button
+                      type="button"
+                      className="cp-tab-close"
+                      draggable={false}
+                      onMouseDown={(e) => {
+                        preventMiddleClickAutoscroll(e);
+                        e.stopPropagation();
+                      }}
                       onClick={(e) => closeTab(e, t.id)}
+                      aria-label={`Close ${shownLabel}`}
                       title="Close tab"
                     >
-                      ×
-                    </span>
+                      <Icon name="close" size={13} />
+                    </button>
                   </div>
                 );
               })}

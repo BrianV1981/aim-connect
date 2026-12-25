@@ -26,8 +26,10 @@ import { computeBrowserWsReconnectDelay } from '../asyncSessionGuards';
 import {
   downloadWorkspacePath,
   extractLocalPathFromBrowserUrl,
+  handleTabAuxClose,
   isFilePreviewUrl,
   mintAndOpenInLocalBrowser,
+  preventMiddleClickAutoscroll,
   revealFileOnHostPc,
 } from '../fileContextUtils';
 import Icon from './Icons';
@@ -2537,6 +2539,8 @@ export default function BrowserPane({
                 dragOverTabId === t.id && draggingTabId !== t.id ? 'is-drag-over' : ''
               }`}
               style={chipStyle}
+              onMouseDown={preventMiddleClickAutoscroll}
+              onAuxClick={(e) => handleTabAuxClose(e, (ev) => handleCloseTab(ev, t.id))}
               onClick={() => handleSelectTab(t)}
               title={`${t.title || ''}\n${t.url || ''}\n(Drag to reorder tabs)${
                 isWaitingHuman ? `\n✋ WAITING FOR HUMAN: ${t.waitingForHuman.reason}` : ''
@@ -2562,13 +2566,20 @@ export default function BrowserPane({
                 <Icon name="globe" size={12} />
               )}
               <span>{tabLabel}</span>
-              <span
-                style={{ opacity: 0.65, paddingLeft: '3px' }}
+              <button
+                type="button"
+                className="cp-tab-close"
+                draggable={false}
+                onMouseDown={(e) => {
+                  preventMiddleClickAutoscroll(e);
+                  e.stopPropagation();
+                }}
                 onClick={(e) => handleCloseTab(e, t.id)}
+                aria-label={`Close ${tabLabel}`}
                 title="Close browser tab"
               >
-                ×
-              </span>
+                <Icon name="close" size={13} />
+              </button>
             </div>
           );
         })}
