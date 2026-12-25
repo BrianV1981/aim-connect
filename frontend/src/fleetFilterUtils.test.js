@@ -4,7 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { filterFleetItems } from './fleetFilterUtils.js';
+import {
+  filterFleetItems,
+  formatUnreadDocumentTitle,
+} from './fleetFilterUtils.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -34,4 +37,30 @@ test('FleetSidebar, LiveTranscriptStage, and App.css render compact model badge 
   assert.match(sidebarJsx, /model_short/);
   assert.match(stageJsx, /model_short/);
   assert.match(appCss, /\.fleet-model-badge\s*\{/);
+});
+
+test('formatUnreadDocumentTitle prefixes unread count and strips stale count (#411)', () => {
+  assert.equal(formatUnreadDocumentTitle('AIM-CONNECT', 0), 'AIM-CONNECT');
+  assert.equal(formatUnreadDocumentTitle('(2) AIM-CONNECT', 0), 'AIM-CONNECT');
+  assert.equal(formatUnreadDocumentTitle('AIM-CONNECT', 3), '(3) AIM-CONNECT');
+  assert.equal(formatUnreadDocumentTitle('(1) AIM-CONNECT · Home', 4), '(4) AIM-CONNECT · Home');
+});
+
+test('FleetSidebar, App, and App.css implement high-contrast NEW unread styling (#411)', () => {
+  const sidebarJsx = fs.readFileSync(path.join(__dirname, 'components', 'FleetSidebar.jsx'), 'utf8');
+  const appJsx = fs.readFileSync(path.join(__dirname, 'App.jsx'), 'utf8');
+  const appCss = fs.readFileSync(path.join(__dirname, 'App.css'), 'utf8');
+
+  assert.match(sidebarJsx, /isUnread \? 'is-unread' : ''/);
+  assert.match(sidebarJsx, /dotStatusClass\s*=\s*isUnread[\s\S]*'unread'/);
+  assert.match(sidebarJsx, /fleet-status-dot \$\{dotStatusClass\}/);
+  // Right-hand cluster puts NEW pill alongside vessel badge (outside truncating name span)
+  const rightClusterIdx = sidebarJsx.indexOf("gap: '4px', flexShrink: 0");
+  const unreadBadgeIdx = sidebarJsx.indexOf('className="fleet-unread-badge"');
+  assert.ok(rightClusterIdx !== -1 && unreadBadgeIdx > rightClusterIdx);
+
+  assert.match(appJsx, /formatUnreadDocumentTitle/);
+  assert.match(appCss, /\.fleet-session-card\.is-unread\s*\{/);
+  assert.match(appCss, /\.fleet-status-dot\.unread\s*\{/);
+  assert.match(appCss, /\.fleet-unread-badge\s*\{[^}]*flex-shrink:\s*0/);
 });

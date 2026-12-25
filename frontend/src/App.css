@@ -1910,6 +1910,33 @@ svg.lucide {
   box-shadow: 0 0 22px rgba(var(--accent-rgb), 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
+.fleet-session-card.is-unread {
+  background: linear-gradient(135deg, rgba(0, 255, 163, 0.12), rgba(0, 184, 255, 0.06));
+  border-color: rgba(0, 255, 163, 0.58);
+  box-shadow: 0 0 18px rgba(0, 255, 163, 0.14), inset 0 1px 0 rgba(0, 255, 163, 0.22);
+  animation: unread-card-glow 2.4s ease-in-out infinite;
+}
+
+.fleet-session-card.is-unread.active {
+  background: linear-gradient(135deg, rgba(0, 255, 163, 0.18), rgba(0, 184, 255, 0.09));
+  border-color: var(--accent);
+}
+
+[data-theme="light"] .fleet-session-card.is-unread {
+  background: linear-gradient(135deg, rgba(4, 120, 87, 0.11), rgba(3, 105, 161, 0.06));
+  border-color: rgba(4, 120, 87, 0.6);
+  box-shadow: 0 4px 14px rgba(4, 120, 87, 0.12);
+}
+
+@keyframes unread-card-glow {
+  0%, 100% {
+    box-shadow: 0 0 14px rgba(0, 255, 163, 0.12), inset 0 1px 0 rgba(0, 255, 163, 0.2);
+  }
+  50% {
+    box-shadow: 0 0 22px rgba(0, 255, 163, 0.26), inset 0 1px 0 rgba(0, 255, 163, 0.32);
+  }
+}
+
 .fleet-session-card.menu-open {
   overflow: visible;
   z-index: 30;
@@ -1940,6 +1967,24 @@ svg.lucide {
 
 .fleet-status-dot.idle {
   background: #10b981;
+}
+
+.fleet-status-dot.unread {
+  background: #00ffa3;
+  box-shadow: 0 0 0 0 rgba(0, 255, 163, 0.7), 0 0 10px #00ffa3;
+  animation: unread-beacon 1.5s ease-out infinite;
+}
+
+@keyframes unread-beacon {
+  0% {
+    box-shadow: 0 0 0 0 rgba(0, 255, 163, 0.68), 0 0 10px #00ffa3;
+  }
+  70% {
+    box-shadow: 0 0 0 6px rgba(0, 255, 163, 0), 0 0 12px #00ffa3;
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(0, 255, 163, 0), 0 0 8px #00ffa3;
+  }
 }
 
 .fleet-status-dot.thinking {
@@ -1999,15 +2044,26 @@ svg.lucide {
 }
 
 .fleet-unread-badge {
-  background: rgba(0, 184, 255, 0.18);
-  border: 1px solid rgba(0, 184, 255, 0.55);
-  color: #38bdf8;
+  background: #00ffa3;
+  border: 1px solid #00ffa3;
+  color: #030705;
   font-family: var(--font-mono);
-  font-size: 9px;
-  font-weight: 700;
-  padding: 1px 5px;
-  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 5px;
   letter-spacing: 0.06em;
+  flex-shrink: 0;
+  line-height: 1.15;
+  box-shadow: 0 0 10px rgba(0, 255, 163, 0.35);
+  animation: led-pulse 1.8s ease-in-out infinite;
+}
+
+[data-theme="light"] .fleet-unread-badge {
+  background: #047857;
+  border-color: #047857;
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(4, 120, 87, 0.28);
 }
 
 .fleet-vessel-badge {

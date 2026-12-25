@@ -12,7 +12,7 @@ import MacroLibraryModal from './components/MacroLibraryModal';
 import AuthScreen from './components/AuthScreen';
 import DeleteSessionModal from './components/DeleteSessionModal';
 import FleetSidebar from './components/FleetSidebar';
-import { reconcileUnreadSessions } from './fleetFilterUtils';
+import { formatUnreadDocumentTitle, reconcileUnreadSessions } from './fleetFilterUtils';
 import {
   applyMacroImport,
   createApiFetchInterceptor,
@@ -229,6 +229,12 @@ function App() {
   const [sessions, setSessions] = useState([]);
   const [fleet, setFleet] = useState([]);
   const [unreadSessions, setUnreadSessions] = useState([]);
+  // #411: Reflect unread session count in browser tab title for out-of-tab awareness.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const base = (nodeInfo?.app_name || '').trim() || 'AIM-CONNECT';
+    document.title = formatUnreadDocumentTitle(base, unreadSessions.length);
+  }, [unreadSessions.length, nodeInfo]);
   // #320: RECENT fleet filter — sessions the Operator opened, shared across devices via the server.
   const [recentSessions, setRecentSessions] = useState([]);
   const [recentSessionsLimit, setRecentSessionsLimit] = useState(8);

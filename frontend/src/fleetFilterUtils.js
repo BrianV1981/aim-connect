@@ -129,6 +129,15 @@ export function reconcileUnreadSessions(
 }
 
 
+export function formatUnreadDocumentTitle(baseTitle = 'AIM-CONNECT', unreadCount = 0) {
+  const cleanBase = String(baseTitle || 'AIM-CONNECT')
+    .replace(/^\(\d+\)\s+/, '')
+    .trim() || 'AIM-CONNECT';
+  const count = Math.max(0, Number(unreadCount) || 0);
+  return count > 0 ? `(${count}) ${cleanBase}` : cleanBase;
+}
+
+
 export function deriveFleetTaskChip(item, isRawTmux, effectiveTier, isCompacted, histCount) {
   if (isRawTmux) {
     const wCnt = item.window_count || 1;

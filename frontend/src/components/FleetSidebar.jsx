@@ -414,6 +414,10 @@ export default function FleetSidebar({
           filteredItems.map((item, idx) => {
             const isActive = item.session_name === activeSession;
             const isUnread = unreadSessions.includes(item.session_name) && item.status !== 'THINKING';
+            const dotStatusClass =
+              isUnread && (item.status || 'IDLE') === 'IDLE'
+                ? 'unread'
+                : (item.status || 'IDLE').toLowerCase();
             const compactionCount = Number(item.compaction_count || 0);
             const isCompacted = compactionCount > 0;
             const isRawTmux = isRawTmuxItem(item);
@@ -438,7 +442,9 @@ export default function FleetSidebar({
             return (
               <div
                 key={item.session_name}
-                className={`fleet-session-card spotlight-card ${isActive ? 'active' : ''} tier-${effectiveTier} ${isMenuOpen ? 'menu-open' : ''}`}
+                className={`fleet-session-card spotlight-card ${isActive ? 'active' : ''} ${
+                  isUnread ? 'is-unread' : ''
+                } tier-${effectiveTier} ${isMenuOpen ? 'menu-open' : ''}`}
                 style={{ '--agent-color': agentColor.hex, '--agent-rgb': agentColor.rgb }}
                 onPointerMove={(e) => {
                   const rect = e.currentTarget.getBoundingClientRect();
@@ -460,8 +466,12 @@ export default function FleetSidebar({
                 <div className="fleet-card-top">
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flex: 1 }}>
                     <span
-                      className={`fleet-status-dot ${(item.status || 'IDLE').toLowerCase()}`}
-                      title={`Status: ${item.status || 'IDLE'}`}
+                      className={`fleet-status-dot ${dotStatusClass}`}
+                      title={
+                        isUnread
+                          ? `New reply ready (${item.status || 'IDLE'})`
+                          : `Status: ${item.status || 'IDLE'}`
+                      }
                     />
                     {isRenamingThis ? (
                       <form
@@ -513,23 +523,21 @@ export default function FleetSidebar({
                         </button>
                       </form>
                     ) : (
-                      <>
-                        <span
-                          className="fleet-session-name fleet-agent-name-pill"
-                          style={{ '--agent-color': agentColor.hex, '--agent-rgb': agentColor.rgb }}
-                          title={`${item.session_name} · Node color: ${agentColor.name} (${agentColor.hex})`}
-                        >
-                          {item.session_name}
-                        </span>
-                        {isUnread && (
-                          <span className="fleet-unread-badge" title="Completed turn while in background">
-                            NEW
-                          </span>
-                        )}
-                      </>
+                      <span
+                        className="fleet-session-name fleet-agent-name-pill"
+                        style={{ '--agent-color': agentColor.hex, '--agent-rgb': agentColor.rgb }}
+                        title={`${item.session_name} · Node color: ${agentColor.name} (${agentColor.hex})`}
+                      >
+                        {item.session_name}
+                      </span>
                     )}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                    {isUnread && (
+                      <span className="fleet-unread-badge" title="Completed turn while in background">
+                        NEW
+                      </span>
+                    )}
                     {item.has_browser_lease && (
                       <span
                         className="fleet-vessel-badge"
