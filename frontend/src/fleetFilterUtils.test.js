@@ -60,6 +60,9 @@ test('FleetSidebar, App, and App.css implement high-contrast NEW unread styling 
   assert.ok(rightClusterIdx !== -1 && unreadBadgeIdx > rightClusterIdx);
 
   assert.match(appJsx, /formatUnreadDocumentTitle/);
+  const nodeDeclIdx = appJsx.indexOf('const [nodeInfo');
+  const titleEffectIdx = appJsx.indexOf('[unreadSessions.length, nodeInfo]');
+  assert.ok(nodeDeclIdx !== -1 && titleEffectIdx > nodeDeclIdx, 'nodeInfo must be declared before title useEffect');
   assert.match(appCss, /\.fleet-session-card\.is-unread\s*\{/);
   assert.match(appCss, /\.fleet-status-dot\.unread\s*\{/);
   assert.match(appCss, /\.fleet-unread-badge\s*\{[^}]*flex-shrink:\s*0/);

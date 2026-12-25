@@ -229,12 +229,6 @@ function App() {
   const [sessions, setSessions] = useState([]);
   const [fleet, setFleet] = useState([]);
   const [unreadSessions, setUnreadSessions] = useState([]);
-  // #411: Reflect unread session count in browser tab title for out-of-tab awareness.
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const base = (nodeInfo?.app_name || '').trim() || 'AIM-CONNECT';
-    document.title = formatUnreadDocumentTitle(base, unreadSessions.length);
-  }, [unreadSessions.length, nodeInfo]);
   // #320: RECENT fleet filter — sessions the Operator opened, shared across devices via the server.
   const [recentSessions, setRecentSessions] = useState([]);
   const [recentSessionsLimit, setRecentSessionsLimit] = useState(8);
@@ -323,6 +317,12 @@ function App() {
   const [latestBuildId, setLatestBuildId] = useState(() => bootBuildIdRef.current);
   const [appUpdateAvailable, setAppUpdateAvailable] = useState(false);
   const [nodeInfo, setNodeInfo] = useState(null);
+  // #411/#412: Reflect unread session count in browser tab title (declared after nodeInfo to avoid TDZ crash).
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const base = (nodeInfo?.app_name || '').trim() || 'AIM-CONNECT';
+    document.title = formatUnreadDocumentTitle(base, unreadSessions.length);
+  }, [unreadSessions.length, nodeInfo]);
   const [localServers, setLocalServers] = useState(() =>
     loadLocalServers(typeof window !== 'undefined' ? window.localStorage : null)
   );
