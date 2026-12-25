@@ -2592,18 +2592,21 @@ def _detect_session_vessel(session_name: str, explicit_vessel: str = "") -> str:
         return mapped
     try:
         panes = subprocess.run(
-            ["tmux", "list-panes", "-t", session_name, "-F", "#{pane_active}\t#{pane_current_command}"],
+            ["tmux", "list-panes", "-t", session_name, "-F", "#{pane_active}\t#{pane_current_command}\t#{pane_pid}"],
             capture_output=True,
             text=True,
             timeout=2.0,
         )
         pane_cmd = ""
+        pane_pid: int | None = None
         if panes.returncode == 0 and panes.stdout.strip():
             for ln in panes.stdout.splitlines():
-                parts = ln.split("\t", 1)
-                if len(parts) == 2:
+                parts = ln.split("\t")
+                if len(parts) >= 2:
                     if parts[0] == "1" or not pane_cmd:
                         pane_cmd = parts[1].strip()
+                        raw_pid = parts[2].strip() if len(parts) >= 3 else ""
+                        pane_pid = int(raw_pid) if raw_pid.isdigit() else None
                         if parts[0] == "1":
                             break
                 elif not pane_cmd:
@@ -2614,7 +2617,12 @@ def _detect_session_vessel(session_name: str, explicit_vessel: str = "") -> str:
             text=True,
             timeout=2.0,
         )
-        parsed = parse_pane_telemetry(cap.stdout or "", command=pane_cmd, session_name=session_name)
+        parsed = parse_pane_telemetry(
+            cap.stdout or "",
+            command=pane_cmd,
+            session_name=session_name,
+            pane_pid=pane_pid,
+        )
         detected = (parsed.get("vessel") or "").lower()
         if detected in _BUILTIN_SLASH_COMMANDS:
             return detected

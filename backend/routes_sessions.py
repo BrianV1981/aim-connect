@@ -1132,7 +1132,10 @@ def parse_pane_telemetry(
     cmd_lower = (command or "").strip().lower()
     sess_lower = (session_name or "").strip().lower()
 
-    # 1. Detect vessel — check authoritative pane_current_command & /proc argv FIRST (#303, #348)
+    # 1. Detect vessel — check authoritative pane_current_command & /proc argv FIRST (#303, #348, #409)
+    scrollback_lines, above_prompt_line, footer_lines, has_prompt_box = _split_pane_prompt_regions(lines)
+    footer_text = "\n".join(footer_lines) if footer_lines else ""
+    chrome_text = footer_text if (has_prompt_box and footer_text) else ("\n".join(lines[-5:]) if lines else "")
     proc_harness = (
         None
         if sess_lower == "aim-connect-workspace"
@@ -1144,23 +1147,55 @@ def parse_pane_telemetry(
         vessel = proc_harness
     elif cmd_lower in ("uvicorn", "cloudflared", "npm"):
         vessel = "service"
-    elif any(m in clean_text for m in HARNESS_SPECS["claude"].screen_markers):
-        vessel = "claude"
-    elif "OpenCode" in clean_text or "ctrl+p commands" in tail_text or OPENCODE_TOKENS_RE.search(tail_text) or "opencode" in sess_lower:
+    elif pane_pid and pane_pid > 0 and cmd_lower in ("bash", "zsh", "sh", "fish", "dash", "tmux"):
+        # Live /proc inspection already proved no AI CLI child process is active in this shell (#409).
+        vessel = "shell"
+    elif (
+        "ctrl+p commands" in tail_text
+        or OPENCODE_TOKENS_RE.search(tail_text)
+        or "opencode" in sess_lower
+        or ("OpenCode" in chrome_text and (has_prompt_box or cmd_lower not in ("bash", "zsh", "sh", "fish", "dash", "tmux")))
+    ):
         vessel = "opencode"
-    elif "Grok CLI" in clean_text or "Grok 4" in tail_text or "xAI" in clean_text:
-        vessel = "grok"
-    elif "Gemini " in clean_text or "Ctrl+P commands" in clean_text or AGY_TOKENS_RE.search(clean_text):
+    elif (
+        "Ctrl+P commands" in chrome_text
+        or "? for shortcuts" in chrome_text
+        or "esc to cancel" in chrome_text
+        or ("Gemini " in chrome_text and " · " in chrome_text)
+        or AGY_TOKENS_RE.search(tail_text)
+    ):
         vessel = "agy"
+    elif (
+        "Grok 4" in tail_text
+        or (("Grok CLI" in chrome_text or "xAI" in chrome_text) and (has_prompt_box or cmd_lower not in ("bash", "zsh", "sh", "fish", "dash", "tmux")))
+    ):
+        vessel = "grok"
+    elif (
+        "Welcome to Claude Code" in clean_text
+        or (any(m in chrome_text for m in HARNESS_SPECS["claude"].screen_markers) and (has_prompt_box or cmd_lower not in ("bash", "zsh", "sh", "fish", "dash", "tmux")))
+    ):
+        vessel = "claude"
+    elif cmd_lower not in ("bash", "zsh", "sh", "fish", "dash", "tmux") and (
+        "OpenCode" in clean_text
+        or "Grok CLI" in clean_text
+        or "xAI" in clean_text
+        or "Gemini " in clean_text
+        or "Ctrl+P commands" in clean_text
+        or AGY_TOKENS_RE.search(clean_text)
+    ):
+        if "OpenCode" in clean_text:
+            vessel = "opencode"
+        elif "Grok CLI" in clean_text or "xAI" in clean_text:
+            vessel = "grok"
+        else:
+            vessel = "agy"
     elif cmd_lower in INTERPRETER_BINARIES or cmd_lower in ("python3", "python"):
         vessel = "service"
     else:
         vessel = "shell"
 
     # 2. Detect status (WAITING / THINKING / ERROR / IDLE) across footer & active subagents (#220, #231, #308, #377, #393)
-    scrollback_lines, above_prompt_line, footer_lines, has_prompt_box = _split_pane_prompt_regions(lines)
     raw_thinking_hud = extract_thinking_activity(clean_text)
-    footer_text = "\n".join(footer_lines) if footer_lines else ""
     has_active_subagent_tray = any(ACTIVE_SUBAGENT_TRAY_RE.search(ln.strip()) for ln in footer_lines)
     bg_tasks: list[dict] = []
     for ln in footer_lines:
