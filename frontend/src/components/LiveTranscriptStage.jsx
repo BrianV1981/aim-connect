@@ -500,7 +500,9 @@ export default function LiveTranscriptStage({
                           boxShadow: '0 0 8px var(--accent)',
                         }}
                       />
-                      <span>[J.O.S.H.U.A. // {vesselLabel} ENGINE]</span>
+                      <span>
+                        [J.O.S.H.U.A. // {vesselLabel} ENGINE{fleetItem?.model_short ? ` · ${fleetItem.model_short}` : ''}]
+                      </span>
                       {segArr.length > 1 && seg.stamp && (
                         <span style={{ color: 'var(--text-muted)', fontSize: '10px' }}>
                           {seg.stamp}

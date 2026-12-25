@@ -75,6 +75,8 @@ export function filterFleetItems(
     return (
       it.session_name.toLowerCase().includes(q) ||
       (it.vessel || '').toLowerCase().includes(q) ||
+      (it.model_short || '').toLowerCase().includes(q) ||
+      (it.model || '').toLowerCase().includes(q) ||
       (it.branch || '').toLowerCase().includes(q) ||
       (it.repo_name || '').toLowerCase().includes(q)
     );

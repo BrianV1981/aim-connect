@@ -124,6 +124,88 @@ def compute_30pct_rule_tier(
 BORDER_AND_PROMPT_CHARS = "─━│┃╭╮╯╰┌┐┘└├┤┬┴┼═║╔╗╚╝╠╣╦╩╬▀▄╹╻>❯ "
 SPOKEN_PREFIX_RE = re.compile(r"^🔊\s*(?:voice\s*:\s*|:\s*)?", re.IGNORECASE)
 
+_FOOTER_MODEL_EFFORT_RE = re.compile(
+    r"(?:^|\s)(?:(?:auto|ask|plan|review|yolo|safe|build|accept\s+edits)\s+·\s+)?(?P<model>(?:Gemini|Claude|DeepSeek|Grok|GPT|O[134]|Qwen|Llama|Kimi|GLM|MiniMax)[^·\n]{1,56}?)\s+·\s+(?P<effort>xhigh|extra(?:[ _-]high)?|high|medium|med|low)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_MODEL_ID_RE = re.compile(
+    r"\b(claude-(?:opus|sonnet|haiku)-[0-9]+(?:-[0-9]+)*|gemini-(?:[0-9.]+-)?(?:neon|helium|hydrogen|carbon|argon|flash|pro)(?:-(?:xhigh|high|medium|med|low))?|grok-[0-9a-z.-]+|Grok\s+4(?:\.[0-9]+)?|gpt-[0-9a-z.-]+)\b",
+    re.IGNORECASE,
+)
+_AGY_MODEL_STAT_CACHE: dict[str, tuple[int, int, str, str]] = {}
+
+
+def _normalize_model_effort(effort: str) -> str:
+    eff = re.sub(r"[\s_]+", "-", (effort or "").strip().lower())
+    if eff in ("medium", "med"):
+        return "med"
+    if eff in ("extra", "extra-high", "xhigh"):
+        return "xhigh"
+    if eff in ("high", "low"):
+        return eff
+    return ""
+
+
+def format_compact_model_badge(raw_model: str, effort: str = "") -> str:
+    """Normalize harness model & effort into a concise chip slug (e.g. 'neon-high', 'opus-5.5-high', 'carbon-med') (#410)."""
+    s = re.sub(r"\s+", " ", (raw_model or "").strip(" ·│┃"))
+    if not s:
+        return ""
+    eff = _normalize_model_effort(effort)
+
+    # Strip trailing 4-digit model snapshot date + duplicated provider suffix (e.g. 'DeepSeek V4.1 Flash 1214 DeepSeek')
+    s = re.sub(r"\s+\d{4}(?:\s+(?:DeepSeek|Anthropic|Google|OpenAI|xAI))?$", "", s, flags=re.IGNORECASE).strip()
+    low = s.lower()
+
+    # Canonical shorteners for Antigravity / Claude / OpenCode / Grok
+    if low.startswith("gemini-4-"):
+        slug = low[len("gemini-4-"):]
+    elif low.startswith("gemini "):
+        rest = low[len("gemini "):].strip()
+        # Keep versioned models like 'gemini 3.5 flash', drop family prefix for named tiers (Neon/Carbon/Helium/Hydrogen/Argon)
+        slug = f"gemini-{rest}" if rest[:1].isdigit() else rest
+    elif low.startswith("claude "):
+        slug = low[len("claude "):].strip()
+    elif low.startswith("claude-"):
+        rest = low[len("claude-"):].strip()
+        m_cl = re.match(r"^(opus|sonnet|haiku)-(\d+)-(\d+)(.*)$", rest)
+        slug = f"{m_cl.group(1)}-{m_cl.group(2)}.{m_cl.group(3)}{m_cl.group(4)}" if m_cl else rest
+    else:
+        slug = low
+
+    slug = re.sub(r"[^a-z0-9.+-]+", "-", slug).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)
+    if not slug:
+        return ""
+    if eff and not re.search(r"-(?:xhigh|high|med|medium|low)$", slug):
+        return f"{slug}-{eff}"
+    return slug
+
+
+def extract_pane_model_info(clean_text: str, footer_lines: list[str], vessel: str = "") -> tuple[str, str]:
+    """Extract raw and compact model+effort strings from active agent TUI footer lines (#410)."""
+    if (vessel or "").lower() in ("shell", "service"):
+        return "", ""
+    probe_lines = list(footer_lines or [])
+    if not probe_lines and clean_text:
+        probe_lines = [ln.strip() for ln in clean_text.splitlines() if ln.strip()][-8:]
+    for ln in reversed(probe_lines):
+        m = _FOOTER_MODEL_EFFORT_RE.search(ln)
+        if m:
+            raw_m = re.sub(r"\s+", " ", m.group("model")).strip(" ·│┃")
+            raw_e = m.group("effort").strip().lower()
+            short = format_compact_model_badge(raw_m, raw_e)
+            if short:
+                return f"{raw_m} · {raw_e}", short
+    for ln in reversed(probe_lines[-5:]):
+        m2 = _EXPLICIT_MODEL_ID_RE.search(ln)
+        if m2:
+            raw_m = re.sub(r"\s+", " ", m2.group(1)).strip()
+            short = format_compact_model_badge(raw_m)
+            if short:
+                return raw_m, short
+    return "", ""
+
 
 def _is_tui_chrome_line(line: str) -> bool:
     """Return True if a terminal line is a TUI border, prompt, or status bar footer."""
@@ -1285,6 +1367,7 @@ def parse_pane_telemetry(
                 break
 
     spoken_summary = extract_spoken_summary(clean_text, fallback=False)
+    model_raw, model_short = extract_pane_model_info(clean_text, footer_lines, vessel=vessel)
     digest_lines = [
         ln for ln in scrollback_lines
         if not _is_tui_chrome_line(ln) and not HORIZONTAL_BORDER_RE.match(ln)
@@ -1298,6 +1381,8 @@ def parse_pane_telemetry(
     return {
         "vessel": vessel,
         "status": status,
+        "model": model_raw,
+        "model_short": model_short,
         "tokens_used": tokens_used,
         "tokens_limit": tokens_limit,
         "context_pct": context_pct,
@@ -1498,6 +1583,49 @@ def _read_agy_pane_telemetry_by_cid(conversation_id: str, app_data_dir: str = ""
         base_dir, "brain", cid, ".system_generated", "logs", "transcript.jsonl"
     )
     return _read_transcript_telemetry(transcript_path)
+
+
+def _read_agy_pane_model_by_cid(conversation_id: str, app_data_dir: str = "") -> tuple[str, str]:
+    """Read most recent AGY model string from transcript.jsonl for a conversation UUID (#410)."""
+    cid = (conversation_id or "").strip()
+    if not cid or "/" in cid or "\\" in cid or ".." in cid:
+        return "", ""
+    base_dir = app_data_dir or os.environ.get(
+        "AIM_AGY_APP_DATA_DIR",
+        os.path.join(HOME_DIR, ".gemini", "antigravity-cli"),
+    )
+    transcript_path = os.path.join(
+        base_dir, "brain", cid, ".system_generated", "logs", "transcript.jsonl"
+    )
+    try:
+        st = os.stat(transcript_path)
+        cached = _AGY_MODEL_STAT_CACHE.get(transcript_path)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2], cached[3]
+        with open(transcript_path, "rb") as fh:
+            if st.st_size > 32768:
+                fh.seek(st.st_size - 32768)
+            raw_tail = fh.read().decode("utf-8", errors="replace")
+        raw_model = ""
+        for line in reversed(raw_tail.splitlines()):
+            line = line.strip()
+            if not line or '"model"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            cand = obj.get("model") if isinstance(obj, dict) else None
+            if isinstance(cand, str) and cand.strip():
+                raw_model = cand.strip()
+                break
+        short = format_compact_model_badge(raw_model) if raw_model else ""
+        if len(_AGY_MODEL_STAT_CACHE) > 256:
+            _AGY_MODEL_STAT_CACHE.clear()
+        _AGY_MODEL_STAT_CACHE[transcript_path] = (st.st_mtime_ns, st.st_size, raw_model, short)
+        return raw_model, short
+    except OSError:
+        return "", ""
 
 
 def _read_transcript_tail_tokens(transcript_path: str, tail_bytes: int = 131072) -> int:
@@ -1847,10 +1975,17 @@ def collect_fleet_telemetry(
         pane_pid_int = int(pid_str) if pid_str.isdigit() else None
         if telemetry["vessel"] == "agy":
             exact_in, exact_comp = 0, 0
+            pane_cid = ""
             if pane_pid_int and is_real_subprocess:
-                h_id, pane_cid, _ = pane_sessions.resolve_live_pane_session_id(pane_pid_int)
-                if h_id == "agy" and pane_cid:
+                h_id, resolved_cid, _ = pane_sessions.resolve_live_pane_session_id(pane_pid_int)
+                if h_id == "agy" and resolved_cid:
+                    pane_cid = resolved_cid
                     exact_in, exact_comp = _read_agy_pane_telemetry_by_cid(pane_cid)
+            if pane_cid and not telemetry.get("model_short"):
+                fb_raw, fb_short = _read_agy_pane_model_by_cid(pane_cid)
+                if fb_short:
+                    telemetry["model"] = fb_raw
+                    telemetry["model_short"] = fb_short
             eff_comp = exact_comp if (exact_in > 0 or exact_comp > 0) else compaction_count
             eff_in = exact_in if exact_in > 0 else brain_total_in
             telemetry["compaction_count"] = eff_comp
@@ -1907,6 +2042,8 @@ def collect_fleet_telemetry(
             fleet.append({
                 "session_name": sess_name,
                 "vessel": "shell",
+                "model": "",
+                "model_short": "",
                 "status": "WAITING" if browser_human_hold else "IDLE",
                 "path": "",
                 "repo_name": "",
@@ -1984,6 +2121,8 @@ def collect_fleet_telemetry(
         fleet.append({
             "session_name": sess_name,
             "vessel": primary["vessel"],
+            "model": primary.get("model", ""),
+            "model_short": primary.get("model_short", ""),
             "status": agg_status,
             "command": primary["command"],
             "path": primary["path"],

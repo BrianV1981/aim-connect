@@ -619,7 +619,17 @@ export default function FleetSidebar({
                     <Icon name="gitBranch" size={11} /> {branchDisplay}
                     {item.pane_count > 1 && !isRawTmux ? ` · ${item.pane_count}p` : ''}
                   </span>
-                  <span className={`task-mode-chip ${taskChip.kind}`} title={taskChip.title}>{taskChip.label}</span>
+                  <div className="card-branch-chips">
+                    {!isRawTmux && (item.model_short || item.model) && (
+                      <span
+                        className="fleet-model-badge"
+                        title={`Active Model: ${item.model || item.model_short}`}
+                      >
+                        {item.model_short || item.model}
+                      </span>
+                    )}
+                    <span className={`task-mode-chip ${taskChip.kind}`} title={taskChip.title}>{taskChip.label}</span>
+                  </div>
                 </div>
 
                 {isRawTmux ? (

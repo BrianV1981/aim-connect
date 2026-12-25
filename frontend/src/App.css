@@ -5017,6 +5017,29 @@ mark.find-hit-mark.active-hit {
   z-index: 2;
 }
 
+.card-branch-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.fleet-model-badge {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--accent-secondary);
+  border: 1px solid rgba(0, 184, 255, 0.32);
+  background: rgba(0, 184, 255, 0.08);
+  white-space: nowrap;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .task-mode-chip {
   padding: 1px 6px;
   border-radius: 4px;
