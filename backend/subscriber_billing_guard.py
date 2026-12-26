@@ -23,7 +23,7 @@ from typing import Any, Callable
 import httpx
 from fastapi import HTTPException
 
-DEFAULT_ADMIN_EMAILS = frozenset({"brianv1981@gmail.com", "bvasquez@skorbane.com"})
+DEFAULT_ADMIN_EMAILS: frozenset[str] = frozenset()
 INACTIVE_OPERATOR_STATUSES = frozenset(
     {"paused", "disabled", "archived", "suspended", "decommissioned", "revoked"}
 )
@@ -655,6 +655,10 @@ def check_subscriber_billing_access_sync(
         }
 
 
+def _portal_base_url() -> str:
+    return (os.environ.get("AIM_PORTAL_URL") or "").strip().rstrip("/")
+
+
 def enforce_subscriber_entitlement_sync(
     email: str,
     *,
@@ -668,14 +672,17 @@ def enforce_subscriber_entitlement_sync(
         ent.get("http_status")
         or (403 if reason in ("tos_acceptance_required", "operator_inactive_or_legacy") else 402)
     )
+    portal_url = _portal_base_url()
     if code == 503:
         detail = "Service temporarily unavailable while verifying subscription entitlement."
     elif reason == "tos_acceptance_required":
-        detail = "Terms of Service acceptance required. Sign in at https://www.leaddeeds.com/dashboard to accept current terms."
+        tos_hint = f" at {portal_url}/dashboard" if portal_url else ""
+        detail = f"Terms of Service acceptance required. Sign in{tos_hint} to accept current terms."
     elif reason == "operator_inactive_or_legacy":
         detail = "This operator seat has been deactivated or replaced."
     else:
-        detail = f"Payment Required: Subscription inactive ({ent.get('status', 'PAUSED')}). Reactivate at https://www.leaddeeds.com/dashboard/account#billing"
+        bill_hint = f" Reactivate at {portal_url}/dashboard/account#billing" if portal_url else ""
+        detail = f"Payment Required: Subscription inactive ({ent.get('status', 'PAUSED')}).{bill_hint}"
     raise HTTPException(status_code=code, detail=detail)
 
 

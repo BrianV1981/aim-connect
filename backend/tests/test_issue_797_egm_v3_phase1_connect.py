@@ -140,19 +140,32 @@ def test_p0_04_joshua_sql_comment_lexer_and_temp_view_authorizer(tmp_path: Path)
     ws_dir = _seed_operator_workspace(tmp_path, "op_test797", "pilot@example.com")
     db_path = ws_dir / "shared_database" / "joshua.db"
 
-    # 1. Comment-injected main. / temp. / CTE bypass vectors MUST fail closed
+    # 1. Comment-injected, single-quoted schema, and CTE shadow bypass vectors MUST fail closed (incl. Pass 65)
     bypasses = [
         "SELECT business_name FROM main/**/.master_leads",
         "SELECT business_name FROM main--x\n.master_leads",
         'SELECT business_name FROM "main"/*x*/."master_leads"',
+        "SELECT business_name FROM 'main'.master_leads",
+        "SELECT business_name FROM 'temp'.master_leads",
         "SELECT business_name FROM [main]/**/.[master_leads]",
         "SELECT business_name FROM `main`--x\n.`master_leads`",
         "WITH sneaky AS (SELECT * FROM main/**/.master_leads) SELECT business_name FROM sneaky",
+        "WITH master_leads AS (SELECT * FROM 'main'.master_leads) SELECT * FROM master_leads",
+        "WITH master_leads AS (SELECT * FROM main.master_leads) SELECT * FROM master_leads",
         "SELECT business_name FROM master_leads /* unterminated",
     ]
     for q in bypasses:
         res = joshua_sql.execute_safe_joshua_sql(db_path, q, raw_user_query=True)
         assert res["ok"] is False, f"Bypass succeeded unexpectedly: {q} -> {res}"
+
+    # Legitimate user CTEs and self-joins over filtered master_leads MUST succeed with hidden rows excluded
+    cte_ok = joshua_sql.execute_safe_joshua_sql(
+        db_path,
+        "WITH top_leads AS (SELECT business_name FROM master_leads) SELECT business_name FROM top_leads",
+        raw_user_query=True,
+    )
+    assert cte_ok["ok"] is True
+    assert [r["business_name"] for r in cte_ok["rows"]] == ["Allowed Cafe"]
 
     # 2. Aliasing internal columns must NOT expose hidden rows or internal values
     alias_res = joshua_sql.execute_safe_joshua_sql(
@@ -181,6 +194,10 @@ def test_p0_01_layer2_billing_tos_legacy_and_export_metering_across_aim_connect(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import subscriber_billing_guard as sbg
+
+    assert sbg.DEFAULT_ADMIN_EMAILS == frozenset()
+    monkeypatch.setenv("AIM_ADMIN_CLI_EMAILS", "ops-admin@example.com")
+    assert sbg.evaluate_billing_row("ops-admin@example.com", {"billing_status": "PAUSED"})["has_active_data_access"] is True
 
     gw_secret = "test-gw-secret-issue-797-connect-123456"
     ws_root = tmp_path / "workspaces"

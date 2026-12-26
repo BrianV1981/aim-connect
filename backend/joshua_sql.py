@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import time
 from typing import Any
@@ -188,7 +189,9 @@ def _quote_sqlite_ident(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
 
-def _build_master_temp_view_sql(physical_cols: list[str], cte_preds: list[str]) -> str:
+def _build_master_temp_views_sql(
+    secret_view: str, physical_cols: list[str], cte_preds: list[str]
+) -> tuple[str, str]:
     proj_parts: list[str] = []
     for col in physical_cols:
         cl = col.lower()
@@ -201,12 +204,17 @@ def _build_master_temp_view_sql(physical_cols: list[str], cte_preds: list[str]) 
             proj_parts.append(qcol)
     select_list = ", ".join(proj_parts) if proj_parts else "*"
     where_sql = f" WHERE {' AND '.join(cte_preds)}" if cte_preds else ""
-    return f"CREATE TEMP VIEW master_leads AS SELECT {select_list} FROM main.master_leads{where_sql} LIMIT -1"
+    qsec = _quote_sqlite_ident(secret_view)
+    inner = f"CREATE TEMP VIEW {qsec} AS SELECT {select_list} FROM main.master_leads{where_sql} LIMIT -1"
+    outer = f"CREATE TEMP VIEW master_leads AS SELECT * FROM temp.{qsec} LIMIT -1"
+    return inner, outer
 
 
-def _make_sqlite_authorizer(raw_user_query: bool, *, enforce_master_temp_view: bool = False):
+def _make_sqlite_authorizer(raw_user_query: bool, *, secret_master_view: str | None = None):
     allow_recursive = (not raw_user_query) or _is_recursive_sql_allowed()
     recursive_action = getattr(sqlite3, "SQLITE_RECURSIVE", None)
+    sec_lower = (secret_master_view or "").lower()
+    allowed_tables = ALLOWED_TABLES | ({sec_lower} if sec_lower else set())
 
     def _authorizer(
         action: int,
@@ -229,17 +237,23 @@ def _make_sqlite_authorizer(raw_user_query: bool, *, enforce_master_temp_view: b
             col = (arg2 or "").lower()
             db = (dbname or "").lower()
             src = (source or "").lower()
-            if tbl.startswith("sqlite_") or tbl not in ALLOWED_TABLES:
+            if tbl.startswith("sqlite_") or tbl not in allowed_tables:
                 return sqlite3.SQLITE_DENY
             if raw_user_query:
-                if enforce_master_temp_view and tbl == "master_leads" and db == "main" and src != "master_leads":
-                    return sqlite3.SQLITE_DENY
+                if sec_lower:
+                    if tbl == "master_leads" and db == "main" and src != sec_lower:
+                        return sqlite3.SQLITE_DENY
+                    if tbl == sec_lower and src != "master_leads":
+                        return sqlite3.SQLITE_DENY
                 if col:
                     if tbl == "master_leads":
-                        if db == "main" and src == "master_leads":
+                        if sec_lower and db == "main" and src == sec_lower:
                             if col not in (SAFE_MASTER_COLUMNS_SET | {"muted", "in_contract_territory"}):
                                 return sqlite3.SQLITE_IGNORE
                         elif col not in RAW_QUERY_ALLOWED_MASTER_COLUMNS:
+                            return sqlite3.SQLITE_IGNORE
+                    elif sec_lower and tbl == sec_lower:
+                        if col not in (RAW_QUERY_ALLOWED_MASTER_COLUMNS | {"in_contract_territory"}):
                             return sqlite3.SQLITE_IGNORE
                     if tbl == "daily_dossiers" and col not in RAW_QUERY_ALLOWED_DOSSIER_COLUMNS:
                         return sqlite3.SQLITE_IGNORE
@@ -408,12 +422,10 @@ def execute_safe_joshua_sql(
                 "error": "Only single-statement read-only SELECT queries are permitted.",
                 "rows": [],
             }
-        # Block schema-qualified references (main.master_leads, "main"."master_leads", temp.*)
-        # AFTER stripping `--` and `/*...*/` comments (#353 / #797 P0-04).
-        if re.search(
-            r'(?:\bmain\b|"main"|`main`|\[main\]|\btemp\b|"temp"|`temp`|\[temp\])\s*\.',
-            code_stripped,
-            re.IGNORECASE,
+        # Block schema-qualified references (main., "main"., 'main'., temp.*) AFTER stripping comments (#797 P0-04).
+        schema_qual_re = r"""(?:\bmain\b|"main"|'main'|`main`|\[main\]|\btemp\b|"temp"|'temp'|`temp`|\[temp\])\s*\."""
+        if re.search(schema_qual_re, effective_query, re.IGNORECASE) or re.search(
+            schema_qual_re, code_stripped, re.IGNORECASE
         ):
             return {
                 "ok": False,
@@ -462,16 +474,19 @@ def execute_safe_joshua_sql(
                     conn.enable_load_extension(False)
                 except Exception:
                     pass
-            enforce_temp_view = bool(raw_user_query and ordered_master_cols)
-            if enforce_temp_view:
+            secret_view: str | None = None
+            if raw_user_query and ordered_master_cols:
+                secret_view = f"_aim_sec_{secrets.token_hex(12)}"
+                inner_v, outer_v = _build_master_temp_views_sql(secret_view, ordered_master_cols, cte_preds)
                 conn.execute("PRAGMA temp_store = MEMORY")
-                conn.execute(_build_master_temp_view_sql(ordered_master_cols, cte_preds))
+                conn.execute(inner_v)
+                conn.execute(outer_v)
             conn.execute("PRAGMA query_only = ON")
             conn.row_factory = sqlite3.Row
             conn.set_authorizer(
                 _make_sqlite_authorizer(
                     raw_user_query=raw_user_query,
-                    enforce_master_temp_view=enforce_temp_view,
+                    secret_master_view=secret_view,
                 )
             )
             conn.set_progress_handler(_progress_deadline_guard, 2_000)
