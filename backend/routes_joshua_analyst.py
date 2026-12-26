@@ -309,6 +309,8 @@ def _resolve_seat_context(
     require_writable: bool = False,
 ) -> tuple[str, str, Path, str]:
     """Return (seat_email, operator_id, workspace_dir, raw_token)."""
+    from subscriber_billing_guard import enforce_subscriber_entitlement_sync
+
     email, raw_tok = verify_analyst_jwt(token=token, authorization=authorization)
     is_ro = _is_token_read_only(raw_tok)
     if require_writable and is_ro:
@@ -316,6 +318,7 @@ def _resolve_seat_context(
             status_code=403,
             detail="Read-only mirror session cannot modify customer workspace state.",
         )
+    enforce_subscriber_entitlement_sync(email, read_only=is_ro)
     wid = re.sub(r"[^a-zA-Z0-9_-]", "_", resolve_workspace_id_for_email(email))
     if not wid or ".." in wid:
         raise HTTPException(status_code=400, detail="Invalid workspace identifier")
@@ -562,8 +565,13 @@ def _resolve_llm_credentials(byok_key: str = "") -> tuple[str, str, str, bool]:
 # ── Per-Seat Conversations & Monthly Metering SQLite Store ─────────────────
 
 
-def _open_conversations_db(ws_dir: Path) -> sqlite3.Connection:
+def _open_conversations_db(ws_dir: Path, *, read_only: bool = False) -> sqlite3.Connection:
     db_path = ws_dir / "conversations.db"
+    if read_only:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        return conn
     conn = sqlite3.connect(str(db_path), timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -843,14 +851,17 @@ def _search_seat_history_fts(
     seat_email: str,
     query: str,
     limit: int = 30,
+    *,
+    read_only: bool = False,
 ) -> list[dict[str, Any]]:
     q_raw = (query or "").strip()
     if not q_raw or not (ws_dir / "conversations.db").is_file():
         return []
     capped = max(1, min(60, int(limit or 30)))
-    conn = _open_conversations_db(ws_dir)
+    conn = _open_conversations_db(ws_dir, read_only=read_only)
     try:
-        _ensure_seat_generation_chain(conn, operator_id, seat_email, auto_create=False)
+        if not read_only:
+            _ensure_seat_generation_chain(conn, operator_id, seat_email, auto_create=False)
         tokens = [t for t in re.findall(r"[A-Za-z0-9]{2,}", q_raw)][:8]
         results: list[dict[str, Any]] = []
         if tokens:
@@ -961,7 +972,7 @@ def get_seat_usage(
             "remaining": eff_limit,
             "byok_query_count": 0,
         }
-    conn = _open_conversations_db(ws_dir)
+    conn = _open_conversations_db(ws_dir, read_only=read_only)
     try:
         row = conn.execute(
             """
@@ -3315,7 +3326,7 @@ def _list_threads_for_seat(
 ) -> list[dict[str, Any]]:
     if read_only and not (ws_dir / "conversations.db").is_file():
         return []
-    conn = _open_conversations_db(ws_dir)
+    conn = _open_conversations_db(ws_dir, read_only=read_only)
     try:
         q = (search_q or "").strip().lower()
         if q:
@@ -3427,9 +3438,9 @@ def _get_stream_payload(
             "active_generation": None,
             "generations": [],
         }
-    conn = _open_conversations_db(ws_dir)
+    conn = _open_conversations_db(ws_dir, read_only=read_only)
     try:
-        active_row = _ensure_seat_generation_chain(conn, operator_id, seat_email, auto_create=not read_only)
+        active_row = None if read_only else _ensure_seat_generation_chain(conn, operator_id, seat_email, auto_create=not read_only)
         all_rows = conn.execute(
             """
             SELECT * FROM threads
@@ -3439,6 +3450,8 @@ def _get_stream_payload(
             (operator_id, seat_email),
         ).fetchall()
         all_dicts = [dict(r) for r in all_rows]
+        if read_only and all_dicts:
+            active_row = next((d for d in reversed(all_dicts) if str(d.get("status") or "").upper() == "ACTIVE"), all_dicts[-1])
         max_gen = max((int(d.get("gen_number") or 1) for d in all_dicts), default=1)
         window_dicts = all_dicts[-capped_gens:]
         generations = []
@@ -3478,9 +3491,9 @@ def _get_history_vault_payload(
             "baton_relay": [],
             "generations": [],
         }
-    conn = _open_conversations_db(ws_dir)
+    conn = _open_conversations_db(ws_dir, read_only=read_only)
     try:
-        active_row = _ensure_seat_generation_chain(conn, operator_id, seat_email, auto_create=not read_only)
+        active_row = None if read_only else _ensure_seat_generation_chain(conn, operator_id, seat_email, auto_create=not read_only)
         all_rows = conn.execute(
             """
             SELECT * FROM threads
@@ -3490,6 +3503,8 @@ def _get_history_vault_payload(
             (operator_id, seat_email),
         ).fetchall()
         all_dicts = [dict(r) for r in all_rows]
+        if read_only and all_dicts:
+            active_row = next((d for d in reversed(all_dicts) if str(d.get("status") or "").upper() == "ACTIVE"), all_dicts[-1])
         max_gen = max((int(d.get("gen_number") or 1) for d in all_dicts), default=1)
         chronological = [_format_gen_meta(d, max_gen) for d in all_dicts]
         newest_first = list(reversed(chronological))
@@ -3511,10 +3526,12 @@ def _get_generation_turns(
     operator_id: str,
     seat_email: str,
     thread_id: str,
+    *,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     if not (ws_dir / "conversations.db").is_file():
         raise HTTPException(status_code=404, detail="Generation not found")
-    conn = _open_conversations_db(ws_dir)
+    conn = _open_conversations_db(ws_dir, read_only=read_only)
     try:
         t_row = conn.execute(
             "SELECT * FROM threads WHERE thread_id = ? AND operator_id = ? AND seat_email = ?",
@@ -3862,8 +3879,11 @@ async def search_joshua_history_vault(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Full-text FTS5 search across all active and sealed generations for this subscriber."""
-    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
-    hits = await _run_joshua_io(_search_seat_history_fts, ws_dir, operator_id, seat_email, q, limit)
+    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    is_ro = _is_token_read_only(raw_token)
+    hits = await _run_joshua_io(
+        lambda: _search_seat_history_fts(ws_dir, operator_id, seat_email, q, limit, read_only=is_ro)
+    )
     return {"query": q, "results": hits}
 
 
@@ -3874,8 +3894,11 @@ async def get_joshua_history_generation_turns(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Return paired Operator/Agent turns for any generation card in the History Vault."""
-    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
-    return await _run_joshua_io(_get_generation_turns, ws_dir, operator_id, seat_email, thread_id)
+    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    is_ro = _is_token_read_only(raw_token)
+    return await _run_joshua_io(
+        lambda: _get_generation_turns(ws_dir, operator_id, seat_email, thread_id, read_only=is_ro)
+    )
 
 
 @router.get("/api/joshua/threads")
@@ -3942,9 +3965,10 @@ async def get_joshua_thread(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
-    if _is_token_read_only(raw_token) and not (ws_dir / "conversations.db").is_file():
+    is_ro = _is_token_read_only(raw_token)
+    if is_ro and not (ws_dir / "conversations.db").is_file():
         raise HTTPException(status_code=404, detail="Thread not found")
-    conn = _open_conversations_db(ws_dir)
+    conn = _open_conversations_db(ws_dir, read_only=is_ro)
     try:
         t_row = conn.execute(
             "SELECT * FROM threads WHERE thread_id = ? AND operator_id = ? AND seat_email = ?",
@@ -4115,8 +4139,21 @@ async def export_joshua_table_endpoint(
         require_writable=True,
     )
     _check_export_rate_limit(operator_id)
+    has_direct_sql = bool(req.sql_query.strip())
+    signed_quota_limit = _extract_signed_quota_limit(raw_token)
+    # #797 P0-01: Enforce monthly quota check on inline table exports and consume 1 turn on direct SQL exports
+    await _run_joshua_io(
+        lambda: reserve_or_increment_turn(
+            ws_dir,
+            operator_id,
+            seat_email,
+            is_byok=False,
+            check_only=not has_direct_sql,
+            signed_quota_limit=signed_quota_limit,
+        )
+    )
     rows = req.rows
-    if req.sql_query.strip():
+    if has_direct_sql:
         db_path = ws_dir / "shared_database" / "joshua.db"
         sql_res = await _run_joshua_io(
             execute_safe_joshua_sql,
@@ -5311,6 +5348,31 @@ async def joshua_chat_turn(
 MAX_INBOUND_WEBHOOK_BODY_BYTES = 256 * 1024
 
 
+def _extract_verified_authentication_results(
+    payload: dict[str, Any],
+    headers: dict[str, str],
+) -> str:
+    """Return Worker-attested authentication_results only (#797 S17-09).
+
+    Never fall back to untrusted raw message `Authentication-Results` headers unless
+    `AIM_TRUSTED_AUTHSERV_ID` is explicitly configured and matches the header's leading `authserv-id`.
+    """
+    top_level = str(payload.get("authentication_results") or "").strip()
+    if top_level:
+        return top_level
+    trusted_authserv = (os.environ.get("AIM_TRUSTED_AUTHSERV_ID") or "").strip().lower()
+    if not trusted_authserv:
+        return ""
+    raw_hdr = str(headers.get("authentication-results") or "").strip()
+    if not raw_hdr:
+        return ""
+    first_seg = raw_hdr.split(";", 1)[0].strip().lower()
+    first_host = first_seg.split()[0].strip() if first_seg else ""
+    if first_host == trusted_authserv:
+        return raw_hdr
+    return ""
+
+
 @router.post("/api/joshua/inbound-email")
 async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
     """Receive HMAC-signed inbound emails from the Cloudflare Email Worker on @agents.<domain> (#378)."""
@@ -5341,9 +5403,7 @@ async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
     }
     envelope_from = str(payload.get("envelope_from") or "").strip()
     envelope_to = str(payload.get("envelope_to") or "").strip()
-    auth_results = str(
-        payload.get("authentication_results") or headers.get("authentication-results") or ""
-    ).strip()
+    auth_results = _extract_verified_authentication_results(payload, headers)
     text_body = str(payload.get("text_body") or "").strip()[:32000]
     payload_sha256 = str(payload.get("message_sha256") or "").strip().lower()
     header_sha256 = (request.headers.get("x-aim-message-sha256") or "").strip().lower()
@@ -5435,6 +5495,20 @@ async def joshua_inbound_email_webhook(request: Request) -> JSONResponse:
         return _reject_or_quarantine("sender_not_authorized_for_target_seat")
 
     operator_id, ws_dir, seat_email = resolved_seat
+
+    # #797 P0-01: Enforce Layer-2 subscriber_billing + ToS + active-registry check on inbound @agents email
+    from subscriber_billing_guard import aenforce_subscriber_entitlement
+
+    try:
+        await aenforce_subscriber_entitlement(seat_email, read_only=False)
+    except HTTPException as bill_exc:
+        _mark_inbound(_ie.INBOUND_STATUS_FAILED_BEFORE_SEND)
+        if bill_exc.status_code == 503:
+            raise
+        return JSONResponse(
+            status_code=bill_exc.status_code,
+            content={"ok": False, "action": "rejected_billing_or_tos", "reason": str(bill_exc.detail)},
+        )
 
     # Guardrail 2.3: Per-seat hourly inbound email rate limit & monthly turn quota
     if not _ie.check_and_increment_inbound_rate_limit(_main.AUTH_STATE_DIR, seat_email):

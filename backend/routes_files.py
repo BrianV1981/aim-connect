@@ -726,7 +726,12 @@ def _verify_admin_file_view_ticket(raw_ticket: str, target_path: str) -> dict:
     if time.time() > exp:
         raise HTTPException(status_code=401, detail="File view ticket expired")
     real_scope = os.path.realpath(str(data.get("scope") or ""))
-    real_target = os.path.realpath(target_path)
+    resolved_candidate = (
+        target_path
+        if os.path.isabs(target_path or "")
+        else os.path.join(DEFAULT_WORKSPACE, target_path or "")
+    )
+    real_target = os.path.realpath(resolved_candidate)
     if not real_scope or (
         real_scope != os.sep
         and real_target != real_scope
@@ -919,7 +924,13 @@ def view_file_in_browser(
             range_header = request.headers.get("range")
             common = {**base_headers, "Accept-Ranges": "bytes", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"}
             if range_header:
-                parsed_range = _parse_byte_range(range_header, size)
+                try:
+                    parsed_range = _parse_byte_range(range_header, size)
+                except ValueError:
+                    return Response(
+                        status_code=416,
+                        headers={**common, "Content-Range": f"bytes */{size}"},
+                    )
                 if parsed_range is not None:
                     start, end = parsed_range
                     chunk_len = end - start + 1

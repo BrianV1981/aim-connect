@@ -18,219 +18,69 @@ DEFAULT_SQL_TIMEOUT_MS = 2500
 # keeping internal system flags like muted, operator_email, pf_*, and audit_* hidden).
 SAFE_MASTER_COLUMNS: tuple[str, ...] = (
     # Identity & Geography
-    "business_name",
-    "entity_name",
-    "address",
-    "canonical_address",
-    "mailing_address",
-    "city",
-    "state",
-    "zip",
-    "county",
-    "entity_key",
+    "business_name", "entity_name", "address", "canonical_address", "mailing_address",
+    "city", "state", "zip", "county", "entity_key",
     # Module & Provenance
-    "contract_name",
-    "source",
-    "source_feed",
-    "source_provenance",
-    "priority_class",
-    "total_signals",
-    "signal_type",
-    "status",
-    "entity_source",
-    "co_tenant_count",
-    "is_shared_address",
-    "last_signal_increase_date",
+    "contract_name", "source", "source_feed", "source_provenance", "priority_class",
+    "total_signals", "signal_type", "status", "entity_source", "co_tenant_count",
+    "is_shared_address", "last_signal_increase_date",
     # Principals, Contacts & Socials
-    "owner_name",
-    "owner_title",
-    "contact_role",
-    "corp_officer1_name",
-    "corp_officer1_title",
-    "officer1_name",
-    "officer1_title",
-    "officer2_name",
-    "secondary_contacts",
-    "candidate_contacts",
-    "owner_profile",
-    "bio_url",
-    "contact_phone",
-    "primary_phone",
-    "secondary_phone",
-    "phone",
-    "contact_email",
-    "email",
-    "website_url",
-    "website",
-    "website_status",
-    "linkedin_url",
-    "facebook_url",
-    "instagram_url",
-    "yelp_url",
-    "tiktok_url",
+    "owner_name", "owner_title", "contact_role", "corp_officer1_name", "corp_officer1_title",
+    "officer1_name", "officer1_title", "officer2_name", "secondary_contacts", "candidate_contacts",
+    "owner_profile", "bio_url", "contact_phone", "primary_phone", "secondary_phone",
+    "phone", "contact_email", "email", "website_url", "website", "website_status",
+    "linkedin_url", "facebook_url", "instagram_url", "yelp_url", "tiktok_url",
     "signal_date_owner_contact",
     # Permits
-    "recent_permit",
-    "permits_permit_number",
-    "permits_type",
-    "permits_description",
-    "permits_est_cost",
-    "permits_contractor",
-    "signal_date_permits",
-    "issue_date",
-    "permit_number",
-    "permit_type",
-    "description",
-    "estimated_cost",
-    "contractor",
-    "permit_status",
-    "permit_segment",
-    "permit_dedupe_key",
+    "recent_permit", "permits_permit_number", "permits_type", "permits_description",
+    "permits_est_cost", "permits_contractor", "signal_date_permits", "issue_date",
+    "permit_number", "permit_type", "description", "estimated_cost", "contractor",
+    "permit_status", "permit_segment", "permit_dedupe_key",
     # DBPR / ABT / FIC / CORP / UCC / LoopNet / News
-    "dbpr_match",
-    "dbpr_license_number",
-    "dbpr_license_type",
-    "dbpr_application_type",
-    "dbpr_rank",
-    "dbpr_primary_status",
-    "dbpr_secondary_status",
-    "dbpr_seats",
-    "signal_date_dbpr",
-    "license_number",
-    "licensee_name",
-    "application_number",
-    "application_type",
-    "approval_date",
-    "abt_match",
-    "abt_license_number",
-    "abt_license_type",
-    "abt_series",
-    "abt_series_class",
-    "abt_action_code",
-    "abt_action_description",
-    "signal_date_abt",
-    "series",
-    "series_class",
-    "action_code",
-    "action_description",
-    "activity_date",
-    "sunbiz_fic_match",
-    "fic_document_number",
-    "fic_event_type",
-    "fic_status",
-    "fic_dor_use_code",
-    "fic_dor_description",
-    "fic_structure_type",
-    "signal_date_fic",
-    "corp_match",
-    "corp_doc_number",
-    "corp_filing_type",
-    "corp_status",
-    "corp_ra_name",
-    "signal_date_corp",
-    "document_number",
-    "filing_type",
-    "file_date",
-    "ra_name",
+    "dbpr_match", "dbpr_license_number", "dbpr_license_type", "dbpr_application_type",
+    "dbpr_rank", "dbpr_primary_status", "dbpr_secondary_status", "dbpr_seats", "signal_date_dbpr",
+    "license_number", "licensee_name", "application_number", "application_type", "approval_date",
+    "abt_match", "abt_license_number", "abt_license_type", "abt_series", "abt_series_class",
+    "abt_action_code", "abt_action_description", "signal_date_abt", "series", "series_class",
+    "action_code", "action_description", "activity_date",
+    "sunbiz_fic_match", "fic_document_number", "fic_event_type", "fic_status",
+    "fic_dor_use_code", "fic_dor_description", "fic_structure_type", "signal_date_fic",
+    "corp_match", "corp_doc_number", "corp_filing_type", "corp_status", "corp_ra_name",
+    "signal_date_corp", "document_number", "filing_type", "file_date", "ra_name",
     "registered_agent_name",
-    "ucc_match",
-    "ucc_filing_number",
-    "ucc_secured_party",
-    "ucc_debtor_name",
-    "ucc_collateral",
-    "ucc_filing_status",
-    "signal_date_ucc",
-    "active_on_loopnet",
-    "recently_removed",
-    "loopnet_property_type",
-    "loopnet_submarket",
-    "loopnet_asking_rate",
-    "loopnet_square_footage",
-    "broker_name",
-    "agent_name",
-    "first_seen",
-    "last_seen",
-    "removed_date",
-    "url",
-    "signal_date_loopnet",
-    "news_match",
-    "news_source",
-    "news_headline",
-    "news_url",
-    "news_address_quality",
+    "ucc_match", "ucc_filing_number", "ucc_secured_party", "ucc_debtor_name", "ucc_collateral",
+    "ucc_filing_status", "signal_date_ucc",
+    "active_on_loopnet", "recently_removed", "loopnet_property_type", "loopnet_submarket",
+    "loopnet_asking_rate", "loopnet_square_footage", "broker_name", "agent_name",
+    "first_seen", "last_seen", "removed_date", "url", "signal_date_loopnet",
+    "news_match", "news_source", "news_headline", "news_url", "news_address_quality",
     "signal_date_news",
     # Property, Water & Scoring Metadata
-    "anticipated_opening",
-    "feed_summary",
-    "seats",
-    "price",
-    "property_type",
-    "dor_use_code",
-    "dor_description",
-    "lnd_sqfoot",
-    "sales_angle",
-    "consultant_pitch",
-    "capacity_mgd",
-    "expiration_date",
-    "impacted_utility",
-    "lead_score",
-    "conviction_score",
-    "conviction_tier",
-    "conviction_factors",
-    "signal_modules",
-    "date_discovered",
+    "anticipated_opening", "feed_summary", "seats", "price", "property_type",
+    "dor_use_code", "dor_description", "lnd_sqfoot", "sales_angle", "consultant_pitch",
+    "capacity_mgd", "expiration_date", "impacted_utility", "lead_score", "conviction_score",
+    "conviction_tier", "conviction_factors", "signal_modules", "date_discovered",
     "last_updated_date",
 )
 
 SAFE_MASTER_COLUMNS_SET = frozenset(c.lower() for c in SAFE_MASTER_COLUMNS)
-RAW_QUERY_ALLOWED_MASTER_COLUMNS = SAFE_MASTER_COLUMNS_SET | {"muted", "in_contract_territory"}
+RAW_QUERY_ALLOWED_MASTER_COLUMNS = SAFE_MASTER_COLUMNS_SET | {"muted"}
 SAFE_DOSSIER_COLUMNS_SET = frozenset({"date", "markdown_content"})
-RAW_QUERY_ALLOWED_DOSSIER_COLUMNS = SAFE_DOSSIER_COLUMNS_SET | {"emailed"}
+RAW_QUERY_ALLOWED_DOSSIER_COLUMNS = SAFE_DOSSIER_COLUMNS_SET
 
-SAFE_WATER_ORG_COLUMNS_SET = frozenset(
-    {
-        "org_id",
-        "org_name",
-        "entity_type",
-        "county",
-        "city",
-        "zip",
-        "address",
-        "official_website",
-        "official_phone",
-        "emergency_phone",
-        "permit_count",
-        "verification_status",
-        "contact_count",
-    }
-)
-SAFE_WATER_CONTACT_COLUMNS_SET = frozenset(
-    {
-        "org_id",
-        "org_name",
-        "county",
-        "city",
-        "contact_rank",
-        "full_name",
-        "role_title",
-        "department",
-        "email",
-        "phone",
-        "linkedin_url",
-        "bio_summary",
-        "source_url",
-        "source_type",
-    }
-)
+SAFE_WATER_ORG_COLUMNS_SET = frozenset({
+    "org_id", "org_name", "entity_type", "county", "city", "zip", "address",
+    "official_website", "official_phone", "emergency_phone", "permit_count",
+    "verification_status", "contact_count",
+})
+SAFE_WATER_CONTACT_COLUMNS_SET = frozenset({
+    "org_id", "org_name", "county", "city", "contact_rank", "full_name", "role_title",
+    "department", "email", "phone", "linkedin_url", "bio_summary", "source_url", "source_type",
+})
 
-ALLOWED_TABLES = frozenset(
-    {
-        "master_leads",
-        "daily_dossiers",
-        "water_crm_organizations",
-        "water_crm_contacts",
-    }
-)
+ALLOWED_TABLES = frozenset({
+    "master_leads", "daily_dossiers", "water_crm_organizations", "water_crm_contacts",
+})
 
 _ALLOWED_SQLITE_ACTIONS = {
     sqlite3.SQLITE_SELECT,
@@ -256,7 +106,105 @@ def _get_sql_timeout_ms() -> int:
         return DEFAULT_SQL_TIMEOUT_MS
 
 
-def _make_sqlite_authorizer(raw_user_query: bool):
+def _tokenize_and_strip_sqlite_comments(raw_sql: str) -> tuple[str, str, int]:
+    """Strip SQLite `--` and `/*...*/` comments using a real lexer (#797 P0-04).
+
+    Returns `(comment_stripped_sql, code_only_sql_without_string_literals, unquoted_semicolon_count)`.
+    Raises `ValueError` on unterminated quotes, identifiers, or block comments.
+    """
+    out: list[str] = []
+    code_only: list[str] = []
+    semicolons = 0
+    n = len(raw_sql)
+    i = 0
+
+    while i < n:
+        ch = raw_sql[i]
+        nxt = raw_sql[i + 1] if (i + 1) < n else ""
+
+        if ch == "-" and nxt == "-":
+            i += 2
+            while i < n and raw_sql[i] != "\n":
+                i += 1
+            out.append("\n" if i < n else " ")
+            code_only.append("\n" if i < n else " ")
+            if i < n:
+                i += 1
+            continue
+
+        if ch == "/" and nxt == "*":
+            end_idx = raw_sql.find("*/", i + 2)
+            if end_idx == -1:
+                raise ValueError("Unterminated SQL block comment.")
+            out.append(" ")
+            code_only.append(" ")
+            i = end_idx + 2
+            continue
+
+        if ch in ("'", '"', "`"):
+            quote = ch
+            start = i
+            i += 1
+            closed = False
+            while i < n:
+                if raw_sql[i] == quote:
+                    if (i + 1) < n and raw_sql[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                raise ValueError("Unterminated SQL literal or quoted identifier.")
+            tok = raw_sql[start:i]
+            out.append(tok)
+            if quote == "'":
+                code_only.append(" '' ")
+            else:
+                code_only.append(tok)
+            continue
+
+        if ch == "[":
+            end_idx = raw_sql.find("]", i + 1)
+            if end_idx == -1:
+                raise ValueError("Unterminated SQL bracket identifier.")
+            tok = raw_sql[i : end_idx + 1]
+            out.append(tok)
+            code_only.append(tok)
+            i = end_idx + 1
+            continue
+
+        if ch == ";":
+            semicolons += 1
+        out.append(ch)
+        code_only.append(ch)
+        i += 1
+
+    return "".join(out), "".join(code_only), semicolons
+
+
+def _quote_sqlite_ident(name: str) -> str:
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _build_master_temp_view_sql(physical_cols: list[str], cte_preds: list[str]) -> str:
+    proj_parts: list[str] = []
+    for col in physical_cols:
+        cl = col.lower()
+        qcol = _quote_sqlite_ident(col)
+        if cl == "muted":
+            proj_parts.append(f"'0' AS {qcol}")
+        elif cl == "in_contract_territory":
+            proj_parts.append(f"NULL AS {qcol}")
+        else:
+            proj_parts.append(qcol)
+    select_list = ", ".join(proj_parts) if proj_parts else "*"
+    where_sql = f" WHERE {' AND '.join(cte_preds)}" if cte_preds else ""
+    return f"CREATE TEMP VIEW master_leads AS SELECT {select_list} FROM main.master_leads{where_sql} LIMIT -1"
+
+
+def _make_sqlite_authorizer(raw_user_query: bool, *, enforce_master_temp_view: bool = False):
     allow_recursive = (not raw_user_query) or _is_recursive_sql_allowed()
     recursive_action = getattr(sqlite3, "SQLITE_RECURSIVE", None)
 
@@ -279,17 +227,26 @@ def _make_sqlite_authorizer(raw_user_query: bool):
         if action == sqlite3.SQLITE_READ:
             tbl = (arg1 or "").lower()
             col = (arg2 or "").lower()
+            db = (dbname or "").lower()
+            src = (source or "").lower()
             if tbl.startswith("sqlite_") or tbl not in ALLOWED_TABLES:
                 return sqlite3.SQLITE_DENY
-            if raw_user_query and col:
-                if tbl == "master_leads" and col not in RAW_QUERY_ALLOWED_MASTER_COLUMNS:
-                    return sqlite3.SQLITE_IGNORE
-                if tbl == "daily_dossiers" and col not in RAW_QUERY_ALLOWED_DOSSIER_COLUMNS:
-                    return sqlite3.SQLITE_IGNORE
-                if tbl == "water_crm_organizations" and col not in SAFE_WATER_ORG_COLUMNS_SET:
-                    return sqlite3.SQLITE_IGNORE
-                if tbl == "water_crm_contacts" and col not in SAFE_WATER_CONTACT_COLUMNS_SET:
-                    return sqlite3.SQLITE_IGNORE
+            if raw_user_query:
+                if enforce_master_temp_view and tbl == "master_leads" and db == "main" and src != "master_leads":
+                    return sqlite3.SQLITE_DENY
+                if col:
+                    if tbl == "master_leads":
+                        if db == "main" and src == "master_leads":
+                            if col not in (SAFE_MASTER_COLUMNS_SET | {"muted", "in_contract_territory"}):
+                                return sqlite3.SQLITE_IGNORE
+                        elif col not in RAW_QUERY_ALLOWED_MASTER_COLUMNS:
+                            return sqlite3.SQLITE_IGNORE
+                    if tbl == "daily_dossiers" and col not in RAW_QUERY_ALLOWED_DOSSIER_COLUMNS:
+                        return sqlite3.SQLITE_IGNORE
+                    if tbl == "water_crm_organizations" and col not in SAFE_WATER_ORG_COLUMNS_SET:
+                        return sqlite3.SQLITE_IGNORE
+                    if tbl == "water_crm_contacts" and col not in SAFE_WATER_CONTACT_COLUMNS_SET:
+                        return sqlite3.SQLITE_IGNORE
         return sqlite3.SQLITE_OK
 
     return _authorizer
@@ -369,7 +326,7 @@ def _scrub_row(
         out: dict[str, Any] = {}
         for k, v in raw_row.items():
             kl = k.lower()
-            if kl in disallowed_physical_cols or kl == "muted":
+            if kl in disallowed_physical_cols or kl in {"muted", "in_contract_territory"}:
                 continue
             out[k] = v
         if out.get("address") and "google_maps_url" not in out:
@@ -431,23 +388,31 @@ def execute_safe_joshua_sql(
 
     effective_query = (query or "").strip()
     if raw_user_query:
+        try:
+            clean_sql, code_only_sql, _ = _tokenize_and_strip_sqlite_comments(effective_query)
+        except ValueError as exc:
+            return {"ok": False, "error": f"SQL Error: {exc}", "rows": []}
+        effective_query = clean_sql.strip()
+        code_stripped = code_only_sql.strip()
         if effective_query.endswith(";"):
             effective_query = effective_query[:-1].strip()
+        if code_stripped.endswith(";"):
+            code_stripped = code_stripped[:-1].strip()
         if (
             not effective_query
-            or ";" in effective_query
-            or not re.match(r"^\s*(SELECT|WITH)\b", effective_query, re.IGNORECASE)
+            or ";" in code_stripped
+            or not re.match(r"^\s*(SELECT|WITH)\b", code_stripped, re.IGNORECASE)
         ):
             return {
                 "ok": False,
                 "error": "Only single-statement read-only SELECT queries are permitted.",
                 "rows": [],
             }
-        # Block schema-qualified references (e.g. main.master_leads, "main"."master_leads", temp.*)
-        # that would bypass the muted='1' exclusion CTE (#353)
+        # Block schema-qualified references (main.master_leads, "main"."master_leads", temp.*)
+        # AFTER stripping `--` and `/*...*/` comments (#353 / #797 P0-04).
         if re.search(
             r'(?:\bmain\b|"main"|`main`|\[main\]|\btemp\b|"temp"|`temp`|\[temp\])\s*\.',
-            effective_query,
+            code_stripped,
             re.IGNORECASE,
         ):
             return {
@@ -455,44 +420,28 @@ def execute_safe_joshua_sql(
                 "error": "Schema-qualified table references (main./temp.) are not permitted.",
                 "rows": [],
             }
-        if not re.search(r"\blimit\b", effective_query, re.IGNORECASE):
+        if not re.search(r"\blimit\b", code_stripped, re.IGNORECASE):
             effective_query = f"{effective_query} LIMIT {min(max_rows, MAX_SQL_LIMIT)}"
 
-        ql = effective_query.lower()
-        if "daily_dossiers" in ql and "master_leads" not in ql:
+        ql = code_stripped.lower()
+        if re.search(r"\bdaily_dossiers\b", ql) and not re.search(r"\bmaster_leads\b", ql):
             table_hint = "daily_dossiers"
-        elif "water_crm_contacts" in ql and "master_leads" not in ql:
+        elif re.search(r"\bwater_crm_contacts\b", ql) and not re.search(r"\bmaster_leads\b", ql):
             table_hint = "water_crm_contacts"
-        elif "water_crm_organizations" in ql and "master_leads" not in ql:
+        elif re.search(r"\bwater_crm_organizations\b", ql) and not re.search(r"\bmaster_leads\b", ql):
             table_hint = "water_crm_organizations"
 
-    master_cols = {c.lower() for c in _get_table_columns(db_path, "master_leads")}
+    ordered_master_cols = list(_get_table_columns(db_path, "master_leads"))
+    master_cols = {c.lower() for c in ordered_master_cols}
     disallowed_physical_cols = master_cols - SAFE_MASTER_COLUMNS_SET
 
-    # Issue #585 & #753: Automatically exclude muted='1' and out-of-territory rows
-    # on raw SQL queries against master_leads while keeping hoarded rows in SQLite (0 DELETEs).
+    # Issue #585, #753 & #797 P0-04: Enforce muted!='1' and in_contract_territory!='0'
+    # via an unflattened `TEMP VIEW master_leads` + view-backed `set_authorizer`.
     cte_preds: list[str] = []
     if "muted" in master_cols:
         cte_preds.append("COALESCE(CAST(muted AS TEXT), '0') NOT IN ('1', 'true', 'TRUE')")
     if "in_contract_territory" in master_cols:
         cte_preds.append("COALESCE(CAST(in_contract_territory AS TEXT), '1') NOT IN ('0', 'false', 'FALSE')")
-    if (
-        raw_user_query
-        and cte_preds
-        and re.search(r"\bmaster_leads\b", effective_query, re.IGNORECASE)
-        and "main.master_leads" not in effective_query.lower()
-    ):
-        cte_body = (
-            f"master_leads AS (SELECT * FROM main.master_leads WHERE {' AND '.join(cte_preds)})"
-        )
-        m_rec = re.match(r"^(\s*WITH\s+RECURSIVE\s+)", effective_query, re.IGNORECASE)
-        m_with = re.match(r"^(\s*WITH\s+)", effective_query, re.IGNORECASE)
-        if m_rec:
-            effective_query = f"{m_rec.group(1)}{cte_body}, {effective_query[m_rec.end():]}"
-        elif m_with:
-            effective_query = f"{m_with.group(1)}{cte_body}, {effective_query[m_with.end():]}"
-        else:
-            effective_query = f"WITH {cte_body} {effective_query}"
 
     timeout_s = _get_sql_timeout_ms() / 1000.0
     timed_out = False
@@ -513,9 +462,18 @@ def execute_safe_joshua_sql(
                     conn.enable_load_extension(False)
                 except Exception:
                     pass
+            enforce_temp_view = bool(raw_user_query and ordered_master_cols)
+            if enforce_temp_view:
+                conn.execute("PRAGMA temp_store = MEMORY")
+                conn.execute(_build_master_temp_view_sql(ordered_master_cols, cte_preds))
             conn.execute("PRAGMA query_only = ON")
             conn.row_factory = sqlite3.Row
-            conn.set_authorizer(_make_sqlite_authorizer(raw_user_query=raw_user_query))
+            conn.set_authorizer(
+                _make_sqlite_authorizer(
+                    raw_user_query=raw_user_query,
+                    enforce_master_temp_view=enforce_temp_view,
+                )
+            )
             conn.set_progress_handler(_progress_deadline_guard, 2_000)
             cur = conn.cursor()
             cur.execute(effective_query, params)

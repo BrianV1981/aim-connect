@@ -54,7 +54,7 @@ FORBIDDEN_EXPORT_COLUMN_NAMES = frozenset(
 )
 
 _PLAIN_NEGATIVE_NUM_RE = re.compile(r"^-(?:\d+(?:\.\d+)?|\.\d+)$")
-_CSV_FORMULA_LEAD_CHARS = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_LEAD_CHARS = ("=", "+", "-", "@", "\t", "\r", "\n", "|")
 _ALLOWED_EMAIL_ATTACHMENT_EXTS = frozenset({".csv", ".xlsx"})
 
 
@@ -324,11 +324,12 @@ def _export_rows_to_workspace(
     if clean_fmt == "xlsx":
         write_minimal_xlsx(full_path, ordered_cols, cleaned_rows)
     else:
+        safe_headers = [str(_neutralize_csv_formula_cell(c)) for c in ordered_cols]
         with open(full_path, "w", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=ordered_cols)
-            writer.writeheader()
+            writer = csv.writer(fh)
+            writer.writerow(safe_headers)
             for r in cleaned_rows:
-                writer.writerow({c: _neutralize_csv_formula_cell(r.get(c, "")) for c in ordered_cols})
+                writer.writerow([_neutralize_csv_formula_cell(r.get(c, "")) for c in ordered_cols])
 
     _enforce_exports_dir_quota(full_path.parent, keep_newest=full_path)
 

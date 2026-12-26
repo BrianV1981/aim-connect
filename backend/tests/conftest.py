@@ -146,11 +146,18 @@ def _reset_auth_state():
     """
     import main
     import routes_auth
+    import subscriber_billing_guard
 
     main.auth_attempts.clear()
     routes_auth._last_used_totp = None
     routes_auth._used_totp_cache.clear()
+    subscriber_billing_guard.clear_billing_cache()
+    subscriber_billing_guard.set_default_row_fetcher_for_tests(
+        lambda em: {"row": {"email": em, "billing_status": "ACTIVE"}, "tos_accepted": True}
+    )
     yield
     main.auth_attempts.clear()
     routes_auth._last_used_totp = None
     routes_auth._used_totp_cache.clear()
+    subscriber_billing_guard.clear_billing_cache()
+    subscriber_billing_guard.set_default_row_fetcher_for_tests(None)

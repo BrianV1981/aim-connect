@@ -30,7 +30,10 @@ async def delete_fleet_session(agent_id: str, token: str = Query(None)):
         return JSONResponse({"error": "Read-only token cannot delete sessions"}, status_code=403)
 
     try:
-        email = payload["e"]
+        from subscriber_billing_guard import aenforce_subscriber_entitlement
+
+        email = str(payload["e"]).strip().lower()
+        await aenforce_subscriber_entitlement(email, read_only=False)
 
         workspace_id = resolve_workspace_id_for_email(email)
         legacy_id = legacy_sanitize_email(email)
@@ -51,8 +54,9 @@ async def delete_fleet_session(agent_id: str, token: str = Query(None)):
         if kill_target != agent_id:
             await asyncio.create_subprocess_exec("tmux", "kill-session", "-t", agent_id)
         return {"status": "killed", "agent_id": kill_target}
-        
     except Exception as e:
+        if hasattr(e, "status_code") and hasattr(e, "detail"):
+            return JSONResponse({"error": e.detail}, status_code=e.status_code)
         logger.error(f"Fleet delete error: {e}")
         return JSONResponse({"error": "Token parsing failed"}, status_code=401)
 
@@ -73,7 +77,10 @@ async def get_fleet_sessions(agent_id: str, token: str = Query(None)):
         return JSONResponse({"error": "Token purpose not permitted for fleet TUI routes"}, status_code=403)
 
     try:
-        email = payload["e"]
+        from subscriber_billing_guard import aenforce_subscriber_entitlement, is_truthy_ro_claim
+
+        email = str(payload["e"]).strip().lower()
+        await aenforce_subscriber_entitlement(email, read_only=is_truthy_ro_claim(payload))
 
         workspace_id = resolve_workspace_id_for_email(email)
         legacy_id = legacy_sanitize_email(email)
@@ -83,8 +90,9 @@ async def get_fleet_sessions(agent_id: str, token: str = Query(None)):
 
         # Prefer registry workspace for live tmux naming
         session_prefix = f"agent-{workspace_id}"
-            
     except Exception as e:
+        if hasattr(e, "status_code") and hasattr(e, "detail"):
+            return JSONResponse({"error": e.detail}, status_code=e.status_code)
         return JSONResponse({"error": "Token Parsing Failed"}, status_code=401)
 
 

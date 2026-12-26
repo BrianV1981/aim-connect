@@ -155,6 +155,17 @@ def _scoped_local_ro_binds(home_dir: str) -> list[str]:
     return args
 
 
+def _scoped_gemini_ro_binds(home_dir: str) -> list[str]:
+    """Mount an empty ~/.gemini directory and bind only required runtime binaries/configs (#797 P0-05)."""
+    return [
+        "--dir", f"{home_dir}/.gemini",
+        "--dir", f"{home_dir}/.gemini/antigravity-cli",
+        "--ro-bind-try", f"{home_dir}/.gemini/antigravity-cli/bin", f"{home_dir}/.gemini/antigravity-cli/bin",
+        "--ro-bind-try", f"{home_dir}/.gemini/antigravity-cli/builtin", f"{home_dir}/.gemini/antigravity-cli/builtin",
+        "--ro-bind-try", f"{home_dir}/.gemini/trustedFolders.json", f"{home_dir}/.gemini/trustedFolders.json",
+    ]
+
+
 def build_public_sandbox_bwrap_argv(
     *,
     harness: str,
@@ -171,7 +182,7 @@ def build_public_sandbox_bwrap_argv(
     opencode_variant: str | None = None,
     grok_thinking: str | None = None,
 ) -> list[str]:
-    """Construct explicit shell-free bwrap argv list for Mode B subscriber sandboxes (#347)."""
+    """Construct explicit shell-free bwrap argv list for Mode B subscriber sandboxes (#347, #797 P0-05)."""
     import glob as _glob
 
     from feature_flags import is_bwrap_unshare_net_enabled
@@ -181,13 +192,14 @@ def build_public_sandbox_bwrap_argv(
         raise ValueError(f"Unsupported public harness: {clean_harness!r}")
 
     net_flags = ["--unshare-net"] if is_bwrap_unshare_net_enabled() else []
-    # Mask /tmp, HOME_DIR, and AGENT_WORKSPACES_DIR (even on /opt or /app non-$HOME installs)
-    # ordered shallow-to-deep so parent --tmpfs mounts never shadow nested --tmpfs mounts (#374 / P0-4).
+    # Mask /tmp, HOME_DIR, AIM_CONNECT_ROOT, AUTH_STATE_DIR, and AGENT_WORKSPACES_DIR
+    # (even on /opt, /srv, or /var non-$HOME installs) ordered shallow-to-deep (#374 / #797 P0-05).
     raw_tmpfs_targets: list[str] = ["/tmp", os.path.abspath(home_dir)]
-    if AGENT_WORKSPACES_DIR:
-        ws_root_abs = os.path.abspath(AGENT_WORKSPACES_DIR)
-        if ws_root_abs != "/":
-            raw_tmpfs_targets.append(ws_root_abs)
+    for extra_mask in (AIM_CONNECT_ROOT, getattr(main, "AUTH_STATE_DIR", ""), AGENT_WORKSPACES_DIR):
+        if extra_mask:
+            mask_abs = os.path.abspath(str(extra_mask))
+            if mask_abs != "/":
+                raw_tmpfs_targets.append(mask_abs)
     ws_abs = os.path.abspath(workspace_dir)
     if os.path.basename(ws_abs).startswith("agent-"):
         ws_parent = os.path.dirname(ws_abs)
@@ -235,15 +247,13 @@ def build_public_sandbox_bwrap_argv(
             *_scoped_local_ro_binds(home_dir),
             "--dir", f"{home_dir}/.local/state",
             "--bind", oc_state_dir, f"{home_dir}/.local/state/opencode",
-            "--ro-bind-try", f"{home_dir}/.gemini", f"{home_dir}/.gemini",
+            *_scoped_gemini_ro_binds(home_dir),
             "--ro-bind-try", f"{home_dir}/.opencode", f"{home_dir}/.opencode",
             "--bind", oc_data_dir, f"{home_dir}/.local/share/opencode",
-            "--ro-bind-try", f"{home_dir}/.gemini/antigravity-cli/bin", f"{home_dir}/.gemini/antigravity-cli/bin",
             "--bind", workspace_dir, workspace_dir,
-            "--bind", shared_data_dir, f"{workspace_dir}/shared_database",
+            "--ro-bind", shared_data_dir, f"{workspace_dir}/shared_database",
             "--bind", agent_brain_dir, f"{home_dir}/.gemini/antigravity-cli/brain",
             "--bind", agent_conv_dir, f"{home_dir}/.gemini/antigravity-cli/conversations",
-            "--ro-bind-try", f"{home_dir}/.gemini/trustedFolders.json", f"{home_dir}/.gemini/trustedFolders.json",
             "--bind", f"{agent_brain_dir}/.system_generated/logs", f"{home_dir}/.gemini/antigravity-cli/log",
             "--bind", f"{agent_brain_dir}/.system_generated/crashes", f"{home_dir}/.gemini/antigravity-cli/crashes",
             "--bind", f"{agent_brain_dir}/.system_generated/implicit", f"{home_dir}/.gemini/antigravity-cli/implicit",
@@ -279,7 +289,7 @@ def build_public_sandbox_bwrap_argv(
             "--ro-bind-try", f"{home_dir}/.grok/bin", f"{home_dir}/.grok/bin",
             "--ro-bind-try", f"{home_dir}/.grok/downloads", f"{home_dir}/.grok/downloads",
             "--bind", workspace_dir, workspace_dir,
-            "--bind", shared_data_dir, f"{workspace_dir}/shared_database",
+            "--ro-bind", shared_data_dir, f"{workspace_dir}/shared_database",
         ])
 
     else:
@@ -315,13 +325,11 @@ def build_public_sandbox_bwrap_argv(
 
         extra_mounts.extend([
             *_scoped_local_ro_binds(home_dir),
-            "--ro-bind-try", f"{home_dir}/.gemini", f"{home_dir}/.gemini",
-            "--ro-bind-try", f"{home_dir}/.gemini/antigravity-cli/bin", f"{home_dir}/.gemini/antigravity-cli/bin",
+            *_scoped_gemini_ro_binds(home_dir),
             "--bind", workspace_dir, workspace_dir,
-            "--bind", shared_data_dir, f"{workspace_dir}/shared_database",
+            "--ro-bind", shared_data_dir, f"{workspace_dir}/shared_database",
             "--bind", agent_brain_dir, f"{home_dir}/.gemini/antigravity-cli/brain",
             "--bind", agent_conv_dir, f"{home_dir}/.gemini/antigravity-cli/conversations",
-            "--ro-bind-try", f"{home_dir}/.gemini/trustedFolders.json", f"{home_dir}/.gemini/trustedFolders.json",
             "--bind", f"{agent_brain_dir}/.system_generated/logs", f"{home_dir}/.gemini/antigravity-cli/log",
             "--bind", f"{agent_brain_dir}/.system_generated/crashes", f"{home_dir}/.gemini/antigravity-cli/crashes",
             "--bind", f"{agent_brain_dir}/.system_generated/implicit", f"{home_dir}/.gemini/antigravity-cli/implicit",
@@ -333,6 +341,10 @@ def build_public_sandbox_bwrap_argv(
                 f"{agent_brain_dir}/antigravity-oauth-token",
                 f"{home_dir}/.gemini/antigravity-cli/antigravity-oauth-token",
             ])
+
+    ws_env_path = os.path.join(workspace_dir, ".env")
+    if os.path.isfile(ws_env_path):
+        extra_mounts.extend(["--ro-bind", ws_env_path, ws_env_path])
 
     host_env_file = _write_oneshot_seat_env_file(agent_brain_dir, secret_env)
     sandbox_env_file = (
@@ -435,12 +447,16 @@ def _read_pty_coalesced(
     return b"".join(chunks) if len(chunks) > 1 else first
 
 def resolve_workspace_id_for_email(email: str) -> str:
-    """Map login email → agent_workspaces/agent-{id}/ (#184).
+    """Map login email → agent_workspaces/agent-{id}/ (#184, #797 P1-21 Pt 1).
 
-    Prefer external operators registry (opaque op_* ids) when AIM_LD_SCRIPTS
-    is present on disk. Fallback: sanitize email without warning spam on
-    standalone open-source installations (#205).
+    Rejects decommissioned `legacy_emails` and inactive operators before falling back.
     """
+    from subscriber_billing_guard import resolve_operator_seat_context
+
+    _, is_inactive_or_legacy = resolve_operator_seat_context(email)
+    if is_inactive_or_legacy:
+        raise HTTPException(status_code=403, detail="This operator seat has been deactivated or replaced.")
+
     aim_ld_scripts = os.environ.get(
         "AIM_LD_SCRIPTS",
         os.path.join(os.path.dirname(AIM_CONNECT_ROOT), "aim-ld", "scripts"),

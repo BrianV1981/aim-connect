@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile, File, Request, Query
 from fastapi.responses import HTMLResponse, FileResponse
 from main import (
-    verify_token, require_admin, AGENT_WORKSPACES_DIR, HOME_DIR, atomic_write_0600,
+    AIM_CONNECT_ROOT, verify_token, require_admin, AGENT_WORKSPACES_DIR, HOME_DIR, atomic_write_0600,
 )
 from ws_handler import resolve_workspace_id_for_email, legacy_sanitize_email
 from grok_auth import grok_auth_path, grok_auth_ready, grok_auth_state
@@ -180,7 +180,9 @@ def save_integrations(agent_id: str, req: IntegrationRequest):
     return {"status": "success"}
 
 def _workspace_dir_from_token(token: str, *, require_public_tui: bool = False) -> tuple[str, str]:
-    """JWT email → (workspace_id, absolute workspace dir). Always registry op_*."""
+    """JWT email → (workspace_id, absolute workspace dir). Always registry op_* (#797 P0-01)."""
+    from subscriber_billing_guard import enforce_subscriber_entitlement_sync, is_truthy_ro_claim
+
     payload = _verify_dashboard_jwt(token)
     if require_public_tui:
         from feature_flags import ALLOWED_PUBLIC_TUI_PURPOSES, is_public_tui_ws_enabled
@@ -193,7 +195,8 @@ def _workspace_dir_from_token(token: str, *, require_public_tui: bool = False) -
         purpose = str(payload.get("p") or "").strip()
         if purpose and purpose not in ALLOWED_PUBLIC_TUI_PURPOSES:
             raise HTTPException(status_code=403, detail="Token purpose is not permitted for TUI OAuth routes.")
-    email = payload.get("e") or ""
+    email = str(payload.get("e") or "").strip().lower()
+    enforce_subscriber_entitlement_sync(email, read_only=is_truthy_ro_claim(payload))
     wid = resolve_workspace_id_for_email(email)
     return wid, os.path.join(AGENT_WORKSPACES_DIR, f"agent-{wid}")
 
@@ -237,6 +240,19 @@ async def init_grok_oauth(agent_id: str = "", token: str = "", force: str = ""):
         except Exception:
             pass
     
+    import main as _main
+
+    raw_tmpfs: list[str] = ["/tmp", os.path.abspath(HOME_DIR)]
+    for mask_p in (AIM_CONNECT_ROOT, getattr(_main, "AUTH_STATE_DIR", ""), AGENT_WORKSPACES_DIR):
+        if mask_p:
+            m_abs = os.path.abspath(str(mask_p))
+            if m_abs != "/":
+                raw_tmpfs.append(m_abs)
+    ordered_tmpfs = sorted(dict.fromkeys(raw_tmpfs), key=lambda p: (p.count("/"), len(p)))
+    grok_tmpfs_args: list[str] = []
+    for t_dir in ordered_tmpfs:
+        grok_tmpfs_args.extend(["--tmpfs", t_dir])
+
     grok_argv = [
         "bwrap",
         "--unshare-pid",
@@ -244,14 +260,15 @@ async def init_grok_oauth(agent_id: str = "", token: str = "", force: str = ""):
         "--ro-bind", "/", "/",
         "--dev", "/dev",
         "--proc", "/proc",
-        "--tmpfs", "/tmp",
-        "--tmpfs", HOME_DIR,
+        *grok_tmpfs_args,
         "--dir", f"{HOME_DIR}/.local",
         "--ro-bind-try", f"{HOME_DIR}/.local/bin", f"{HOME_DIR}/.local/bin",
         "--bind", f"{workspace_dir}/grok_data", f"{HOME_DIR}/.grok",
         "--ro-bind-try", f"{HOME_DIR}/.grok/bin", f"{HOME_DIR}/.grok/bin",
         "--ro-bind-try", f"{HOME_DIR}/.grok/downloads", f"{HOME_DIR}/.grok/downloads",
         "--bind", workspace_dir, workspace_dir,
+        "--ro-bind-try", f"{workspace_dir}/shared_database", f"{workspace_dir}/shared_database",
+        "--ro-bind-try", f"{workspace_dir}/.env", f"{workspace_dir}/.env",
         "--chdir", workspace_dir,
         "--",
         f"{HOME_DIR}/.grok/bin/grok",
@@ -380,7 +397,13 @@ async def get_history(agent_id: str, token: str = Query(None), limit: int = Quer
     import html as escape_html
 
     try:
+        from subscriber_billing_guard import aenforce_subscriber_entitlement, is_truthy_ro_claim
+
         payload = _verify_dashboard_jwt(token)
+        await aenforce_subscriber_entitlement(
+            str(payload.get("e") or ""),
+            read_only=is_truthy_ro_claim(payload),
+        )
     except HTTPException as exc:
         safe_detail = escape_html.escape(str(exc.detail or ""), quote=True)
         return HTMLResponse(
@@ -614,9 +637,15 @@ async def download_file(
 
     eff_token = extract_bearer_or_query_token(token=token or "", authorization=authorization)
     try:
+        from subscriber_billing_guard import aenforce_subscriber_entitlement, is_truthy_ro_claim
+
         payload = _verify_dashboard_jwt(
             eff_token,
             allowed_purposes=_ALLOWED_DOWNLOAD_PURPOSES,
+        )
+        await aenforce_subscriber_entitlement(
+            str(payload.get("e") or ""),
+            read_only=is_truthy_ro_claim(payload),
         )
     except HTTPException as exc:
         safe_detail = escape_html.escape(str(exc.detail or ""), quote=True)
