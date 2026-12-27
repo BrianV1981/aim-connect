@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import subprocess as _subprocess
@@ -311,6 +312,28 @@ def get_linux_process_start_epoch(pid: int) -> float | None:
         return None
 
 
+def _parse_tmux_pane_context_output(stdout_text: str) -> tuple[str, str, float | None]:
+    chosen = None
+    for ln in (stdout_text or "").splitlines():
+        parts = ln.split("\t")
+        if len(parts) >= 4:
+            if parts[0] == "1" or chosen is None:
+                chosen = parts
+                if parts[0] == "1":
+                    break
+    if not chosen:
+        return "", "", None
+
+    cmd_low = chosen[1].strip().lower()
+    cwd = chosen[2].strip()
+    try:
+        pid = int(chosen[3].strip())
+    except ValueError:
+        pid = 0
+    vessel = "opencode" if "opencode" in cmd_low else cmd_low
+    return vessel, cwd, get_linux_process_start_epoch(pid)
+
+
 def inspect_tmux_pane_context(session_target: str) -> tuple[str, str, float | None]:
     """Return (detected_vessel, pane_cwd, proc_start_ts) for a tmux session target."""
     clean_target = (session_target or "").strip().lstrip("=").rstrip(":")
@@ -334,26 +357,43 @@ def inspect_tmux_pane_context(session_target: str) -> tuple[str, str, float | No
         return "", "", None
     if res.returncode != 0 or not res.stdout.strip():
         return "", "", None
+    return _parse_tmux_pane_context_output(res.stdout)
 
-    chosen = None
-    for ln in res.stdout.splitlines():
-        parts = ln.split("\t")
-        if len(parts) >= 4:
-            if parts[0] == "1" or chosen is None:
-                chosen = parts
-                if parts[0] == "1":
-                    break
-    if not chosen:
+
+async def ainspect_tmux_pane_context(session_target: str) -> tuple[str, str, float | None]:
+    """Non-blocking asyncio variant of inspect_tmux_pane_context() for FastAPI/WebSocket handlers."""
+    clean_target = (session_target or "").strip().lstrip("=").rstrip(":")
+    if not clean_target:
         return "", "", None
-
-    cmd_low = chosen[1].strip().lower()
-    cwd = chosen[2].strip()
+    proc = None
     try:
-        pid = int(chosen[3].strip())
-    except ValueError:
-        pid = 0
-    vessel = "opencode" if "opencode" in cmd_low else cmd_low
-    return vessel, cwd, get_linux_process_start_epoch(pid)
+        proc = await asyncio.create_subprocess_exec(
+            "tmux",
+            "list-panes",
+            "-t",
+            clean_target,
+            "-F",
+            "#{pane_active}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=1.5)
+    except asyncio.TimeoutError:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        return "", "", None
+    except Exception:
+        return "", "", None
+    if proc.returncode != 0:
+        return "", "", None
+    stdout_text = stdout_b.decode("utf-8", errors="ignore")
+    if not stdout_text.strip():
+        return "", "", None
+    return _parse_tmux_pane_context_output(stdout_text)
 
 
 def build_opencode_bwrap_skill_bind_args(home_dir: str, oc_cfg_dir: str) -> list[str]:

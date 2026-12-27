@@ -56,12 +56,25 @@ SAFE_MASTER_COLUMNS: tuple[str, ...] = (
     "first_seen", "last_seen", "removed_date", "url", "signal_date_loopnet",
     "news_match", "news_source", "news_headline", "news_url", "news_address_quality",
     "signal_date_news",
-    # Property, Water & Scoring Metadata
+    # Property, Water, Vertical & Scoring Metadata
     "anticipated_opening", "feed_summary", "seats", "price", "property_type",
     "dor_use_code", "dor_description", "lnd_sqfoot", "sales_angle", "consultant_pitch",
     "capacity_mgd", "expiration_date", "impacted_utility", "lead_score", "conviction_score",
     "conviction_tier", "conviction_factors", "signal_modules", "date_discovered",
     "last_updated_date",
+    # WaaS, MFDV, Hospitality & Water-Permit Metadata (P1-23 lockstep with aim-mcp)
+    "waas_vertical", "vertical", "estimated_team_size", "footprint_type",
+    "has_website", "has_gbp", "has_facebook", "has_instagram", "has_yelp", "has_linkedin",
+    "is_startup_opportunity", "suggested_domain",
+    "x_url", "bluesky_url", "youtube_url", "threads_url", "alignable_url", "nextdoor_url",
+    "mfdv_segment", "mfdv_badge", "mfdv_angles",
+    "is_commissary_hub", "commissary_address", "commissary_tenant_count",
+    "hospitality_venue_type", "hospitality_angles", "venue_mode_badge",
+    "primary_status_code", "secondary_status_code", "license_expiry_date",
+    "last_inspection_date", "multi_unit_flag",
+    "permit_id", "facility_id", "key_date", "latest_signal_date", "source_date",
+    "source_url", "work_description", "contractor_name", "signal_date_cre",
+    "signal_tier", "signal_delta_note",
 )
 
 SAFE_MASTER_COLUMNS_SET = frozenset(c.lower() for c in SAFE_MASTER_COLUMNS)
@@ -72,11 +85,12 @@ RAW_QUERY_ALLOWED_DOSSIER_COLUMNS = SAFE_DOSSIER_COLUMNS_SET
 SAFE_WATER_ORG_COLUMNS_SET = frozenset({
     "org_id", "org_name", "entity_type", "county", "city", "zip", "address",
     "official_website", "official_phone", "emergency_phone", "permit_count",
-    "verification_status", "contact_count",
+    "verification_status", "contact_count", "active_permits_json",
 })
 SAFE_WATER_CONTACT_COLUMNS_SET = frozenset({
-    "org_id", "org_name", "county", "city", "contact_rank", "full_name", "role_title",
-    "department", "email", "phone", "linkedin_url", "bio_summary", "source_url", "source_type",
+    "org_id", "org_name", "county", "city", "contact_key", "contact_rank", "full_name",
+    "role_title", "department", "email", "phone", "linkedin_url", "bio_summary",
+    "source_url", "source_type", "is_active",
 })
 
 ALLOWED_TABLES = frozenset({
@@ -472,6 +486,11 @@ def execute_safe_joshua_sql(
             if hasattr(conn, "enable_load_extension"):
                 try:
                     conn.enable_load_extension(False)
+                except Exception:
+                    pass
+            if raw_user_query and hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
+                try:
+                    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2_000_000)
                 except Exception:
                     pass
             secret_view: str | None = None

@@ -1,5 +1,4 @@
 import asyncio
-import subprocess
 import logging
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
@@ -96,10 +95,31 @@ async def get_fleet_sessions(agent_id: str, token: str = Query(None)):
         return JSONResponse({"error": "Token Parsing Failed"}, status_code=401)
 
 
-    result = subprocess.run(["tmux", "ls", "-F", "#{session_name}"], capture_output=True, text=True)
     sessions = []
-    if result.returncode == 0:
-        for line in result.stdout.splitlines():
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "tmux",
+            "ls",
+            "-F",
+            "#{session_name}",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+    except asyncio.TimeoutError:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        return {"sessions": sessions}
+    except Exception:
+        return {"sessions": sessions}
+
+    if proc.returncode == 0:
+        for line in stdout_b.decode("utf-8", errors="ignore").splitlines():
             # Match only sub-sessions like agent-{id}-chat-123, exclude primary harness session
             if line and line.startswith(f"{session_prefix}-"):
                 sub_id_part = line[len(f"{session_prefix}-"):]

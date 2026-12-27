@@ -79,9 +79,9 @@ from opencode_providers import (
     write_opencode_user_config,
 )
 from opencode_skills import (
+    ainspect_tmux_pane_context,
     build_opencode_bwrap_skill_bind_args,
     build_opencode_bwrap_skill_binds,
-    inspect_tmux_pane_context,
     translate_opencode_skill_slash,
 )
 import logging
@@ -834,7 +834,7 @@ async def execute_bracketed_paste(
 
     translated_skill_prompt = False
     if normalized.startswith("/"):
-        det_vessel, pane_cwd, proc_start_ts = inspect_tmux_pane_context(session_name)
+        det_vessel, pane_cwd, proc_start_ts = await ainspect_tmux_pane_context(session_name)
         if det_vessel == "opencode":
             original = normalized
             normalized = translate_opencode_skill_slash(
@@ -1081,6 +1081,15 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                     ) and not is_admin_cli_email_allowed(jwt_operator_email):
                         logger.warning("Rejected unallowlisted admin-cli WS request for %s", jwt_operator_email)
                         await websocket.close(code=4003, reason="admin-cli harness requires operator allowlist")
+                        return
+                    from subscriber_billing_guard import aenforce_subscriber_entitlement
+
+                    try:
+                        await aenforce_subscriber_entitlement(jwt_operator_email, read_only=False)
+                    except HTTPException as billing_exc:
+                        reason_txt = str(billing_exc.detail or "Billing entitlement required")[:120]
+                        logger.warning("Rejected /ws Mode B JWT for %s: %s", jwt_operator_email, reason_txt)
+                        await websocket.close(code=4003, reason=reason_txt)
                         return
                     secret = get_gateway_signing_secret()
                     authenticated = True
@@ -1419,7 +1428,7 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
                     watch_roots.append(opencode_data_dir)
                     if os.path.exists(opencode_db_path):
                         try:
-                            opencode_last_ts = opencode_max_part_ts(opencode_db_path)
+                            opencode_last_ts = await asyncio.to_thread(opencode_max_part_ts, opencode_db_path)
                         except Exception as e:
                             logger.warning(f"OpenCode cursor seed failed: {e}")
             except Exception as e:

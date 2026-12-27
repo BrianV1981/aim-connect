@@ -319,6 +319,30 @@ def _resolve_seat_context(
             detail="Read-only mirror session cannot modify customer workspace state.",
         )
     enforce_subscriber_entitlement_sync(email, read_only=is_ro)
+    return _finalize_seat_context(email, raw_tok, is_ro=is_ro)
+
+
+async def _aresolve_seat_context(
+    token: str = "",
+    authorization: str | None = None,
+    *,
+    require_writable: bool = False,
+) -> tuple[str, str, Path, str]:
+    """Async variant of _resolve_seat_context using non-blocking billing lookup (#801 P1-20)."""
+    from subscriber_billing_guard import aenforce_subscriber_entitlement
+
+    email, raw_tok = verify_analyst_jwt(token=token, authorization=authorization)
+    is_ro = _is_token_read_only(raw_tok)
+    if require_writable and is_ro:
+        raise HTTPException(
+            status_code=403,
+            detail="Read-only mirror session cannot modify customer workspace state.",
+        )
+    await aenforce_subscriber_entitlement(email, read_only=is_ro)
+    return _finalize_seat_context(email, raw_tok, is_ro=is_ro)
+
+
+def _finalize_seat_context(email: str, raw_tok: str, *, is_ro: bool) -> tuple[str, str, Path, str]:
     wid = re.sub(r"[^a-zA-Z0-9_-]", "_", resolve_workspace_id_for_email(email))
     if not wid or ".." in wid:
         raise HTTPException(status_code=400, detail="Invalid workspace identifier")
@@ -3822,7 +3846,7 @@ async def joshua_bootstrap(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """<50ms zero-tmux subscriber bootstrap returning workspace edition, quota, profile & 5-gen stream."""
-    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    seat_email, operator_id, ws_dir, raw_token = await _aresolve_seat_context(token=token, authorization=authorization)
     is_ro = _is_token_read_only(raw_token)
     signed_quota_limit = _extract_signed_quota_limit(raw_token)
     payload = await _run_joshua_io(
@@ -3844,7 +3868,7 @@ async def get_joshua_continuous_stream(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Return the last N baton-pass generations stitched chronologically for seamless scroll-up."""
-    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    seat_email, operator_id, ws_dir, raw_token = await _aresolve_seat_context(token=token, authorization=authorization)
     return await _run_joshua_io(
         _get_stream_payload,
         ws_dir,
@@ -3861,7 +3885,7 @@ async def get_joshua_history_vault(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Return full Baton-Relay chain and all recorded generations for the History Vault."""
-    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    seat_email, operator_id, ws_dir, raw_token = await _aresolve_seat_context(token=token, authorization=authorization)
     return await _run_joshua_io(
         _get_history_vault_payload,
         ws_dir,
@@ -3879,7 +3903,7 @@ async def search_joshua_history_vault(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Full-text FTS5 search across all active and sealed generations for this subscriber."""
-    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    seat_email, operator_id, ws_dir, raw_token = await _aresolve_seat_context(token=token, authorization=authorization)
     is_ro = _is_token_read_only(raw_token)
     hits = await _run_joshua_io(
         lambda: _search_seat_history_fts(ws_dir, operator_id, seat_email, q, limit, read_only=is_ro)
@@ -3894,7 +3918,7 @@ async def get_joshua_history_generation_turns(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Return paired Operator/Agent turns for any generation card in the History Vault."""
-    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    seat_email, operator_id, ws_dir, raw_token = await _aresolve_seat_context(token=token, authorization=authorization)
     is_ro = _is_token_read_only(raw_token)
     return await _run_joshua_io(
         lambda: _get_generation_turns(ws_dir, operator_id, seat_email, thread_id, read_only=is_ro)
@@ -3907,7 +3931,7 @@ async def list_joshua_threads(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    seat_email, operator_id, ws_dir, raw_token = await _aresolve_seat_context(token=token, authorization=authorization)
     return {
         "threads": _list_threads_for_seat(
             ws_dir,
@@ -3925,7 +3949,7 @@ async def create_joshua_thread(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(
+    seat_email, operator_id, ws_dir, _ = await _aresolve_seat_context(
         token=token,
         authorization=authorization,
         require_writable=True,
@@ -3964,7 +3988,7 @@ async def get_joshua_thread(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(token=token, authorization=authorization)
+    seat_email, operator_id, ws_dir, raw_token = await _aresolve_seat_context(token=token, authorization=authorization)
     is_ro = _is_token_read_only(raw_token)
     if is_ro and not (ws_dir / "conversations.db").is_file():
         raise HTTPException(status_code=404, detail="Thread not found")
@@ -4007,7 +4031,7 @@ async def patch_joshua_thread(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(
+    seat_email, operator_id, ws_dir, _ = await _aresolve_seat_context(
         token=token,
         authorization=authorization,
         require_writable=True,
@@ -4043,7 +4067,7 @@ async def delete_joshua_thread(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    seat_email, operator_id, ws_dir, _ = _resolve_seat_context(
+    seat_email, operator_id, ws_dir, _ = await _aresolve_seat_context(
         token=token,
         authorization=authorization,
         require_writable=True,
@@ -4072,7 +4096,7 @@ async def get_joshua_profile(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    _, _, ws_dir, _ = await _aresolve_seat_context(token=token, authorization=authorization)
     return {"profile": read_rep_profile_data(ws_dir)}
 
 
@@ -4082,7 +4106,7 @@ async def put_joshua_profile(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization, require_writable=True)
+    _, _, ws_dir, _ = await _aresolve_seat_context(token=token, authorization=authorization, require_writable=True)
     saved = await save_rep_profile_data(ws_dir, req)
     return {"ok": True, "profile": saved}
 
@@ -4092,7 +4116,7 @@ async def delete_joshua_profile(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization, require_writable=True)
+    _, _, ws_dir, _ = await _aresolve_seat_context(token=token, authorization=authorization, require_writable=True)
     cleared = await clear_rep_profile_data(ws_dir)
     return {"ok": True, "profile": cleared}
 
@@ -4102,7 +4126,7 @@ async def get_joshua_macros(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization)
+    _, _, ws_dir, _ = await _aresolve_seat_context(token=token, authorization=authorization)
     return {"macros": read_seat_macros(ws_dir)}
 
 
@@ -4112,7 +4136,7 @@ async def put_joshua_macros(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _, _, ws_dir, _ = _resolve_seat_context(token=token, authorization=authorization, require_writable=True)
+    _, _, ws_dir, _ = await _aresolve_seat_context(token=token, authorization=authorization, require_writable=True)
     saved = await _run_joshua_io(save_seat_macros, ws_dir, req.macros)
     return {"ok": True, "macros": saved}
 
@@ -4122,7 +4146,7 @@ async def get_joshua_slash_commands(
     token: str = Query(""),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _resolve_seat_context(token=token, authorization=authorization)
+    await _aresolve_seat_context(token=token, authorization=authorization)
     return {"commands": JOSHUA_SLASH_COMMANDS}
 
 
@@ -4133,7 +4157,7 @@ async def export_joshua_table_endpoint(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Zero-turn-cost 1-click CSV / XLSX table export from inline chat table previews."""
-    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(
+    seat_email, operator_id, ws_dir, raw_token = await _aresolve_seat_context(
         token=token,
         authorization=authorization,
         require_writable=True,
@@ -4186,7 +4210,7 @@ async def list_joshua_tts_voices(
 ) -> dict[str, Any]:
     from routes_sessions import list_installed_tts_voices
 
-    _resolve_seat_context(token=token, authorization=authorization)
+    await _aresolve_seat_context(token=token, authorization=authorization)
     return {"voices": list_installed_tts_voices()}
 
 
@@ -4199,7 +4223,7 @@ async def synthesize_joshua_tts(
     """Subscriber JWT-authenticated Neural TTS delegating to shared routes_sessions helper (#357)."""
     from routes_sessions import synthesize_speech_response
 
-    _resolve_seat_context(token=token, authorization=authorization)
+    await _aresolve_seat_context(token=token, authorization=authorization)
     return await synthesize_speech_response(req.text, req.voice, max_chars=3000)
 
 
@@ -4460,7 +4484,7 @@ async def get_joshua_turn_status(
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Lightweight (~150-byte) turn status & completion resume endpoint (#381 / aim-ld#665)."""
-    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(
+    seat_email, operator_id, ws_dir, raw_token = await _aresolve_seat_context(
         token=token,
         authorization=authorization,
     )
@@ -4495,7 +4519,7 @@ async def stream_joshua_turn_events(
     authorization: str | None = Header(default=None),
 ):
     """Re-attach an SSE consumer to an in-flight or completed `turn_id` from `after_seq` (#381)."""
-    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(
+    seat_email, operator_id, ws_dir, raw_token = await _aresolve_seat_context(
         token=token,
         authorization=authorization,
     )
@@ -4620,7 +4644,7 @@ async def joshua_chat_turn(
     x_joshua_byok_key: str | None = Header(default=None),
 ):
     """Execute a native zero-tmux JOSHUA analyst turn backed by persistent `turn_id` Async Run state (#381)."""
-    seat_email, operator_id, ws_dir, raw_token = _resolve_seat_context(
+    seat_email, operator_id, ws_dir, raw_token = await _aresolve_seat_context(
         token=token,
         authorization=authorization,
         require_writable=True,
@@ -4904,16 +4928,90 @@ async def joshua_chat_turn(
             built_prompt,
         )
 
-    (
-        tid,
-        gen_number,
-        is_new_thread,
-        thread_title,
-        handoff_armed_at_start,
-        prior_history,
-        _user_msg_id,
-        system_prompt,
-    ) = await _run_joshua_io(_prepare_turn_sync)
+    seat_lock = _get_seat_turn_lock(operator_id)
+    await seat_lock.acquire()
+    lock_handed_off = False
+    try:
+        # Re-check idempotent turn_id under seat_lock so concurrent retries never race
+        # through _prepare_turn_sync (preventing quota over-burn & SQLite IntegrityError 500s — #801 P1-20).
+        if has_client_turn_id:
+            existing_row_locked = await _run_joshua_io(
+                _load_turn_status_sync,
+                ws_dir,
+                operator_id,
+                seat_email,
+                turn_id,
+                read_only=False,
+                is_live_in_memory=((operator_id, turn_id) in _ACTIVE_TURN_RUNS),
+            )
+            if existing_row_locked is not None:
+                if existing_row_locked["status"] == "completed" and existing_row_locked.get("done"):
+                    done_cached = existing_row_locked["done"]
+                    if not req.stream:
+                        return done_cached
+
+                    async def _replay_completed_locked():
+                        yield _sse_pack(
+                            "turn",
+                            {
+                                "turn_id": turn_id,
+                                "thread_id": existing_row_locked["thread_id"],
+                                "gen_number": existing_row_locked["gen_number"],
+                                "status": "completed",
+                            },
+                        )
+                        yield _sse_pack("done", done_cached)
+
+                    return StreamingResponse(
+                        _replay_completed_locked(),
+                        media_type="text/event-stream",
+                        headers={
+                            "Cache-Control": "no-cache, no-transform",
+                            "X-Accel-Buffering": "no",
+                            "X-Joshua-Turn-Id": turn_id,
+                        },
+                    )
+                if existing_row_locked["status"] == "error":
+                    err_cached = existing_row_locked.get("error_message") or "Turn failed."
+                    if not req.stream:
+                        raise HTTPException(status_code=500, detail=err_cached)
+
+                    async def _replay_error_locked():
+                        yield _sse_pack(
+                            "turn",
+                            {
+                                "turn_id": turn_id,
+                                "thread_id": existing_row_locked["thread_id"],
+                                "gen_number": existing_row_locked["gen_number"],
+                                "status": "error",
+                            },
+                        )
+                        yield _sse_pack("error", {"status_code": 500, "message": err_cached})
+
+                    return StreamingResponse(
+                        _replay_error_locked(),
+                        media_type="text/event-stream",
+                        headers={
+                            "Cache-Control": "no-cache, no-transform",
+                            "X-Accel-Buffering": "no",
+                            "X-Joshua-Turn-Id": turn_id,
+                        },
+                    )
+
+        (
+            tid,
+            gen_number,
+            is_new_thread,
+            thread_title,
+            handoff_armed_at_start,
+            prior_history,
+            _user_msg_id,
+            system_prompt,
+        ) = await _run_joshua_io(_prepare_turn_sync)
+        lock_handed_off = True
+    finally:
+        if not lock_handed_off:
+            seat_lock.release()
 
     effective_llm_user_text = _expand_slash_skill_directive(user_text)
     llm_messages: list[dict[str, Any]] = [
@@ -5226,34 +5324,34 @@ async def joshua_chat_turn(
         await _run_joshua_io(_finalize_turn_row_sync)
         yield ("done", done_payload_out)
 
-    seat_lock = _get_seat_turn_lock(operator_id)
-    turn_run = _ActiveTurnRun(
-        turn_id=turn_id,
-        operator_id=operator_id,
-        seat_email=seat_email,
-        thread_id=tid,
-        gen_number=gen_number,
-        created_at=now,
-        updated_at=now,
-    )
-    turn_run.events.append(
-        (
-            0,
-            "turn",
-            {
-                "turn_id": turn_id,
-                "thread_id": tid,
-                "gen_number": gen_number,
-                "status": "running",
-            },
+    task_spawned = False
+    try:
+        turn_run = _ActiveTurnRun(
+            turn_id=turn_id,
+            operator_id=operator_id,
+            seat_email=seat_email,
+            thread_id=tid,
+            gen_number=gen_number,
+            created_at=now,
+            updated_at=now,
         )
-    )
-    _ACTIVE_TURN_RUNS[(operator_id, turn_id)] = turn_run
-    turn_wall_timeout_s = _resolve_turn_timeout_s()
+        turn_run.events.append(
+            (
+                0,
+                "turn",
+                {
+                    "turn_id": turn_id,
+                    "thread_id": tid,
+                    "gen_number": gen_number,
+                    "status": "running",
+                },
+            )
+        )
+        _ACTIVE_TURN_RUNS[(operator_id, turn_id)] = turn_run
+        turn_wall_timeout_s = _resolve_turn_timeout_s()
 
-    async def _drive_turn_in_background() -> None:
-        async def _locked_work() -> None:
-            async with seat_lock:
+        async def _drive_turn_in_background() -> None:
+            async def _locked_work() -> None:
                 async for ev_type, ev_data in _execute_agent_loop_events():
                     now_ev = time.time()
                     turn_run.updated_at = now_ev
@@ -5288,43 +5386,51 @@ async def joshua_chat_turn(
                         turn_run.events.append((seq_n, ev_type, ev_data))
                         turn_run.cond.notify_all()
 
-        try:
-            await asyncio.wait_for(_locked_work(), timeout=turn_wall_timeout_s)
-        except HTTPException as http_exc:
-            err_msg = str(http_exc.detail)
-            turn_run.status = "error"
-            turn_run.error = (http_exc.status_code, err_msg)
-            await _run_joshua_io(_mark_turn_error_sync, ws_dir, turn_id, err_msg)
-            async with turn_run.cond:
-                seq_n = len(turn_run.events)
-                turn_run.events.append((seq_n, "error", {"status_code": http_exc.status_code, "message": err_msg}))
-                turn_run.cond.notify_all()
-        except asyncio.TimeoutError:
-            err_msg = "J.O.S.H.U.A. turn timed out while querying upstream intelligence."
-            turn_run.status = "error"
-            turn_run.error = (504, err_msg)
-            await _run_joshua_io(_mark_turn_error_sync, ws_dir, turn_id, err_msg)
-            async with turn_run.cond:
-                seq_n = len(turn_run.events)
-                turn_run.events.append((seq_n, "error", {"status_code": 504, "message": err_msg}))
-                turn_run.cond.notify_all()
-        except Exception as exc:
-            logger.error("Unhandled JOSHUA background turn error for %s (%s): %s", operator_id, turn_id, exc)
-            err_msg = "J.O.S.H.U.A. encountered an unexpected error."
-            turn_run.status = "error"
-            turn_run.error = (500, err_msg)
-            await _run_joshua_io(_mark_turn_error_sync, ws_dir, turn_id, err_msg)
-            async with turn_run.cond:
-                seq_n = len(turn_run.events)
-                turn_run.events.append((seq_n, "error", {"status_code": 500, "message": err_msg}))
-                turn_run.cond.notify_all()
-        finally:
-            _ACTIVE_TURN_RUNS.pop((operator_id, turn_id), None)
-            async with turn_run.cond:
-                turn_run.finished = True
-                turn_run.cond.notify_all()
+            try:
+                await asyncio.wait_for(_locked_work(), timeout=turn_wall_timeout_s)
+            except HTTPException as http_exc:
+                err_msg = str(http_exc.detail)
+                turn_run.status = "error"
+                turn_run.error = (http_exc.status_code, err_msg)
+                await _run_joshua_io(_mark_turn_error_sync, ws_dir, turn_id, err_msg)
+                async with turn_run.cond:
+                    seq_n = len(turn_run.events)
+                    turn_run.events.append((seq_n, "error", {"status_code": http_exc.status_code, "message": err_msg}))
+                    turn_run.cond.notify_all()
+            except asyncio.TimeoutError:
+                err_msg = "J.O.S.H.U.A. turn timed out while querying upstream intelligence."
+                turn_run.status = "error"
+                turn_run.error = (504, err_msg)
+                await _run_joshua_io(_mark_turn_error_sync, ws_dir, turn_id, err_msg)
+                async with turn_run.cond:
+                    seq_n = len(turn_run.events)
+                    turn_run.events.append((seq_n, "error", {"status_code": 504, "message": err_msg}))
+                    turn_run.cond.notify_all()
+            except Exception as exc:
+                logger.error("Unhandled JOSHUA background turn error for %s (%s): %s", operator_id, turn_id, exc)
+                err_msg = "J.O.S.H.U.A. encountered an unexpected error."
+                turn_run.status = "error"
+                turn_run.error = (500, err_msg)
+                await _run_joshua_io(_mark_turn_error_sync, ws_dir, turn_id, err_msg)
+                async with turn_run.cond:
+                    seq_n = len(turn_run.events)
+                    turn_run.events.append((seq_n, "error", {"status_code": 500, "message": err_msg}))
+                    turn_run.cond.notify_all()
+            finally:
+                try:
+                    _ACTIVE_TURN_RUNS.pop((operator_id, turn_id), None)
+                    async with turn_run.cond:
+                        turn_run.finished = True
+                        turn_run.cond.notify_all()
+                finally:
+                    seat_lock.release()
 
-    turn_run.task = asyncio.create_task(_drive_turn_in_background())
+        turn_run.task = asyncio.create_task(_drive_turn_in_background())
+        task_spawned = True
+    finally:
+        if not task_spawned:
+            _ACTIVE_TURN_RUNS.pop((operator_id, turn_id), None)
+            seat_lock.release()
 
     if not req.stream:
         async with turn_run.cond:

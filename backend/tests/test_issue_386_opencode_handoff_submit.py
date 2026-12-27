@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -96,7 +96,7 @@ def _run_ws_paste(pane_capture: str, text: str, *, translated: str | None = None
     with (
         patch("ws_handler.asyncio.create_subprocess_exec", side_effect=fake_exec),
         patch("ws_handler.asyncio.sleep", side_effect=fake_sleep),
-        patch("ws_handler.inspect_tmux_pane_context", return_value=("opencode", "/tmp", time.time())),
+        patch("ws_handler.ainspect_tmux_pane_context", new=AsyncMock(return_value=("opencode", "/tmp", time.time()))),
         patch("ws_handler.translate_opencode_skill_slash", side_effect=translate_side_effect),
     ):
         ok = asyncio.run(
