@@ -345,10 +345,11 @@ def _scrub_row(
 ) -> dict[str, Any]:
     if table_hint == "daily_dossiers":
         return {k: v for k, v in raw_row.items() if k.lower() in SAFE_DOSSIER_COLUMNS_SET}
-    if table_hint == "water_crm_organizations":
-        return {k: v for k, v in raw_row.items() if k.lower() in SAFE_WATER_ORG_COLUMNS_SET}
-    if table_hint == "water_crm_contacts":
-        return {k: v for k, v in raw_row.items() if k.lower() in SAFE_WATER_CONTACT_COLUMNS_SET}
+    if not raw_user_query:
+        if table_hint == "water_crm_organizations":
+            return {k: v for k, v in raw_row.items() if k.lower() in SAFE_WATER_ORG_COLUMNS_SET}
+        if table_hint == "water_crm_contacts":
+            return {k: v for k, v in raw_row.items() if k.lower() in SAFE_WATER_CONTACT_COLUMNS_SET}
 
     if raw_user_query:
         out: dict[str, Any] = {}
@@ -357,7 +358,7 @@ def _scrub_row(
             if kl in disallowed_physical_cols or kl in {"muted", "in_contract_territory"}:
                 continue
             out[k] = v
-        if out.get("address") and "google_maps_url" not in out:
+        if table_hint == "master_leads" and out.get("address") and "google_maps_url" not in out:
             gmap = build_google_maps_url(
                 business_name=out.get("business_name", ""),
                 address=out.get("address", ""),
@@ -459,7 +460,19 @@ def execute_safe_joshua_sql(
 
     ordered_master_cols = list(_get_table_columns(db_path, "master_leads"))
     master_cols = {c.lower() for c in ordered_master_cols}
-    disallowed_physical_cols = master_cols - SAFE_MASTER_COLUMNS_SET
+    water_org_cols = {c.lower() for c in _get_table_columns(db_path, "water_crm_organizations")}
+    water_contact_cols = {c.lower() for c in _get_table_columns(db_path, "water_crm_contacts")}
+    water_safe_union = SAFE_WATER_ORG_COLUMNS_SET | SAFE_WATER_CONTACT_COLUMNS_SET
+    water_disallowed = (
+        (water_org_cols - SAFE_WATER_ORG_COLUMNS_SET)
+        | (water_contact_cols - SAFE_WATER_CONTACT_COLUMNS_SET)
+    ) - water_safe_union
+    if table_hint in ("water_crm_organizations", "water_crm_contacts"):
+        disallowed_physical_cols = water_disallowed
+    else:
+        disallowed_physical_cols = (master_cols - SAFE_MASTER_COLUMNS_SET) | (
+            water_disallowed - SAFE_MASTER_COLUMNS_SET
+        )
 
     # Issue #585, #753 & #797 P0-04: Enforce muted!='1' and in_contract_territory!='0'
     # via an unflattened `TEMP VIEW master_leads` + view-backed `set_authorizer`.

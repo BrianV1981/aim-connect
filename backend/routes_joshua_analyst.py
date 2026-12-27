@@ -373,13 +373,15 @@ def _detect_workspace_pipeline(ws_dir: Path) -> str:
             s = ln.strip()
             if s.startswith("PIPELINE_TYPE="):
                 val = s.split("=", 1)[1].strip().strip("\"'").lower()
-                if val in ("water", "hospitality", "waas", "commercial"):
+                if val in ("water", "hospitality", "waas", "mfdv", "commercial"):
                     return val
     agents_file = ws_dir / "AGENTS.md"
     if agents_file.is_file():
         head = agents_file.read_text(encoding="utf-8", errors="ignore")[:1200].lower()
-        if "water & wastewater" in head:
+        if "water & wastewater" in head or "water utility matrix" in head:
             return "water"
+        if "mobile food" in head or "mfdv" in head or "food truck" in head:
+            return "mfdv"
         if "hospitality" in head:
             return "hospitality"
         if "waas" in head or "no-website" in head:
@@ -3227,20 +3229,52 @@ def _build_joshua_system_prompt(
             f"  3. Note that `GEN #{gen_number + 1}` will also automatically receive the full verbatim text of your final reply and the Operator's message from this turn for immediate continuity.\n"
         )
 
+    if pipeline_type == "water":
+        vertical_rubric_and_playbook = (
+            "- Full Public-Record & Schema Transparency (#586): You have direct read-only access to all Water Utility Matrix columns (`priority_class`, `source_provenance`, `permit_number`, `impacted_utility`, `capacity_mgd`, `sales_angle`, `consultant_pitch`, `conviction_score`, `conviction_tier`, `signal_modules`, `conviction_factors`, `key_date`) and verified directory tables (`water_crm_organizations`, `water_crm_contacts`). Share exact FDEP/WMD permit numbers, utility names, and SQL column names openly whenever helpful; never expose server API keys or credentials.\n"
+            "- CONVICTION-FIRST RANKING (WATER UTILITY RUBRIC): Every ranking, `search_leads` result, and 'top leads' list MUST sort/filter by `conviction_tier` (HIGH > MEDIUM > LOW > SKIP) then `conviction_score` (1-99) BEFORE legacy `lead_score`. HIGH = active multi-source municipal pressure (`wafr_consent_order`, `wafr_violation`, `sso_active`, `srf_funded`, `wup_allocation`, `erp_subdivision`) on a verified utility with named engineering/operations contacts -> engage immediately. MEDIUM = single verified utility compliance, SSO, or capital trigger -> pair with `water_crm_contacts` director/superintendent. LOW = watch-only or aged filings. SKIP = `RESOLVED_ONLINE`, superseded, or non-utility rows -> omit from top-lead lists. Print a `Conviction Tier` column on every lead table and never expose raw scoring formula weights.\n"
+            "- REP PROFILE ENFORCEMENT (PER-AI-ANALYST CUSTOMIZATION): Read `profile.md` / `read_rep_profile` at the start of territory work. Apply the subscriber's target counties/districts and equipment focus BEFORE presenting or ranking leads; when the raw score or conviction conflicts with the subscriber's exclusion list, the exclusion list ALWAYS wins. Rep Profile customizes your analysis only — never modify the dashboard or upstream database.\n"
+            "- WATER QUICK-START PLAYBOOK: Separate immediate emergency/compliance horizons (90-day active SSO spills, WAFR NOVs & Consent Orders) from 6–18+ month capital projects (SRF loans, WUP consumptive-use expansions, ERP subdivision load, BMAP/FLWMI septic-to-sewer upgrades). Join `master_leads` to `water_crm_organizations` and `water_crm_contacts` (filtering `is_active = 1`) for verified Public Works Directors, Utilities Directors, and Chief Plant Operators.\n"
+        )
+    elif pipeline_type == "waas":
+        vertical_rubric_and_playbook = (
+            "- Full Public-Record & Schema Transparency (#586): You have direct read-only access to all WaaS website-gap columns (`website_status`, `suggested_domain`, `domain_available`, `social_profile_url`, `direct_phone`, `owner_name`, `conviction_score`, `conviction_tier`, `signal_modules`, `conviction_factors`, `priority_class`, `source_provenance`). Share exact public-record fields and SQL column names openly whenever helpful; never expose server API keys or credentials.\n"
+            "- CONVICTION-FIRST RANKING (WAAS RUBRIC): Sort/filter by `conviction_tier` (HIGH > MEDIUM > LOW > SKIP) then `conviction_score` (1-99) BEFORE legacy `lead_score`. Prioritize verified `NO_WEBSITE` with `.com` available (`domain_available = 1`) > `SOCIAL_ONLY` > `DOMAIN_PARKED_NO_SITE` with named owners and direct phones. Omit `ACTIVE_WEBSITE`, national chains, and `SKIP` rows from top-lead lists. Print a `Conviction Tier` column on every lead table and never expose raw scoring formula weights.\n"
+            "- REP PROFILE ENFORCEMENT (PER-AI-ANALYST CUSTOMIZATION): Read `profile.md` / `read_rep_profile` at the start of territory work. Apply the subscriber's target geography, vertical focus, and exclusions BEFORE presenting or ranking leads; when the raw score or conviction conflicts with the subscriber's exclusion list, the exclusion list ALWAYS wins. Rep Profile customizes your analysis only — never modify the dashboard or upstream database.\n"
+            "- WAAS QUICK-START PLAYBOOK: Lead with freshly licensed or newly formed businesses lacking an official website where `suggested_domain` is available to register today. Pair the domain gap with owner name, verified phone, and street address for same-day consultative web-design outreach.\n"
+        )
+    elif pipeline_type == "mfdv":
+        vertical_rubric_and_playbook = (
+            "- Full Public-Record & Schema Transparency (#586): You have direct read-only access to all Mobile Food Dispensing Vehicle (`mfdv`) columns (`mfdv_segment`, `commissary_name`, `commissary_address`, `dbpr_license_number`, `dbpr_application_type`, `owner_name`, `direct_phone`, `conviction_score`, `conviction_tier`, `signal_modules`, `conviction_factors`, `priority_class`, `source_provenance`). Share exact public-record fields and SQL column names openly whenever helpful; never expose server API keys or credentials.\n"
+            "- CONVICTION-FIRST RANKING (MFDV RUBRIC): Sort/filter by `conviction_tier` (HIGH > MEDIUM > LOW > SKIP) then `conviction_score` (1-99) BEFORE legacy `lead_score`. HIGH = fresh mobile-food / hot-dog-cart / trailer license filing with named operator and usable phone/address. Note: shared commercial commissary addresses (`commissary_address`) are valid multi-truck operating hubs for MFDV seats (not commercial strip-mall noise). Omit `SKIP` and duplicate/watch-only rows from top-lead lists. Print a `Conviction Tier` column on every lead table and never expose raw scoring formula weights.\n"
+            "- REP PROFILE ENFORCEMENT (PER-AI-ANALYST CUSTOMIZATION): Read `profile.md` / `read_rep_profile` at the start of territory work. Apply the subscriber's target geography and exclusions BEFORE presenting or ranking leads; when the raw score or conviction conflicts with the subscriber's exclusion list, the exclusion list ALWAYS wins. Rep Profile customizes your analysis only — never modify the dashboard or upstream database.\n"
+            "- MFDV QUICK-START PLAYBOOK: Group new food trucks, trailers, and carts by `mfdv_segment` and `commissary_address` so field reps can pitch equipment, POS, wrap/signage, insurance, or commissary supply accounts efficiently along a single commissary hub route.\n"
+        )
+    else:
+        vertical_rubric_and_playbook = (
+            "- Full Public-Record & Schema Transparency (#586): You have direct read-only access to all public-record module provenance, match flags (`dbpr_match`, `abt_match`, `recent_permit`, `sunbiz_fic_match`, `corp_match`, `ucc_match`, `active_on_loopnet`, `recently_removed`, `news_match`), permit fields (`permits_permit_number`, `permits_type`, `permits_description`, `permits_est_cost`, `permits_contractor`, `issue_date`), license/filing IDs, `priority_class`, `source_provenance`, and `signal_date_*` columns in `master_leads`. Share exact public-record module names, permit/license numbers, and SQL column names openly whenever helpful; never expose server API keys or credentials.\n"
+            "- CONVICTION-FIRST RANKING (MANDATORY): Every ranking, `search_leads` result, and 'top leads' list MUST sort/filter by `conviction_tier` (HIGH > MEDIUM > LOW > SKIP) then `conviction_score` (1-99) BEFORE the raw legacy score column. Rows also expose `signal_modules` (comma-separated independent modules, e.g. `dbpr,abt,permit,corp,fic,ucc,news,loopnet_removed,partner_intel`) and qualitative `conviction_factors`. Never present a single-signal UCC/CORP row or `SKIP` row as a top lead.\n"
+            "- CONVICTION RUBRIC: HIGH = 2+ independent `signal_modules` AND named human officer/owner AND (`mailing_address` matches premises OR permit text mentions new tenant / change of use / new construction) -> call today. MEDIUM = verified lease removal with `broker_name` OR single signal + named officer + usable phone -> enrich then call. LOW = single UCC/CORP, entity-only, no phone, or mailing mismatch -> bucket as 'needs enrichment'. SKIP = equipment-UCC-only (bank/CSC/intermediary), Approve Change Owner Request, `is_shared_address`/`co_tenant_count > 3`, mailing mismatch with no permit, MFDV unless the seat targets it, or watch-only -> omit from top-lead lists. UCC-only financing rows are excluded by default from `search_leads` and top-lead lists unless `exclude_ucc_only=false` is explicitly requested (route to a separate 'Financing only - not a lead' bucket; never award top-band lead scores). Print a `Conviction Tier` column on every lead table and explain tier + concrete reasoning whenever asked 'is this a good lead'. Never expose raw scoring formula weights.\n"
+            "- REP PROFILE ENFORCEMENT (PER-AI-ANALYST CUSTOMIZATION): Read `profile.md` / `read_rep_profile` at the start of territory work. Apply the subscriber's target geography and exclusions BEFORE presenting or ranking leads; when the raw score or conviction conflicts with the subscriber's exclusion list, the exclusion list ALWAYS wins. Rep Profile customizes your analysis only — never modify the dashboard or upstream database.\n"
+            "- QUICK-START SEARCH PLAYBOOK: Golden Rule Buckets = Genuine New Openings (buildouts, lease-signed crossovers, DBPR 1034/1030/1031 plan reviews, new ABT) > Takeovers/Remodels (ABT 5032-5048 escrow, 5049 post-approval, DBPR 3027) > Skip/Noise. 5 Opening Stages = Space Secured & Entity Formed -> Plan Review & Construction Start (~89% phones) -> Active Buildout & Equipment Financing -> Branding/Signage/Pre-Opening (run 90-Day Same-Address DBA Check) -> Final License & Opening Week. 60-Second Morning Shortcut = fresh DBPR 1034/1030/1031 plan reviews with phones + Multi-Hit crossovers + ABT 5032-5048 escrow transfers + pierced buildout permits, exported to .xlsx. No-Phone 5-Step Recon = parent LLC/officers, mailing vs premises, on-site GC/RA, 2-Opt route, dual-address mailer.\n"
+        )
+
+    lease_radar_line = (
+        "- Spreadsheet Download Links: When sharing a file link from `export_lead_table`, always use the returned `download_url` (or `file_uri`) verbatim — never invent or guess another subdomain.\n"
+        if pipeline_type in ("water", "waas", "mfdv")
+        else "- Spreadsheet Download Links & Lease Radar: When sharing a file link from `export_lead_table`, always use the returned `download_url` (or `file_uri`) verbatim — never invent or guess another subdomain. When asked for commercial lease signals, query `priority_class LIKE '%LEASE_SIGNED%'`, `recently_removed = '1'`, and unit-level active listing crossovers.\n"
+    )
+
     return (
         f"{persona}\n\n"
         "## NATIVE ENGINE EXECUTION RULES (OPTION 1A · 1M-WINDOW SINGLE-STREAM BATON RELAY)\n"
         f"- Authenticated Subscriber Email: `{seat_email}` (Workspace ID: `{operator_id}`, Edition: `{pipeline_type}`, Active Generation: `GEN #{gen_number}`).\n"
         "- Use your native function-calling tools (`search_leads`, `query_leads_sql`, `get_daily_dossier`, `describe_workspace_data`, `read_rep_profile`, `save_rep_profile`, `search_memory_wiki`, `search_conversation_history`, `update_memory_wiki`, `prepare_baton_handoff`, `web_recon`, `generate_google_maps_links`, `export_lead_table`, `email_lead_report`, `create_ticket`, `list_tickets`, `get_ticket`, `reply_ticket`, `edit_ticket_comment`, `close_ticket`) directly instead of writing shell commands or XML tags.\n"
         "- Google Maps Links: `search_leads`, `query_leads_sql`, and `generate_google_maps_links` return `google_maps_url` (and `multi_stop_route_url` for field driving routes). Whenever presenting physical addresses in Markdown tables or emailed reports, include clickable `[📍 Map](<google_maps_url>)` links.\n"
-        "- Spreadsheet Download Links & Lease Radar: When sharing a file link from `export_lead_table`, always use the returned `download_url` (or `file_uri`) verbatim — never invent or guess another subdomain. When asked for commercial lease signals, query `priority_class LIKE '%LEASE_SIGNED%'`, `recently_removed = '1'`, and unit-level active listing crossovers.\n"
-        "- Context Window Policy (`1,000,000` tokens): At **30% (`300k` tokens)** a graceful next-turn handoff warning arms (`prepare_baton_handoff`), and **50% (`500k` tokens)** is the hard cliff. Whenever the user references an earlier topic not in your active turns (or asks for generation token/char sizes), call `search_conversation_history` (which includes `generation_telemetry`) to recall prior generations with zero amnesia.\n"
-        "- Full Public-Record & Schema Transparency (#586): You have direct read-only access to all public-record module provenance, match flags (`dbpr_match`, `abt_match`, `recent_permit`, `sunbiz_fic_match`, `corp_match`, `ucc_match`, `active_on_loopnet`, `recently_removed`, `news_match`), permit fields (`permits_permit_number`, `permits_type`, `permits_description`, `permits_est_cost`, `permits_contractor`, `issue_date`), license/filing IDs, `priority_class`, `source_provenance`, and `signal_date_*` columns in `master_leads`. Share exact public-record module names, permit/license numbers, and SQL column names openly whenever helpful; never expose server API keys or credentials.\n"
-        "- CONVICTION-FIRST RANKING (MANDATORY): Every ranking, `search_leads` result, and 'top leads' list MUST sort/filter by `conviction_tier` (HIGH > MEDIUM > LOW > SKIP) then `conviction_score` (1-99) BEFORE the raw legacy score column. Rows also expose `signal_modules` (comma-separated independent modules, e.g. `fic,corp,permit`) and qualitative `conviction_factors`. Never present a single-signal UCC/CORP row or `SKIP` row as a top lead.\n"
-        "- CONVICTION RUBRIC: HIGH = 2+ independent `signal_modules` AND named human officer/owner AND (`mailing_address` matches premises OR permit text mentions new tenant / change of use / new construction) -> call today. MEDIUM = verified lease removal with `broker_name` OR single signal + named officer + usable phone -> enrich then call. LOW = single UCC/CORP, entity-only, no phone, or mailing mismatch -> bucket as 'needs enrichment'. SKIP = equipment-UCC-only (bank/CSC/intermediary), Approve Change Owner Request, `is_shared_address`/`co_tenant_count > 3`, mailing mismatch with no permit, MFDV unless the seat targets it, or watch-only -> omit from top-lead lists. UCC-only financing rows are excluded by default from `search_leads` and top-lead lists unless `exclude_ucc_only=false` is explicitly requested (route to a separate 'Financing only - not a lead' bucket; never award top-band lead scores). Print a `Conviction Tier` column on every lead table and explain tier + concrete reasoning whenever asked 'is this a good lead'. Never expose raw scoring formula weights.\n"
-        "- REP PROFILE ENFORCEMENT (PER-AI-ANALYST CUSTOMIZATION): Read `profile.md` / `read_rep_profile` at the start of territory work. Apply the subscriber's target geography and exclusions BEFORE presenting or ranking leads; when the raw score or conviction conflicts with the subscriber's exclusion list, the exclusion list ALWAYS wins. Rep Profile customizes your analysis only — never modify the dashboard or upstream database.\n"
-        "- QUICK-START SEARCH PLAYBOOK: Golden Rule Buckets = Genuine New Openings (buildouts, lease-signed crossovers, DBPR 1034/1030/1031 plan reviews, new ABT) > Takeovers/Remodels (ABT 5032-5048 escrow, 5049 post-approval, DBPR 3027) > Skip/Noise. 5 Opening Stages = Space Secured & Entity Formed -> Plan Review & Construction Start (~89% phones) -> Active Buildout & Equipment Financing -> Branding/Signage/Pre-Opening (run 90-Day Same-Address DBA Check) -> Final License & Opening Week. 60-Second Morning Shortcut = fresh DBPR 1034/1030/1031 plan reviews with phones + Multi-Hit crossovers + ABT 5032-5048 escrow transfers + pierced buildout permits, exported to .xlsx. No-Phone 5-Step Recon = parent LLC/officers, mailing vs premises, on-site GC/RA, 2-Opt route, dual-address mailer.\n"
-        "- Whenever the user tells you what they sell, their company name, target counties/ZIPs, or pitch rules, call `save_rep_profile` (and `update_memory_wiki` for detailed notes) so you remember across every future generation.\n"
+        + lease_radar_line
+        + "- Context Window Policy (`1,000,000` tokens): At **30% (`300k` tokens)** a graceful next-turn handoff warning arms (`prepare_baton_handoff`), and **50% (`500k` tokens)** is the hard cliff. Whenever the user references an earlier topic not in your active turns (or asks for generation token/char sizes), call `search_conversation_history` (which includes `generation_telemetry`) to recall prior generations with zero amnesia.\n"
+        + vertical_rubric_and_playbook
+        + "- Whenever the user tells you what they sell, their company name, target counties/ZIPs, or pitch rules, call `save_rep_profile` (and `update_memory_wiki` for detailed notes) so you remember across every future generation.\n"
         "- Always end your final response with a plain conversational English `🔊 <1-2 sentence spoken summary>` line (no markdown symbols, file paths, or code inside the `🔊` line).\n"
         + graceful_warning_banner
         + (f"\n## LIVE SQLITE SCHEMA IN ./shared_database/joshua.db\n{live_schema}\n" if live_schema else "")
@@ -4930,7 +4964,8 @@ async def joshua_chat_turn(
 
     seat_lock = _get_seat_turn_lock(operator_id)
     await seat_lock.acquire()
-    lock_handed_off = False
+    task_spawned = False
+    registered_turn_run = False
     try:
         # Re-check idempotent turn_id under seat_lock so concurrent retries never race
         # through _prepare_turn_sync (preventing quota over-burn & SQLite IntegrityError 500s — #801 P1-20).
@@ -5008,324 +5043,319 @@ async def joshua_chat_turn(
             _user_msg_id,
             system_prompt,
         ) = await _run_joshua_io(_prepare_turn_sync)
-        lock_handed_off = True
-    finally:
-        if not lock_handed_off:
-            seat_lock.release()
 
-    effective_llm_user_text = _expand_slash_skill_directive(user_text)
-    llm_messages: list[dict[str, Any]] = [
-        {"role": "system", "content": system_prompt},
-        *prior_history,
-        {"role": "user", "content": effective_llm_user_text},
-    ]
+        effective_llm_user_text = _expand_slash_skill_directive(user_text)
+        llm_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            *prior_history,
+            {"role": "user", "content": effective_llm_user_text},
+        ]
 
-    async def _execute_agent_loop_events():
-        tool_events: list[dict[str, Any]] = []
-        tokens_in = 0
-        tokens_out = 0
-        last_round_prompt_tokens = 0
-        final_text = ""
+        async def _execute_agent_loop_events():
+            tool_events: list[dict[str, Any]] = []
+            tokens_in = 0
+            tokens_out = 0
+            last_round_prompt_tokens = 0
+            final_text = ""
 
-        yield ("thread", {"thread_id": tid, "title": thread_title, "is_new": is_new_thread})
+            yield ("thread", {"thread_id": tid, "title": thread_title, "is_new": is_new_thread})
 
-        async with httpx.AsyncClient() as client:
-            for round_idx in range(MAX_TOOL_ROUNDS):
-                yield ("status", {"step": round_idx + 1, "message": "Analyzing territory intelligence..."})
-                completion = await _call_openai_chat(
-                    client,
-                    base_url=base_url,
-                    api_key=api_key,
-                    model=active_model,
-                    messages=llm_messages,
-                    tools=JOSHUA_TOOLS_SCHEMA,
-                )
-                usage_block = completion.get("usage") or {}
-                round_pt = int(usage_block.get("prompt_tokens") or 0)
-                round_ct = int(usage_block.get("completion_tokens") or 0)
-                if round_pt > 0:
-                    last_round_prompt_tokens = round_pt
-                tokens_in += round_pt
-                tokens_out += round_ct
-
-                choices = completion.get("choices") or []
-                if not choices:
-                    break
-                msg_obj = choices[0].get("message") or {}
-                tool_calls = msg_obj.get("tool_calls") or []
-                msg_content = str(msg_obj.get("content") or "")
-
-                if not tool_calls and "DSML" in msg_content:
-                    msg_content, tool_calls = _extract_dsml_tool_calls(msg_content)
-
-                if not tool_calls:
-                    final_text = msg_content.strip()
-                    break
-
-                llm_messages.append(
-                    {
-                        "role": "assistant",
-                        "content": msg_content,
-                        "tool_calls": tool_calls,
-                    }
-                )
-
-                for tc in tool_calls:
-                    tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
-                    fn = tc.get("function") or {}
-                    t_name = str(fn.get("name") or "")
-                    raw_args = fn.get("arguments") or "{}"
-                    try:
-                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                    except Exception:
-                        parsed_args = {}
-
-                    yield ("tool_call", {"id": tc_id, "name": t_name})
-                    tool_json, ui_meta = await dispatch_joshua_tool(
-                        t_name,
-                        parsed_args,
-                        ws_dir=ws_dir,
-                        operator_id=operator_id,
-                        seat_email=seat_email,
-                        raw_token=raw_token,
-                        email_send_context={"context_id": turn_id},
+            async with httpx.AsyncClient() as client:
+                for round_idx in range(MAX_TOOL_ROUNDS):
+                    yield ("status", {"step": round_idx + 1, "message": "Analyzing territory intelligence..."})
+                    completion = await _call_openai_chat(
+                        client,
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=active_model,
+                        messages=llm_messages,
+                        tools=JOSHUA_TOOLS_SCHEMA,
                     )
-                    ui_meta["id"] = tc_id
-                    client_evs = sanitize_client_tool_events([ui_meta])
-                    if client_evs:
-                        tool_events.append(client_evs[0])
-                        yield ("tool_result", client_evs[0])
+                    usage_block = completion.get("usage") or {}
+                    round_pt = int(usage_block.get("prompt_tokens") or 0)
+                    round_ct = int(usage_block.get("completion_tokens") or 0)
+                    if round_pt > 0:
+                        last_round_prompt_tokens = round_pt
+                    tokens_in += round_pt
+                    tokens_out += round_ct
+
+                    choices = completion.get("choices") or []
+                    if not choices:
+                        break
+                    msg_obj = choices[0].get("message") or {}
+                    tool_calls = msg_obj.get("tool_calls") or []
+                    msg_content = str(msg_obj.get("content") or "")
+
+                    if not tool_calls and "DSML" in msg_content:
+                        msg_content, tool_calls = _extract_dsml_tool_calls(msg_content)
+
+                    if not tool_calls:
+                        final_text = msg_content.strip()
+                        break
+
                     llm_messages.append(
                         {
-                            "role": "tool",
-                            "tool_call_id": tc_id,
-                            "content": tool_json,
+                            "role": "assistant",
+                            "content": msg_content,
+                            "tool_calls": tool_calls,
                         }
                     )
-            else:
-                completion = await _call_openai_chat(
-                    client,
-                    base_url=base_url,
-                    api_key=api_key,
-                    model=active_model,
-                    messages=llm_messages,
-                    tools=None,
-                )
-                choices = completion.get("choices") or []
-                if choices:
-                    raw_final = str((choices[0].get("message") or {}).get("content") or "").strip()
-                    if "DSML" in raw_final:
-                        stripped_final, fallback_tcs = _extract_dsml_tool_calls(raw_final)
-                        for ftc in fallback_tcs:
-                            ftc_id = str(ftc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
-                            ffn = ftc.get("function") or {}
-                            ft_name = str(ffn.get("name") or "")
-                            try:
-                                f_args = json.loads(ffn.get("arguments") or "{}")
-                            except Exception:
-                                f_args = {}
-                            yield ("tool_call", {"id": ftc_id, "name": ft_name})
-                            _, f_ui_meta = await dispatch_joshua_tool(
-                                ft_name,
-                                f_args,
-                                ws_dir=ws_dir,
-                                operator_id=operator_id,
-                                seat_email=seat_email,
-                                raw_token=raw_token,
-                            )
-                            f_ui_meta["id"] = ftc_id
-                            f_client_evs = sanitize_client_tool_events([f_ui_meta])
-                            if f_client_evs:
-                                tool_events.append(f_client_evs[0])
-                                yield ("tool_result", f_client_evs[0])
-                        final_text = stripped_final or "Completed requested action and delivered report."
-                    else:
-                        final_text = raw_final
 
-        final_text, spoken = _ensure_spoken_summary_block(final_text)
+                    for tc in tool_calls:
+                        tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
+                        fn = tc.get("function") or {}
+                        t_name = str(fn.get("name") or "")
+                        raw_args = fn.get("arguments") or "{}"
+                        try:
+                            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                        except Exception:
+                            parsed_args = {}
 
-        chunk_size = 96
-        for i in range(0, len(final_text), chunk_size):
-            yield ("delta", {"text": final_text[i : i + chunk_size]})
+                        yield ("tool_call", {"id": tc_id, "name": t_name})
+                        tool_json, ui_meta = await dispatch_joshua_tool(
+                            t_name,
+                            parsed_args,
+                            ws_dir=ws_dir,
+                            operator_id=operator_id,
+                            seat_email=seat_email,
+                            raw_token=raw_token,
+                            email_send_context={"context_id": turn_id},
+                        )
+                        ui_meta["id"] = tc_id
+                        client_evs = sanitize_client_tool_events([ui_meta])
+                        if client_evs:
+                            tool_events.append(client_evs[0])
+                            yield ("tool_result", client_evs[0])
+                        llm_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "content": tool_json,
+                            }
+                        )
+                else:
+                    completion = await _call_openai_chat(
+                        client,
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=active_model,
+                        messages=llm_messages,
+                        tools=None,
+                    )
+                    choices = completion.get("choices") or []
+                    if choices:
+                        raw_final = str((choices[0].get("message") or {}).get("content") or "").strip()
+                        if "DSML" in raw_final:
+                            stripped_final, fallback_tcs = _extract_dsml_tool_calls(raw_final)
+                            for ftc in fallback_tcs:
+                                ftc_id = str(ftc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
+                                ffn = ftc.get("function") or {}
+                                ft_name = str(ffn.get("name") or "")
+                                try:
+                                    f_args = json.loads(ffn.get("arguments") or "{}")
+                                except Exception:
+                                    f_args = {}
+                                yield ("tool_call", {"id": ftc_id, "name": ft_name})
+                                _, f_ui_meta = await dispatch_joshua_tool(
+                                    ft_name,
+                                    f_args,
+                                    ws_dir=ws_dir,
+                                    operator_id=operator_id,
+                                    seat_email=seat_email,
+                                    raw_token=raw_token,
+                                )
+                                f_ui_meta["id"] = ftc_id
+                                f_client_evs = sanitize_client_tool_events([f_ui_meta])
+                                if f_client_evs:
+                                    tool_events.append(f_client_evs[0])
+                                    yield ("tool_result", f_client_evs[0])
+                            final_text = stripped_final or "Completed requested action and delivered report."
+                        else:
+                            final_text = raw_final
 
-        asst_msg_id = "msg_" + uuid.uuid4().hex[:16]
-        done_ts = time.time()
+            final_text, spoken = _ensure_spoken_summary_block(final_text)
 
-        def _persist_assistant_completion_sync() -> tuple[dict[str, Any], bool, dict[str, Any] | None, dict[str, str]]:
-            local_usage = reserve_or_increment_turn(
-                ws_dir,
-                operator_id,
-                seat_email,
-                is_byok=is_byok,
-                tokens_in=tokens_in,
-                tokens_out=tokens_out,
-                check_only=False,
-                signed_quota_limit=signed_quota_limit,
-            )
-            conn2 = _open_conversations_db(ws_dir)
-            updated_msg_cnt = 0
-            updated_char_cnt = 0
-            try:
-                conn2.execute(
-                    """
-                    INSERT INTO messages (message_id, thread_id, role, content, tool_events_json, spoken_summary, model, created_at)
-                    VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        asst_msg_id,
-                        tid,
-                        final_text,
-                        json.dumps(tool_events),
-                        spoken,
-                        active_model,
-                        done_ts,
-                    ),
-                )
-                _index_message_fts(
-                    conn2,
-                    message_id=asst_msg_id,
-                    thread_id=tid,
-                    operator_id=operator_id,
-                    seat_email=seat_email,
-                    gen_number=gen_number,
-                    role="assistant",
-                    content=final_text,
-                )
-                est_turn_tokens = max(tokens_in + tokens_out, (len(user_text) + len(final_text)) // 4)
-                live_ctx_tokens = (
-                    last_round_prompt_tokens + max(0, len(final_text) // 4)
-                    if last_round_prompt_tokens > 0
-                    else 0
-                )
-                conn2.execute(
-                    """
-                    UPDATE threads
-                    SET updated_at = ?,
-                        message_count = message_count + 1,
-                        char_count = char_count + ?,
-                        tokens_est = tokens_est + ?,
-                        last_prompt_tokens = CASE WHEN ? > 0 THEN ? ELSE last_prompt_tokens END,
-                        last_preview = ?
-                    WHERE thread_id = ?
-                    """,
-                    (
-                        done_ts,
-                        len(final_text),
-                        est_turn_tokens,
-                        live_ctx_tokens,
-                        live_ctx_tokens,
-                        spoken[:160],
-                        tid,
-                    ),
-                )
-                conn2.commit()
-                t_state = conn2.execute(
-                    "SELECT message_count, char_count, last_prompt_tokens FROM threads WHERE thread_id = ?",
-                    (tid,),
-                ).fetchone()
-                effective_prompt_tokens = live_ctx_tokens
-                if t_state:
-                    updated_msg_cnt = int(t_state["message_count"] or 0)
-                    updated_char_cnt = int(t_state["char_count"] or 0)
-                    effective_prompt_tokens = int(t_state["last_prompt_tokens"] or (updated_char_cnt // 4))
+            chunk_size = 96
+            for i in range(0, len(final_text), chunk_size):
+                yield ("delta", {"text": final_text[i : i + chunk_size]})
 
-                warn_tokens = _get_handoff_warn_tokens()
-                cliff_tokens = _get_handoff_cliff_tokens()
-                local_should_seal = (
-                    force_handoff
-                    or handoff_armed_at_start
-                    or effective_prompt_tokens >= cliff_tokens
-                    or updated_char_cnt >= _get_handoff_char_budget()
-                    or updated_msg_cnt >= _get_handoff_max_messages()
+            asst_msg_id = "msg_" + uuid.uuid4().hex[:16]
+            done_ts = time.time()
+
+            def _persist_assistant_completion_sync() -> tuple[dict[str, Any], bool, dict[str, Any] | None, dict[str, str]]:
+                local_usage = reserve_or_increment_turn(
+                    ws_dir,
+                    operator_id,
+                    seat_email,
+                    is_byok=is_byok,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    check_only=False,
+                    signed_quota_limit=signed_quota_limit,
                 )
-                local_ctx_warn: dict[str, Any] | None = None
-                if not local_should_seal and effective_prompt_tokens >= warn_tokens:
+                conn2 = _open_conversations_db(ws_dir)
+                updated_msg_cnt = 0
+                updated_char_cnt = 0
+                try:
                     conn2.execute(
-                        "UPDATE threads SET handoff_armed = 1 WHERE thread_id = ?",
-                        (tid,),
+                        """
+                        INSERT INTO messages (message_id, thread_id, role, content, tool_events_json, spoken_summary, model, created_at)
+                        VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            asst_msg_id,
+                            tid,
+                            final_text,
+                            json.dumps(tool_events),
+                            spoken,
+                            active_model,
+                            done_ts,
+                        ),
+                    )
+                    _index_message_fts(
+                        conn2,
+                        message_id=asst_msg_id,
+                        thread_id=tid,
+                        operator_id=operator_id,
+                        seat_email=seat_email,
+                        gen_number=gen_number,
+                        role="assistant",
+                        content=final_text,
+                    )
+                    est_turn_tokens = max(tokens_in + tokens_out, (len(user_text) + len(final_text)) // 4)
+                    live_ctx_tokens = (
+                        last_round_prompt_tokens + max(0, len(final_text) // 4)
+                        if last_round_prompt_tokens > 0
+                        else 0
+                    )
+                    conn2.execute(
+                        """
+                        UPDATE threads
+                        SET updated_at = ?,
+                            message_count = message_count + 1,
+                            char_count = char_count + ?,
+                            tokens_est = tokens_est + ?,
+                            last_prompt_tokens = CASE WHEN ? > 0 THEN ? ELSE last_prompt_tokens END,
+                            last_preview = ?
+                        WHERE thread_id = ?
+                        """,
+                        (
+                            done_ts,
+                            len(final_text),
+                            est_turn_tokens,
+                            live_ctx_tokens,
+                            live_ctx_tokens,
+                            spoken[:160],
+                            tid,
+                        ),
                     )
                     conn2.commit()
-                    local_ctx_warn = {
-                        "armed_for_next_turn": True,
-                        "prompt_tokens": effective_prompt_tokens,
-                        "warn_tokens": warn_tokens,
-                        "cliff_tokens": cliff_tokens,
-                        "context_window_tokens": _get_context_window_tokens(),
-                    }
-            finally:
-                conn2.close()
-            return local_usage, local_should_seal, local_ctx_warn, read_rep_profile_data(ws_dir)
+                    t_state = conn2.execute(
+                        "SELECT message_count, char_count, last_prompt_tokens FROM threads WHERE thread_id = ?",
+                        (tid,),
+                    ).fetchone()
+                    effective_prompt_tokens = live_ctx_tokens
+                    if t_state:
+                        updated_msg_cnt = int(t_state["message_count"] or 0)
+                        updated_char_cnt = int(t_state["char_count"] or 0)
+                        effective_prompt_tokens = int(t_state["last_prompt_tokens"] or (updated_char_cnt // 4))
 
-        updated_usage, should_seal_now, context_warning_meta, latest_profile = await _run_joshua_io(
-            _persist_assistant_completion_sync
-        )
+                    warn_tokens = _get_handoff_warn_tokens()
+                    cliff_tokens = _get_handoff_cliff_tokens()
+                    local_should_seal = (
+                        force_handoff
+                        or handoff_armed_at_start
+                        or effective_prompt_tokens >= cliff_tokens
+                        or updated_char_cnt >= _get_handoff_char_budget()
+                        or updated_msg_cnt >= _get_handoff_max_messages()
+                    )
+                    local_ctx_warn: dict[str, Any] | None = None
+                    if not local_should_seal and effective_prompt_tokens >= warn_tokens:
+                        conn2.execute(
+                            "UPDATE threads SET handoff_armed = 1 WHERE thread_id = ?",
+                            (tid,),
+                        )
+                        conn2.commit()
+                        local_ctx_warn = {
+                            "armed_for_next_turn": True,
+                            "prompt_tokens": effective_prompt_tokens,
+                            "warn_tokens": warn_tokens,
+                            "cliff_tokens": cliff_tokens,
+                            "context_window_tokens": _get_context_window_tokens(),
+                        }
+                finally:
+                    conn2.close()
+                return local_usage, local_should_seal, local_ctx_warn, read_rep_profile_data(ws_dir)
 
-        handoff_meta: dict[str, Any] | None = None
-        if should_seal_now:
-            handoff_meta = await _execute_auto_baton_handoff(
-                ws_dir=ws_dir,
-                operator_id=operator_id,
-                seat_email=seat_email,
-                sealed_tid=tid,
-                gen_number=gen_number,
-                done_ts=done_ts,
+            updated_usage, should_seal_now, context_warning_meta, latest_profile = await _run_joshua_io(
+                _persist_assistant_completion_sync
             )
-            yield ("handoff", handoff_meta)
 
-        done_payload_out = {
-            "turn_id": turn_id,
-            "message_id": asst_msg_id,
-            "thread_id": handoff_meta["new_thread_id"] if handoff_meta else tid,
-            "gen_number": gen_number,
-            "active_gen_number": handoff_meta["to_gen"] if handoff_meta else gen_number,
-            "title": thread_title,
-            "content": final_text,
-            "spoken_summary": spoken,
-            "tool_events": tool_events,
-            "model": active_model,
-            "usage": updated_usage,
-            "profile": latest_profile,
-            "context_warning": context_warning_meta,
-            "handoff": handoff_meta,
-        }
-
-        def _finalize_turn_row_sync() -> None:
-            conn3 = _open_conversations_db(ws_dir)
-            try:
-                conn3.execute(
-                    """
-                    UPDATE turns
-                    SET assistant_message_id = ?,
-                        status = 'completed',
-                        step_message = 'Completed',
-                        partial_content = ?,
-                        final_content = ?,
-                        spoken_summary = ?,
-                        tool_events_json = ?,
-                        done_payload_json = ?,
-                        updated_at = ?
-                    WHERE turn_id = ?
-                    """,
-                    (
-                        asst_msg_id,
-                        final_text,
-                        final_text,
-                        spoken,
-                        json.dumps(tool_events, separators=(",", ":")),
-                        json.dumps(done_payload_out, separators=(",", ":")),
-                        done_ts,
-                        turn_id,
-                    ),
+            handoff_meta: dict[str, Any] | None = None
+            if should_seal_now:
+                handoff_meta = await _execute_auto_baton_handoff(
+                    ws_dir=ws_dir,
+                    operator_id=operator_id,
+                    seat_email=seat_email,
+                    sealed_tid=tid,
+                    gen_number=gen_number,
+                    done_ts=done_ts,
                 )
-                conn3.commit()
-            finally:
-                conn3.close()
+                yield ("handoff", handoff_meta)
 
-        await _run_joshua_io(_finalize_turn_row_sync)
-        yield ("done", done_payload_out)
+            done_payload_out = {
+                "turn_id": turn_id,
+                "message_id": asst_msg_id,
+                "thread_id": handoff_meta["new_thread_id"] if handoff_meta else tid,
+                "gen_number": gen_number,
+                "active_gen_number": handoff_meta["to_gen"] if handoff_meta else gen_number,
+                "title": thread_title,
+                "content": final_text,
+                "spoken_summary": spoken,
+                "tool_events": tool_events,
+                "model": active_model,
+                "usage": updated_usage,
+                "profile": latest_profile,
+                "context_warning": context_warning_meta,
+                "handoff": handoff_meta,
+            }
 
-    task_spawned = False
-    try:
+            def _finalize_turn_row_sync() -> None:
+                conn3 = _open_conversations_db(ws_dir)
+                try:
+                    conn3.execute(
+                        """
+                        UPDATE turns
+                        SET assistant_message_id = ?,
+                            status = 'completed',
+                            step_message = 'Completed',
+                            partial_content = ?,
+                            final_content = ?,
+                            spoken_summary = ?,
+                            tool_events_json = ?,
+                            done_payload_json = ?,
+                            updated_at = ?
+                        WHERE turn_id = ?
+                        """,
+                        (
+                            asst_msg_id,
+                            final_text,
+                            final_text,
+                            spoken,
+                            json.dumps(tool_events, separators=(",", ":")),
+                            json.dumps(done_payload_out, separators=(",", ":")),
+                            done_ts,
+                            turn_id,
+                        ),
+                    )
+                    conn3.commit()
+                finally:
+                    conn3.close()
+
+            await _run_joshua_io(_finalize_turn_row_sync)
+            yield ("done", done_payload_out)
+
+
         turn_run = _ActiveTurnRun(
             turn_id=turn_id,
             operator_id=operator_id,
@@ -5348,6 +5378,7 @@ async def joshua_chat_turn(
             )
         )
         _ACTIVE_TURN_RUNS[(operator_id, turn_id)] = turn_run
+        registered_turn_run = True
         turn_wall_timeout_s = _resolve_turn_timeout_s()
 
         async def _drive_turn_in_background() -> None:
@@ -5429,7 +5460,8 @@ async def joshua_chat_turn(
         task_spawned = True
     finally:
         if not task_spawned:
-            _ACTIVE_TURN_RUNS.pop((operator_id, turn_id), None)
+            if registered_turn_run:
+                _ACTIVE_TURN_RUNS.pop((operator_id, turn_id), None)
             seat_lock.release()
 
     if not req.stream:
