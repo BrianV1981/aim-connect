@@ -92,6 +92,11 @@ export const SETTINGS_HELP = {
     details:
       'RECENT lists the sessions you tapped into, newest first. The list is saved on your server, so your phone and computer share the same one. Lowering the number only hides older entries; raise it again and they come back (up to 30 are remembered).',
   },
+  downloadFolder: {
+    summary: 'Choose where files downloaded inside the built-in browser are saved on this computer.',
+    details:
+      'Sets the default save folder used by the Co-Pilot Browser when you download files from websites. Leave blank to use the default AIM-Connect downloads directory.',
+  },
 
   // ---------------------------------------------------------------- TMUX & BOOT (sessions & restart)
   agentDefaults: {

@@ -1,9 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { registerWebAuthn } from '../webauthn';
 import Icon from './Icons';
 import InfoBubble from './InfoBubble';
 import UserGuidePanel from './UserGuidePanel';
 import { SETTINGS_HELP } from '../settingsHelp';
+import {
+  getVisibleSettingsSections,
+  isWslHostEnvironment,
+  searchSettingsCatalog,
+} from '../settingsCatalog';
 import { saveSessionAutoScroll } from '../sessionScrollUtils';
 
 const TTS_VOICES = [
@@ -118,6 +123,8 @@ export default function SettingsModal({
   onRemoveLocalServer,
 }) {
   const [activeTab, setActiveTab] = useState(initialTab || 'appearance');
+  const [settingsSearch, setSettingsSearch] = useState('');
+  const [highlightedCardId, setHighlightedCardId] = useState('');
   const [guideExpanded, setGuideExpanded] = useState(false);
   const [guideLightboxOpen, setGuideLightboxOpen] = useState(false);
   const [registerStatus, setRegisterStatus] = useState('');
@@ -125,6 +132,11 @@ export default function SettingsModal({
   const [localE2eeSecret, setLocalE2eeSecret] = useState(e2eeSecret || '');
   const [e2eeStatus, setE2eeStatus] = useState('');
   const [pwaHint, setPwaHint] = useState('');
+  const [browserDownloadDir, setBrowserDownloadDir] = useState('');
+  const [browserDefaultDownloadDir, setBrowserDefaultDownloadDir] = useState('');
+  const [downloadDirStatus, setDownloadDirStatus] = useState('');
+  const bodyScrollRef = useRef(null);
+  const highlightTimerRef = useRef(null);
 
   // Tmux & Boot Persistence settings (#300, #322 Safe Boot default false)
   const [localTmuxCfg, setLocalTmuxCfg] = useState(() => ({
@@ -244,6 +256,86 @@ export default function SettingsModal({
       setActiveTab(initialTab);
     }
   }, [initialTab, showIntegrationsVault]);
+
+  useEffect(() => {
+    if (activeTab !== 'workspace') return;
+    fetch('/api/browser/settings')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!data) return;
+        setBrowserDownloadDir(data.download_dir || '');
+        setBrowserDefaultDownloadDir(data.default_download_dir || '');
+      })
+      .catch(() => {});
+  }, [activeTab]);
+
+  const handleSaveBrowserDownloadDir = async (overridePath = null) => {
+    const nextPath = overridePath !== null ? overridePath : browserDownloadDir.trim();
+    try {
+      const res = await fetch('/api/browser/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ download_dir: nextPath }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setBrowserDownloadDir(data.download_dir || '');
+        if (data.default_download_dir) setBrowserDefaultDownloadDir(data.default_download_dir);
+        setDownloadDirStatus(nextPath ? 'DOWNLOAD FOLDER SAVED ✓' : 'RESET TO DEFAULT ✓');
+      } else {
+        setDownloadDirStatus(data.detail || data.error || 'Save failed');
+      }
+    } catch {
+      setDownloadDirStatus('Network error');
+    }
+    setTimeout(() => setDownloadDirStatus(''), 2800);
+  };
+
+  useEffect(() => {
+    if (bodyScrollRef.current) {
+      bodyScrollRef.current.scrollTop = 0;
+    }
+  }, [activeTab]);
+
+  useEffect(() => () => {
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+  }, []);
+
+  const visibleNavSections = useMemo(
+    () => getVisibleSettingsSections(showIntegrationsVault),
+    [showIntegrationsVault]
+  );
+
+  const searchResults = useMemo(
+    () => searchSettingsCatalog(settingsSearch, { showIntegrationsVault }),
+    [settingsSearch, showIntegrationsVault]
+  );
+
+  const showWslControls = useMemo(
+    () => isWslHostEnvironment(hostBootStatus),
+    [hostBootStatus]
+  );
+
+  const stickyToast =
+    tmuxCfgStatus || nodeSaveStatus || downloadDirStatus || vaultStatus || e2eeStatus || '';
+
+  const jumpToSearchResult = (item) => {
+    if (!item?.section) return;
+    setActiveTab(item.section);
+    setSettingsSearch('');
+    setHighlightedCardId(item.id);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedCardId('');
+      highlightTimerRef.current = null;
+    }, 2200);
+    setTimeout(() => {
+      const targetEl = bodyScrollRef.current?.querySelector(`[data-setting-card="${item.id}"]`);
+      if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 60);
+  };
 
   useEffect(() => {
     if (activeTab !== 'tmux') return;
@@ -433,6 +525,9 @@ export default function SettingsModal({
       ? 'ld-modal-card wide settings-modal-shell guide-fullscreen'
       : 'ld-modal-card wide settings-modal-shell';
 
+  const activeSectionMeta =
+    visibleNavSections.find((s) => s.id === activeTab) || visibleNavSections[0];
+
   return (
     <div className="modal-overlay modal-veil" role="dialog" aria-modal="true" onClick={onClose}>
       <div className={modalWidthClass} onClick={(e) => e.stopPropagation()}>
@@ -443,108 +538,173 @@ export default function SettingsModal({
                 <Icon name="settings" />
               </span>
               <span>SYSTEM SETTINGS &amp; VAULT</span>
+              {activeSectionMeta && (
+                <span className="settings-active-crumb">/ {activeSectionMeta.label}</span>
+              )}
             </div>
             <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', letterSpacing: '0.14em', color: 'var(--accent)', marginTop: '3px' }}>
               TAP ANY ? FOR A PLAIN-ENGLISH EXPLANATION
             </div>
           </div>
-          <button type="button" className="ghost-btn" style={{ padding: '0 6px' }} onClick={onClose} title="Close Settings">
-            <Icon name="close" />
-          </button>
-        </div>
-
-        <div className="modal-tabs-rail">
-          {[
-            ['appearance', 'APPEARANCE & APP'],
-            ['tmux', 'TMUX & BOOT'],
-            ['keyboard', 'KEYBOARD & ALERTS'],
-            ['voice', 'VOICE & NEURAL TTS'],
-            ...(showIntegrationsVault ? [['integrations', 'INTEGRATIONS VAULT']] : []),
-            ['security', 'SECURITY & 3FA'],
-            ['guide', 'USER GUIDE'],
-          ].map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              className={`modal-tab-btn ${activeTab === id ? 'active' : ''}`}
-              onClick={() => setActiveTab(id)}
-            >
-              {label}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            {stickyToast && (
+              <span className="e2ee-status-chip settings-sticky-toast" role="status">
+                {stickyToast}
+              </span>
+            )}
+            <button type="button" className="ghost-btn" style={{ padding: '0 6px' }} onClick={onClose} title="Close Settings">
+              <Icon name="close" />
             </button>
-          ))}
+          </div>
         </div>
 
-        <div className={`modal-body-scroll ${activeTab === 'guide' ? 'guide-body-host' : ''}`}>
-          {activeTab === 'guide' && (
-            <UserGuidePanel
-              isExpanded={guideExpanded}
-              onToggleExpand={() => setGuideExpanded((prev) => !prev)}
-              onLightboxChange={setGuideLightboxOpen}
-            />
-          )}
+        <div className="settings-shell-layout">
+          <aside className="settings-left-rail" aria-label="Settings Categories">
+            <div className="settings-rail-search">
+              <Icon name="search" size={13} />
+              <input
+                type="text"
+                className="settings-rail-search-input"
+                placeholder="Search settings..."
+                value={settingsSearch}
+                onChange={(e) => setSettingsSearch(e.target.value)}
+                aria-label="Search settings"
+              />
+              {settingsSearch && (
+                <button
+                  type="button"
+                  className="guide-search-clear"
+                  onClick={() => setSettingsSearch('')}
+                  aria-label="Clear settings search"
+                >
+                  <Icon name="close" size={11} />
+                </button>
+              )}
+            </div>
 
-          {activeTab === 'appearance' && (
-            <>
-              <div
-                style={{
-                  padding: '14px',
-                  borderRadius: '12px',
-                  background: 'rgba(var(--accent-rgb), 0.06)',
-                  border: '1px solid rgba(var(--accent-rgb), 0.32)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '12px',
-                  flexWrap: 'wrap',
-                }}
-              >
-                <div style={{ flex: 1, minWidth: '220px' }}>
-                  <div style={{ fontFamily: 'var(--font-mono)', fontSize: '12px', fontWeight: 700 }}>
-                    INSTALL AS AN APP
-                    <Help k="installApp" />
-                  </div>
-                  <Summary k="installApp" style={{ marginTop: '2px' }} />
-                  {(currentBuildId || appUpdateAvailable) && (
-                    <div
-                      style={{
-                        fontSize: '10.5px',
-                        color: appUpdateAvailable ? '#fbbf24' : 'var(--text-muted)',
-                        marginTop: '5px',
-                        fontFamily: 'var(--font-mono)',
-                      }}
-                    >
-                      {appUpdateAvailable
-                        ? `UPDATE READY: ${latestBuildId || 'newer build'} deployed (running ${currentBuildId || 'cached bundle'})`
-                        : `Active Bundle: ${currentBuildId}`}
-                    </div>
-                  )}
-                  {pwaHint && (
-                    <div style={{ fontSize: '11px', color: 'var(--accent)', marginTop: '6px', fontFamily: 'var(--font-mono)' }}>
-                      {pwaHint}
-                    </div>
-                  )}
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  {onRefreshApp && (
+            {settingsSearch.trim() ? (
+              <div className="settings-rail-results">
+                {searchResults.length === 0 ? (
+                  <div className="settings-rail-empty">No matching settings</div>
+                ) : (
+                  searchResults.map((hit) => (
                     <button
+                      key={`${hit.section}-${hit.id}`}
                       type="button"
-                      className={appUpdateAvailable ? 'neon-cta-btn' : 'subbar-util-btn'}
-                      style={{ height: '34px', padding: '0 13px', fontSize: '11px' }}
-                      onClick={onRefreshApp}
-                      title="Load the newest version of the app from your server (like a hard refresh)"
+                      className="settings-rail-hit"
+                      onClick={() => jumpToSearchResult(hit)}
                     >
-                      <Icon name="refresh" size={13} />
-                      <span>{appUpdateAvailable ? 'UPDATE & REFRESH' : 'REFRESH APP'}</span>
+                      <span className="settings-rail-hit-title">{hit.title}</span>
+                      <span className="settings-rail-hit-sec">{hit.sectionLabel}</span>
                     </button>
-                  )}
-                  <button type="button" className="neon-cta-btn" style={{ height: '34px', padding: '0 14px' }} onClick={handleInstallClick}>
-                    <Icon name="download" />
-                    <span>{deferredInstallPrompt ? 'INSTALL APP NOW' : 'INSTALL APP'}</span>
-                  </button>
-                </div>
+                  ))
+                )}
               </div>
+            ) : (
+              <nav className="settings-rail-nav">
+                {visibleNavSections.map((sec, idx) => {
+                  const prevGroup = idx > 0 ? visibleNavSections[idx - 1].group : '';
+                  const showGroup = sec.group !== prevGroup;
+                  return (
+                    <div key={sec.id} className="settings-rail-entry">
+                      {showGroup && <div className="settings-rail-group">{sec.group}</div>}
+                      <button
+                        type="button"
+                        className={`settings-rail-btn ${activeTab === sec.id ? 'active' : ''}`}
+                        onClick={() => setActiveTab(sec.id)}
+                      >
+                        <span className="settings-rail-icon">
+                          <Icon name={sec.icon} size={13} />
+                        </span>
+                        <span className="settings-rail-label">{sec.label}</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </nav>
+            )}
+          </aside>
 
-              <div className="settings-group-card">
+          <div
+            ref={bodyScrollRef}
+            className={`modal-body-scroll ${activeTab === 'guide' ? 'guide-body-host' : ''}`}
+          >
+            {activeTab === 'guide' && (
+              <UserGuidePanel
+                isExpanded={guideExpanded}
+                onToggleExpand={() => setGuideExpanded((prev) => !prev)}
+                onLightboxChange={setGuideLightboxOpen}
+              />
+            )}
+
+            {activeTab === 'general' && (
+              <>
+                <div
+                  data-setting-card="installApp"
+                  data-flash={highlightedCardId === 'installApp' ? '1' : undefined}
+                  style={{
+                    padding: '14px',
+                    borderRadius: '12px',
+                    background: 'rgba(var(--accent-rgb), 0.06)',
+                    border: '1px solid rgba(var(--accent-rgb), 0.32)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '12px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ flex: 1, minWidth: '220px' }}>
+                    <div style={{ fontFamily: 'var(--font-mono)', fontSize: '12px', fontWeight: 700 }}>
+                      INSTALL AS AN APP
+                      <Help k="installApp" />
+                    </div>
+                    <Summary k="installApp" style={{ marginTop: '2px' }} />
+                    {(currentBuildId || appUpdateAvailable) && (
+                      <div
+                        style={{
+                          fontSize: '10.5px',
+                          color: appUpdateAvailable ? '#fbbf24' : 'var(--text-muted)',
+                          marginTop: '5px',
+                          fontFamily: 'var(--font-mono)',
+                        }}
+                      >
+                        {appUpdateAvailable
+                          ? `UPDATE READY: ${latestBuildId || 'newer build'} deployed (running ${currentBuildId || 'cached bundle'})`
+                          : `Active Bundle: ${currentBuildId}`}
+                      </div>
+                    )}
+                    {pwaHint && (
+                      <div style={{ fontSize: '11px', color: 'var(--accent)', marginTop: '6px', fontFamily: 'var(--font-mono)' }}>
+                        {pwaHint}
+                      </div>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    {onRefreshApp && (
+                      <button
+                        type="button"
+                        className={appUpdateAvailable ? 'neon-cta-btn' : 'subbar-util-btn'}
+                        style={{ height: '34px', padding: '0 13px', fontSize: '11px' }}
+                        onClick={onRefreshApp}
+                        title="Load the newest version of the app from your server (like a hard refresh)"
+                      >
+                        <Icon name="refresh" size={13} />
+                        <span>{appUpdateAvailable ? 'UPDATE & REFRESH' : 'REFRESH APP'}</span>
+                      </button>
+                    )}
+                    <button type="button" className="neon-cta-btn" style={{ height: '34px', padding: '0 14px' }} onClick={handleInstallClick}>
+                      <Icon name="download" />
+                      <span>{deferredInstallPrompt ? 'INSTALL APP NOW' : 'INSTALL APP'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  data-setting-card="serverIdentity"
+                  data-flash={highlightedCardId === 'serverIdentity' ? '1' : undefined}
+                  className="settings-group-card"
+                >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <div>
                     <div className="settings-group-title">
@@ -716,8 +876,16 @@ export default function SettingsModal({
                   </div>
                 </div>
               </div>
+            </>
+          )}
 
-              <div className="settings-group-card">
+          {activeTab === 'appearance' && (
+            <>
+              <div
+                data-setting-card="colorScheme"
+                data-flash={highlightedCardId === 'colorScheme' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div className="settings-group-title">
                   COLOR THEME
                   <Help k="colorScheme" />
@@ -755,7 +923,11 @@ export default function SettingsModal({
                 </div>
               </div>
 
-              <div className="settings-group-card">
+              <div
+                data-setting-card="operatorReplies"
+                data-flash={highlightedCardId === 'operatorReplies' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div className="settings-group-title">
                   YOUR MESSAGES (HIGHLIGHT COLOR &amp; SIDE)
                   <Help k="operatorReplies" />
@@ -825,7 +997,11 @@ export default function SettingsModal({
                 </div>
               </div>
 
-              <div className="settings-group-card">
+              <div
+                data-setting-card="terminalFont"
+                data-flash={highlightedCardId === 'terminalFont' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span className="settings-group-title">
                     TERMINAL TEXT SIZE &amp; COLORS
@@ -881,8 +1057,16 @@ export default function SettingsModal({
                   </div>
                 </div>
               </div>
+            </>
+          )}
 
-              <div className="settings-group-card">
+          {activeTab === 'workspace' && (
+            <>
+              <div
+                data-setting-card="filesTreeSide"
+                data-flash={['filesTreeSide', 'agentStage', 'paneMemory', 'splitPreset', 'docsSingleTab', 'autoScroll', 'recentSessions'].includes(highlightedCardId) ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div className="settings-group-title">
                   WORKSPACE &amp; EDITOR LAYOUT
                   <Help k="workspaceEditor" />
@@ -1013,7 +1197,7 @@ export default function SettingsModal({
                 </div>
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', paddingTop: '6px', borderTop: '1px solid var(--border-hairline)' }}>
-                  <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', fontSize: '12px', cursor: 'pointer' }}>
+                  <label className="setting-check-row" style={{ padding: '4px 0' }}>
                     <span>
                       Hide Hidden System Folders
                       <Help k="hideDotfiles" />
@@ -1028,7 +1212,7 @@ export default function SettingsModal({
                       }}
                     />
                   </label>
-                  <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', fontSize: '12px', cursor: 'pointer' }}>
+                  <label className="setting-check-row" style={{ padding: '4px 0' }}>
                     <span>
                       Wrap Long Lines in Editor
                       <Help k="wordWrap" />
@@ -1046,7 +1230,7 @@ export default function SettingsModal({
                 </div>
 
                 <div style={{ paddingTop: '6px', borderTop: '1px solid var(--border-hairline)' }}>
-                  <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', fontSize: '12px', cursor: 'pointer' }}>
+                  <label className="setting-check-row">
                     <div>
                       <div>
                         Open Documents in One Tab
@@ -1067,7 +1251,7 @@ export default function SettingsModal({
                 </div>
 
                 <div style={{ paddingTop: '6px', borderTop: '1px solid var(--border-hairline)' }}>
-                  <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', fontSize: '12px', cursor: 'pointer' }}>
+                  <label className="setting-check-row">
                     <div>
                       <div>
                         Jump to Newest Reply Automatically
@@ -1138,6 +1322,45 @@ export default function SettingsModal({
                   </div>
                 </div>
               </div>
+
+              <div
+                data-setting-card="downloadFolder"
+                data-flash={highlightedCardId === 'downloadFolder' ? '1' : undefined}
+                className="settings-group-card"
+              >
+                <div className="settings-group-title">
+                  CO-PILOT BROWSER DOWNLOAD FOLDER
+                  <Help k="downloadFolder" />
+                </div>
+                <Summary k="downloadFolder" />
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <input
+                    type="text"
+                    className="ld-text-input"
+                    style={{ flex: '1 1 260px', fontFamily: 'var(--font-mono)', fontSize: '11.5px' }}
+                    placeholder={browserDefaultDownloadDir || 'Default downloads folder'}
+                    value={browserDownloadDir}
+                    onChange={(e) => setBrowserDownloadDir(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="subbar-util-btn"
+                    style={{ height: '32px', padding: '0 11px' }}
+                    onClick={() => handleSaveBrowserDownloadDir('')}
+                  >
+                    <span>RESET DEFAULT</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="neon-cta-btn"
+                    style={{ height: '32px', padding: '0 13px' }}
+                    onClick={() => handleSaveBrowserDownloadDir(null)}
+                  >
+                    <Icon name="folder" size={12} />
+                    <span>SAVE FOLDER</span>
+                  </button>
+                </div>
+              </div>
             </>
           )}
 
@@ -1159,7 +1382,11 @@ export default function SettingsModal({
                 </div>
               )}
 
-              <div className="settings-group-card">
+              <div
+                data-setting-card="agentDefaults"
+                data-flash={highlightedCardId === 'agentDefaults' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <div className="settings-group-title">
                     1. DEFAULT AI AGENT, RESUME &amp; PERMISSIONS
@@ -1195,6 +1422,7 @@ export default function SettingsModal({
                     <option value="opencode">OpenCode (opencode)</option>
                     <option value="codex">Codex CLI (codex)</option>
                     <option value="claude">Claude Code (claude)</option>
+                    <option value="gemini">Gemini CLI (gemini)</option>
                     <option value="shell">Plain Shell Only (No AI Agent)</option>
                   </select>
                 </div>
@@ -1231,7 +1459,11 @@ export default function SettingsModal({
                 </label>
               </div>
 
-              <div className="settings-group-card">
+              <div
+                data-setting-card="autoRestoreOnBoot"
+                data-flash={highlightedCardId === 'autoRestoreOnBoot' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div className="settings-group-title">2. REOPEN EVERYTHING AFTER A RESTART</div>
                 <label className="setting-check-row">
                   <div>
@@ -1249,13 +1481,19 @@ export default function SettingsModal({
                 </label>
               </div>
 
-              <div className="settings-group-card">
+              <div
+                data-setting-card="keepAwake"
+                data-flash={highlightedCardId === 'keepAwake' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div className="settings-group-title">
                   3. KEEP RUNNING IN THE BACKGROUND
                   <Help k="keepAwake" />
                 </div>
                 <Summary k="keepAwake" />
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '4px' }}>
+                  {showWslControls && (
+                  <>
                   <div
                     style={{
                       display: 'flex',
@@ -1330,6 +1568,8 @@ export default function SettingsModal({
                       {hostBootStatus?.windows_onstart_task_installed ? 'REMOVE PRE-LOGIN TASK' : 'ENABLE PRE-LOGIN BOOT'}
                     </button>
                   </div>
+                  </>
+                  )}
 
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', paddingTop: '6px', borderTop: '1px solid var(--border-hairline)' }}>
                     <div>
@@ -1357,6 +1597,8 @@ export default function SettingsModal({
                     </button>
                   </div>
 
+                  {showWslControls && (
+                  <>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', paddingTop: '6px', borderTop: '1px solid var(--border-hairline)' }}>
                     <div>
                       <div style={{ fontSize: '12px', fontWeight: 600 }}>
@@ -1415,10 +1657,16 @@ export default function SettingsModal({
                       <span>COPY OFF CMD</span>
                     </button>
                   </div>
+                  </>
+                  )}
                 </div>
               </div>
 
-              <div className="settings-group-card">
+              <div
+                data-setting-card="saveGuardrail"
+                data-flash={highlightedCardId === 'saveGuardrail' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <div className="settings-group-title">
                     4. SAVE &amp; RESTORE YOUR WORKSPACE
@@ -1494,7 +1742,11 @@ export default function SettingsModal({
                 </label>
               </div>
 
-              <div className="settings-group-card">
+              <div
+                data-setting-card="scanFolders"
+                data-flash={highlightedCardId === 'scanFolders' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div className="settings-group-title">
                   5. WHERE TO LOOK FOR YOUR PROJECTS
                   <Help k="scanFolders" />
@@ -1520,7 +1772,11 @@ export default function SettingsModal({
 
           {activeTab === 'keyboard' && (
             <>
-              <div className="settings-group-card">
+              <div
+                data-setting-card="keyboard"
+                data-flash={highlightedCardId === 'keyboard' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div className="settings-group-title">
                   ON-SCREEN KEYBOARD
                   <Help k="keyboard" />
@@ -1593,7 +1849,11 @@ export default function SettingsModal({
                 </label>
               </div>
 
-              <div className="settings-group-card">
+              <div
+                data-setting-card="alertChime"
+                data-flash={highlightedCardId === 'alertChime' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div className="settings-group-title">SOUND ALERTS</div>
                 <label className="setting-check-row">
                   <div>
@@ -1615,7 +1875,11 @@ export default function SettingsModal({
 
           {activeTab === 'voice' && (
             <>
-              <div className="settings-group-card">
+              <div
+                data-setting-card="spokenSummary"
+                data-flash={highlightedCardId === 'spokenSummary' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div className="settings-group-title">READ SUMMARIES ALOUD (🔊)</div>
                 <label className="setting-check-row">
                   <div>
@@ -1663,6 +1927,8 @@ export default function SettingsModal({
               </div>
 
               <div
+                data-setting-card="voiceMacros"
+                data-flash={highlightedCardId === 'voiceMacros' ? '1' : undefined}
                 className="settings-group-card"
                 style={{ background: 'rgba(var(--accent-rgb), 0.05)', borderColor: 'rgba(var(--accent-rgb), 0.36)' }}
               >
@@ -1710,7 +1976,11 @@ export default function SettingsModal({
                 )}
               </div>
 
-              <div className="settings-group-card">
+              <div
+                data-setting-card="dictation"
+                data-flash={highlightedCardId === 'dictation' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div className="settings-group-title">
                   VOICE TYPING
                   <Help k="dictation" />
@@ -1744,7 +2014,11 @@ export default function SettingsModal({
           )}
 
           {activeTab === 'integrations' && (
-            <div className="settings-group-card">
+            <div
+              data-setting-card="emailVault"
+              data-flash={highlightedCardId === 'emailVault' ? '1' : undefined}
+              className="settings-group-card"
+            >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                 <div>
                   <div className="settings-group-title">
@@ -1792,7 +2066,11 @@ export default function SettingsModal({
 
           {activeTab === 'security' && (
             <>
-              <div className="settings-group-card">
+              <div
+                data-setting-card="e2ee"
+                data-flash={highlightedCardId === 'e2ee' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div className="settings-group-title">
                   EXTRA ENCRYPTION PASSPHRASE (OPTIONAL)
                   <Help k="e2ee" />
@@ -1824,7 +2102,11 @@ export default function SettingsModal({
                 )}
               </div>
 
-              <div className="settings-group-card">
+              <div
+                data-setting-card="passkey"
+                data-flash={highlightedCardId === 'passkey' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                   <div>
                     <div className="settings-group-title">
@@ -1850,13 +2132,19 @@ export default function SettingsModal({
                 )}
               </div>
 
-              <div className="settings-group-card" style={{ borderColor: 'rgba(239, 68, 68, 0.35)' }}>
-                <div className="settings-group-title" style={{ color: '#f87171' }}>
-                  SIGN OUT
-                  <Help k="logout" />
-                </div>
+              <div
+                data-setting-card="logout"
+                data-flash={highlightedCardId === 'logout' ? '1' : undefined}
+                className="settings-group-card"
+              >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
-                  <span className="setting-help">{SETTINGS_HELP.logout.summary}</span>
+                  <div>
+                    <div className="settings-group-title">
+                      SIGN OUT &amp; SESSION LOCK
+                      <Help k="logout" />
+                    </div>
+                    <Summary k="logout" style={{ marginTop: '2px' }} />
+                  </div>
                   <button
                     type="button"
                     className="danger-btn"
@@ -1871,6 +2159,7 @@ export default function SettingsModal({
               </div>
             </>
           )}
+        </div>
         </div>
 
         <div className="modal-footer-bar">

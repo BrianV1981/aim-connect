@@ -134,6 +134,8 @@ def test_frosted_header_matrix_scramble_homepage_and_auth_screen():
 def test_unified_5_tab_settings_vault_modal_and_operator_reply_preferences():
     """Verify 5-tab System Settings & Vault modal consolidating SettingsModal + IntegrationsModal, PWA install, Operator Reply Color/Side, and Custom Voice Macros round-trip (#256)."""
     settings_jsx = (FRONTEND_SRC / "components" / "SettingsModal.jsx").read_text(encoding="utf-8")
+    settings_catalog_js = (FRONTEND_SRC / "settingsCatalog.js").read_text(encoding="utf-8")
+    settings_combined = settings_jsx + "\n" + settings_catalog_js
     app_jsx = (FRONTEND_SRC / "App.jsx").read_text(encoding="utf-8")
     kb_jsx = (FRONTEND_SRC / "Keyboard.jsx").read_text(encoding="utf-8")
 
@@ -144,7 +146,7 @@ def test_unified_5_tab_settings_vault_modal_and_operator_reply_preferences():
         "INTEGRATIONS VAULT",
         "SECURITY & 3FA",
     ):
-        assert tab_label in settings_jsx, f"Missing settings tab {tab_label}"
+        assert tab_label in settings_combined, f"Missing settings tab {tab_label}"
 
     # Appearance & App: PWA Install, 4 Themes, Operator Reply Color (Cyan/Gold/Emerald/Grey) & Left/Right Dot Side
     assert "INSTALL APP" in settings_jsx

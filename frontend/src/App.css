@@ -5244,14 +5244,249 @@ mark.find-hit-mark.active-hit {
   }
 }
 
-/* Enterprise Built-In User Guide & Unified Settings Modal Frame (#420, #421) */
+/* Enterprise Built-In User Guide & Unified Settings Modal Frame (#420, #421, #422) */
 .ld-modal-card.settings-modal-shell {
-  width: min(1040px, 94vw);
-  max-width: 1040px;
+  width: min(1080px, 95vw);
+  max-width: 1080px;
   height: min(86vh, 840px);
   max-height: 88vh;
   display: flex;
   flex-direction: column;
+}
+
+.settings-active-crumb {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.06em;
+}
+
+.settings-sticky-toast {
+  animation: settingsToastIn 0.18s ease-out;
+}
+
+@keyframes settingsToastIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.settings-shell-layout {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.settings-left-rail {
+  width: 224px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border-hairline);
+  background: var(--bg-input);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 10px 8px;
+  gap: 8px;
+}
+
+.settings-rail-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.settings-rail-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.16);
+}
+
+.settings-rail-search-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.settings-rail-nav,
+.settings-rail-results {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-rail-group {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--text-muted);
+  padding: 10px 9px 4px;
+}
+
+.settings-rail-entry:first-child .settings-rail-group {
+  padding-top: 2px;
+}
+
+.settings-rail-btn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.settings-rail-btn:hover {
+  background: rgba(var(--accent-rgb), 0.08);
+  color: var(--text-primary);
+}
+
+.settings-rail-btn.active {
+  background: rgba(var(--accent-rgb), 0.14);
+  border-color: rgba(var(--accent-rgb), 0.36);
+  color: var(--text-primary);
+}
+
+.settings-rail-btn.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+}
+
+.settings-rail-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+.settings-rail-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-rail-hit {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-rail-hit:hover {
+  background: rgba(var(--accent-rgb), 0.12);
+  border-color: rgba(var(--accent-rgb), 0.3);
+}
+
+.settings-rail-hit-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+
+.settings-rail-hit-sec {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--accent);
+  text-transform: uppercase;
+}
+
+.settings-rail-empty {
+  padding: 14px 9px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.settings-card-flash,
+[data-setting-card][data-flash="1"] {
+  box-shadow: 0 0 0 2px var(--accent), 0 0 22px rgba(var(--accent-rgb), 0.25);
+  transition: box-shadow 0.3s ease;
+}
+
+/* Accessible Pill Toggle Switches across SettingsModal (#422) */
+.ld-modal-card.settings-modal-shell .setting-check-row input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 38px;
+  height: 21px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.35));
+  background: rgba(148, 163, 184, 0.22);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.ld-modal-card.settings-modal-shell .setting-check-row input[type="checkbox"]::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #f8fafc;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+  transition: transform 0.16s ease;
+}
+
+.ld-modal-card.settings-modal-shell .setting-check-row input[type="checkbox"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.ld-modal-card.settings-modal-shell .setting-check-row input[type="checkbox"]:checked::after {
+  transform: translateX(17px);
+  background: #061015;
+}
+
+.ld-modal-card.settings-modal-shell .setting-check-row input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .ld-modal-card.settings-modal-shell .modal-body-scroll {
@@ -5266,6 +5501,35 @@ mark.find-hit-mark.active-hit {
   max-width: 1520px;
   height: 92vh;
   max-height: 92vh;
+}
+
+@media (max-width: 780px) {
+  .settings-shell-layout {
+    flex-direction: column;
+  }
+  .settings-left-rail {
+    width: 100%;
+    border-right: none;
+    border-bottom: 1px solid var(--border-hairline);
+    padding: 8px 10px;
+  }
+  .settings-rail-nav {
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    gap: 4px;
+  }
+  .settings-rail-group {
+    display: none;
+  }
+  .settings-rail-btn {
+    width: auto;
+    white-space: nowrap;
+    padding: 6px 10px;
+  }
+  .settings-rail-btn.active::before {
+    display: none;
+  }
 }
 
 .modal-body-scroll.guide-body-host {

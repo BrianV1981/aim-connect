@@ -55,14 +55,16 @@ test('searchUserGuide filters by category, ranks title/keyword matches, and high
   assert.deepEqual(searchUserGuide(USER_GUIDE_SECTIONS, 'zxq-nonexistent-term', 'all'), []);
 });
 
-test('SettingsModal locks uniform frame dimensions across all tabs and wires USER GUIDE (#420, #421)', () => {
+test('SettingsModal locks uniform left-rail frame across all tabs and wires USER GUIDE (#420, #421, #422)', () => {
   const settingsSrc = fs.readFileSync(path.join(__dirname, 'components', 'SettingsModal.jsx'), 'utf8');
+  const catalogSrc = fs.readFileSync(path.join(__dirname, 'settingsCatalog.js'), 'utf8');
   const appCss = fs.readFileSync(path.join(__dirname, 'App.css'), 'utf8');
   assert.match(settingsSrc, /UserGuidePanel/);
-  assert.match(settingsSrc, /\['guide',\s*'USER GUIDE'\]/);
   assert.match(settingsSrc, /settings-modal-shell/);
+  assert.match(settingsSrc, /settings-left-rail/);
+  assert.match(catalogSrc, /id:\s*'guide',\s*label:\s*'USER GUIDE'/);
   assert.doesNotMatch(settingsSrc, /guide-wide/);
-  assert.match(appCss, /\.ld-modal-card\.settings-modal-shell\s*\{[\s\S]*width:\s*min\(1040px,\s*94vw\)[\s\S]*height:\s*min\(86vh,\s*840px\)/);
+  assert.match(appCss, /\.ld-modal-card\.settings-modal-shell\s*\{[\s\S]*width:\s*min\(1080px,\s*95vw\)[\s\S]*height:\s*min\(86vh,\s*840px\)/);
   assert.match(appCss, /scrollbar-gutter:\s*stable/);
 
   const publicDir = path.resolve(__dirname, '../public');

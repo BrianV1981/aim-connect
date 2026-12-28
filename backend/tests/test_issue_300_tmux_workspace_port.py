@@ -327,7 +327,8 @@ console.log(JSON.stringify({{
     assert "/fast-resume" in app_jsx
 
     settings_jsx = (FRONTEND_SRC / "components" / "SettingsModal.jsx").read_text(encoding="utf-8")
-    assert "TMUX & BOOT" in settings_jsx
+    settings_catalog_js = (FRONTEND_SRC / "settingsCatalog.js").read_text(encoding="utf-8")
+    assert "TMUX & BOOT" in (settings_jsx + "\n" + settings_catalog_js)
     assert "/api/tmux/settings" in settings_jsx
     assert "/api/tmux/host-control" in settings_jsx
 
