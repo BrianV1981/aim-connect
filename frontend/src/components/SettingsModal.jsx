@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { registerWebAuthn } from '../webauthn';
 import Icon from './Icons';
 import InfoBubble from './InfoBubble';
+import UserGuidePanel from './UserGuidePanel';
 import { SETTINGS_HELP } from '../settingsHelp';
 import { saveSessionAutoScroll } from '../sessionScrollUtils';
 
@@ -117,6 +118,8 @@ export default function SettingsModal({
   onRemoveLocalServer,
 }) {
   const [activeTab, setActiveTab] = useState(initialTab || 'appearance');
+  const [guideExpanded, setGuideExpanded] = useState(false);
+  const [guideLightboxOpen, setGuideLightboxOpen] = useState(false);
   const [registerStatus, setRegisterStatus] = useState('');
   const [showE2eeSecret, setShowE2eeSecret] = useState(false);
   const [localE2eeSecret, setLocalE2eeSecret] = useState(e2eeSecret || '');
@@ -419,15 +422,22 @@ export default function SettingsModal({
 
   useEffect(() => {
     const onKey = (e) => {
-      if (e.key === 'Escape') onClose?.();
+      if (e.key === 'Escape' && !guideLightboxOpen) onClose?.();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [onClose, guideLightboxOpen]);
+
+  const modalWidthClass =
+    activeTab === 'guide'
+      ? guideExpanded
+        ? 'ld-modal-card wide guide-wide guide-fullscreen'
+        : 'ld-modal-card wide guide-wide'
+      : 'ld-modal-card wide';
 
   return (
     <div className="modal-overlay modal-veil" role="dialog" aria-modal="true" onClick={onClose}>
-      <div className="ld-modal-card wide" onClick={(e) => e.stopPropagation()}>
+      <div className={modalWidthClass} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header-bar">
           <div>
             <div style={{ fontFamily: 'var(--font-mono)', fontSize: '15px', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--text-primary)' }}>
@@ -453,6 +463,7 @@ export default function SettingsModal({
             ['voice', 'VOICE & NEURAL TTS'],
             ...(showIntegrationsVault ? [['integrations', 'INTEGRATIONS VAULT']] : []),
             ['security', 'SECURITY & 3FA'],
+            ['guide', 'USER GUIDE'],
           ].map(([id, label]) => (
             <button
               key={id}
@@ -465,7 +476,15 @@ export default function SettingsModal({
           ))}
         </div>
 
-        <div className="modal-body-scroll">
+        <div className={`modal-body-scroll ${activeTab === 'guide' ? 'guide-body-host' : ''}`}>
+          {activeTab === 'guide' && (
+            <UserGuidePanel
+              isExpanded={guideExpanded}
+              onToggleExpand={() => setGuideExpanded((prev) => !prev)}
+              onLightboxChange={setGuideLightboxOpen}
+            />
+          )}
+
           {activeTab === 'appearance' && (
             <>
               <div

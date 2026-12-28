@@ -34,6 +34,7 @@ Both modes can run independently or pair across personal workstations and cloud 
 
 ## 🔧 Operations & UI Reference
 
+*   [**Enterprise User Guide (Full UI Handbook)**](./USER_GUIDE.md) — Comprehensive, screenshot-illustrated walkthrough of the Cockpit, Fleet Sidebar, Chat View, File Explorer & Pinned Tabs, Inline Image Markup Editor, Co-Pilot Browser, Voice/Macros, and Settings/3FA (also searchable in-app under **Settings → `USER GUIDE`**).
 *   [**Mobile Keyboard & Terminal Shortcuts**](./TERMINAL_SHORTCUTS.md) — Difference between `STANDARD ABC` (sticky `Ctrl` + QWERTY) and `HACKER KEYS` quick-action touch decks, plus essential `readline` / `tmux` shortcuts.
 *   [**SOP: Wiring New Mode B Clients**](./WIRING_NEW_CLIENTS_SOP.md) — Standard operating procedure for provisioning Mode B `agent_workspaces/agent-<id>/` directories and per-contract SQLite databases.
 

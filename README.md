@@ -41,7 +41,7 @@ AIM-Connect operates cleanly in two distinct modes—either standalone or paired
 | **Mode A — Personal / Self-Hosted AI Fleet Cockpit** | `AIM_ENABLE_HOSTED_MODULES=false` *(Default)* | Orchestrates your own local `tmux` AI coding fleet (`Claude Code`, `Codex`, `OpenCode`, `Grok`, `Antigravity`), Co-Pilot Browser (`CDP :9222`), Split-Pane Monaco IDE + Git Diffs, SQLite `FTS5` Forensics, Neural TTS, and Cold-Boot Selective Restore with full OS user shell access (optional `users.json` session-prefix RBAC for collaborators). |
 | **Mode B — Multi-Tenant Sandbox & Per-Contract Database Gateway** | `AIM_ENABLE_HOSTED_MODULES=true` *(Opt-In)* | Headless cloud/team gateway spawning isolated Linux Bubblewrap (`bwrap`) workspaces (`agent_workspaces/agent-<id>/`) and per-contract read-only/metered SQLite databases (`shared_database/`) authenticated via HMAC-signed gateway JWTs (`AIM_GATEWAY_SIGNING_SECRET`). |
 
-See [`docs/README.md`](docs/README.md) and [`docs/AGENT_ARCHITECTURE.md`](docs/AGENT_ARCHITECTURE.md) for deep architectural specs.
+See [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) for the full screenshot-illustrated operator handbook (also searchable in-app under **Settings → `USER GUIDE`**), and [`docs/README.md`](docs/README.md) / [`docs/AGENT_ARCHITECTURE.md`](docs/AGENT_ARCHITECTURE.md) for architectural specs.
 
 ---
 
@@ -213,4 +213,4 @@ AIM-Connect is the cockpit hub for a set of companion tools that plug into the s
 
 ---
 
-☕ **Support the project:** [Buy Me a Coffee](https://buymeacoffee.com/brianv1981) · **Documentation Wiki:** [`docs/README.md`](docs/README.md) · **Related tools:** [A.I.M. Ecosystem Directory](https://github.com/BrianV1981/aim-ecosystem)
+☕ **Support the project:** [Buy Me a Coffee](https://buymeacoffee.com/brianv1981) · **User Guide:** [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) · **Documentation Wiki:** [`docs/README.md`](docs/README.md) · **Related tools:** [A.I.M. Ecosystem Directory](https://github.com/BrianV1981/aim-ecosystem)
