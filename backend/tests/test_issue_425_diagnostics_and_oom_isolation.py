@@ -265,3 +265,27 @@ def test_fastapi_diagnostics_middleware_logs_unhandled_500_with_request_id(tmp_p
     events = diagnostics.get_recent_events(limit=5)
     assert any("synthetic boom value" in (e.get("stack", "") + e.get("message", "")) for e in events)
     assert any(e.get("request_id") == "req-abc-123" for e in events)
+
+
+def test_resolve_log_dir_falls_back_to_aim_auth_dir_and_tempdir_on_readonly_root(monkeypatch, tmp_path):
+    """#425: Mode B hosts with read-only repo root fall back to AIM_AUTH_DIR/logs or tempdir cleanly."""
+    ro_root = tmp_path / "readonly_repo"
+    ro_root.mkdir()
+    ro_root.chmod(0o555)
+    auth_dir = tmp_path / "auth_state"
+    auth_dir.mkdir()
+    try:
+        monkeypatch.delenv("AIM_LOG_DIR", raising=False)
+        monkeypatch.setenv("AIM_AUTH_DIR", str(auth_dir))
+        resolved = diagnostics.resolve_log_dir(default_root=str(ro_root))
+        assert resolved == auth_dir / "logs"
+        assert resolved.is_dir()
+
+        # Without AIM_AUTH_DIR, read-only root falls back cleanly to tempdir instead of raising PermissionError
+        monkeypatch.delenv("AIM_AUTH_DIR", raising=False)
+        fallback = diagnostics.resolve_log_dir(default_root=str(ro_root))
+        assert fallback.is_dir()
+        assert fallback != ro_root / "logs"
+    finally:
+        ro_root.chmod(0o755)
+

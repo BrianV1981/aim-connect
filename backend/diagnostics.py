@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import signal
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -154,20 +155,46 @@ class _RingBufferHandler(logging.Handler):
             pass
 
 
+def _try_prepare_writable_dir(candidate: Path) -> Path | None:
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        _chmod_best_effort(candidate, 0o700)
+        probe = candidate / f".write_probe_{os.getpid()}"
+        with open(probe, "w", encoding="utf-8"):
+            pass
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+        return candidate
+    except OSError:
+        return None
+
+
 def resolve_log_dir(default_root: str | None = None) -> Path:
-    """Resolve and create the diagnostics log directory (AIM_LOG_DIR or <root>/logs) with 0700 perms."""
+    """Resolve a writable diagnostics log directory with Mode B sandbox fallback (#425).
+
+    Order: AIM_LOG_DIR -> <AIM_AUTH_DIR>/logs -> <AIM_CONNECT_ROOT>/logs -> <tempdir>/aim-connect-logs.
+    """
+    candidates: list[Path] = []
     override = (os.environ.get("AIM_LOG_DIR") or "").strip()
     if override:
-        log_dir = Path(override).expanduser().resolve()
-    else:
-        root = default_root or os.environ.get(
-            "AIM_CONNECT_ROOT",
-            os.path.abspath(os.path.join(os.path.dirname(__file__), "..")),
-        )
-        log_dir = Path(root).resolve() / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    _chmod_best_effort(log_dir, 0o700)
-    return log_dir
+        candidates.append(Path(override).expanduser().resolve())
+    auth_dir = (os.environ.get("AIM_AUTH_DIR") or "").strip()
+    if auth_dir:
+        candidates.append(Path(auth_dir).expanduser().resolve() / "logs")
+    root = default_root or os.environ.get(
+        "AIM_CONNECT_ROOT",
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..")),
+    )
+    candidates.append(Path(root).resolve() / "logs")
+    candidates.append(Path(tempfile.gettempdir()) / f"aim-connect-logs-{os.getuid() if hasattr(os, 'getuid') else 'user'}")
+
+    for cand in candidates:
+        ready = _try_prepare_writable_dir(cand)
+        if ready is not None:
+            return ready
+    return candidates[-1]
 
 
 def _detach_existing_diag_handlers(target_logger: logging.Logger) -> None:
@@ -192,9 +219,11 @@ def configure_logging(
     global _ACTIVE_LOG_DIR, _FAULTHANDLER_FILE, _FAULTHANDLER_ACTIVE
 
     is_test = bool(os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("AIM_CONNECT_TEST") == "1")
-    target_dir = Path(log_dir).resolve() if log_dir is not None else resolve_log_dir(default_root=default_root)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    _chmod_best_effort(target_dir, 0o700)
+    if log_dir is not None:
+        explicit = Path(log_dir).resolve()
+        target_dir = _try_prepare_writable_dir(explicit) or resolve_log_dir(default_root=default_root)
+    else:
+        target_dir = resolve_log_dir(default_root=default_root)
 
     app_log_path = target_dir / "aim-connect.log"
     err_log_path = target_dir / "errors.log"
@@ -213,38 +242,39 @@ def configure_logging(
         _detach_existing_diag_handlers(logger)
         _detach_existing_diag_handlers(root_logger)
 
-        app_handler = _SecureRotatingFileHandler(
-            str(app_log_path),
-            maxBytes=max(4096, int(max_bytes)),
-            backupCount=max(1, int(backup_count)),
-            encoding="utf-8",
-        )
-        app_handler.setLevel(logging.INFO)
-        app_handler.setFormatter(formatter)
-        app_handler._aim_diag_handler = True  # type: ignore[attr-defined]
-
-        err_handler = _SecureRotatingFileHandler(
-            str(err_log_path),
-            maxBytes=max(4096, int(max_bytes)),
-            backupCount=max(1, int(backup_count)),
-            encoding="utf-8",
-        )
-        err_handler.setLevel(logging.WARNING)
-        err_handler.setFormatter(formatter)
-        err_handler._aim_diag_handler = True  # type: ignore[attr-defined]
-
         ring_handler = _RingBufferHandler(level=logging.WARNING)
         ring_handler._aim_diag_handler = True  # type: ignore[attr-defined]
-
-        # Attach to aim-connect logger (propagates to root/stdout for systemd journal)
-        logger.addHandler(app_handler)
-        logger.addHandler(err_handler)
         logger.addHandler(ring_handler)
 
-        # Ensure files exist with 0600 immediately
-        for p in (app_log_path, err_log_path):
-            p.touch(exist_ok=True)
-            _chmod_best_effort(p, 0o600)
+        try:
+            app_handler = _SecureRotatingFileHandler(
+                str(app_log_path),
+                maxBytes=max(4096, int(max_bytes)),
+                backupCount=max(1, int(backup_count)),
+                encoding="utf-8",
+            )
+            app_handler.setLevel(logging.INFO)
+            app_handler.setFormatter(formatter)
+            app_handler._aim_diag_handler = True  # type: ignore[attr-defined]
+
+            err_handler = _SecureRotatingFileHandler(
+                str(err_log_path),
+                maxBytes=max(4096, int(max_bytes)),
+                backupCount=max(1, int(backup_count)),
+                encoding="utf-8",
+            )
+            err_handler.setLevel(logging.WARNING)
+            err_handler.setFormatter(formatter)
+            err_handler._aim_diag_handler = True  # type: ignore[attr-defined]
+
+            logger.addHandler(app_handler)
+            logger.addHandler(err_handler)
+
+            for p in (app_log_path, err_log_path):
+                p.touch(exist_ok=True)
+                _chmod_best_effort(p, 0o600)
+        except OSError as exc:
+            logger.warning("File log handlers disabled (dir %s not writable): %s", target_dir, exc)
 
         _ACTIVE_LOG_DIR = target_dir
 
