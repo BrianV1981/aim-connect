@@ -804,6 +804,14 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
     state.browser.tabs.push(newTab);
     return { status: 200, body: { tab: newTab, tabs: state.browser.tabs } };
   }
+  if (path.startsWith('/api/browser/tabs/') && path.endsWith('/mute') && m === 'POST') {
+    const tid = decodeURIComponent(path.split('/')[4] || '');
+    const target = state.browser.tabs.find((t) => t.id === tid);
+    if (!target) return { status: 404, body: { detail: 'Tab not found' } };
+    const nextMuted = bodyObj?.muted === undefined || bodyObj?.muted === null ? !Boolean(target.muted) : Boolean(bodyObj.muted);
+    target.muted = nextMuted;
+    return { status: 200, body: { target_id: tid, muted: nextMuted, applied: true, media_count: 0 } };
+  }
   if (path.startsWith('/api/browser/tabs/') && m === 'DELETE') {
     const tid = decodeURIComponent(path.split('/')[4] || '');
     state.browser.tabs = state.browser.tabs.filter((t) => t.id !== tid);

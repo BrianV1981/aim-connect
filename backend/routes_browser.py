@@ -687,6 +687,7 @@ def _merge_tabs_with_leases(raw_targets: list[dict]) -> list[dict]:
         if tid and tid not in _KNOWN_TAB_ORDER:
             _KNOWN_TAB_ORDER.append(tid)
     ordered_pages = [live_by_id[tid] for tid in _KNOWN_TAB_ORDER if tid in live_by_id]
+    muted_targets = _read_muted_targets(prune_live_ids=live_ids)
 
     now_ms = int(time.time() * 1000)
     initial_leases = _read_leases()
@@ -749,10 +750,226 @@ def _merge_tabs_with_leases(raw_targets: list[dict]) -> list[dict]:
                 "session": lmeta.get("session", ""),
                 "updatedAt": lmeta.get("updatedAt", 0),
                 "waitingForHuman": lmeta.get("waitingForHuman"),
+                "muted": tid in muted_targets,
                 "webSocketDebuggerUrl": p.get("webSocketDebuggerUrl", ""),
             }
         )
     return enriched
+
+
+_TAB_MUTE_SCRIPT_IDS: dict[str, str] = {}
+
+
+def _muted_targets_path() -> str:
+    return os.path.join(_get_profile_dir(), "tab_audio_muted.json")
+
+
+def _read_muted_targets(prune_live_ids: set[str] | None = None) -> set[str]:
+    raw = _read_json_file(_muted_targets_path(), [])
+    ids = {str(x).strip() for x in raw if isinstance(x, str) and TARGET_ID_RE.match(x.strip())} if isinstance(raw, list) else set()
+    if prune_live_ids is not None:
+        pruned = ids & prune_live_ids
+        if pruned != ids:
+            _write_muted_targets(pruned)
+            for stale_tid in ids - pruned:
+                _TAB_MUTE_SCRIPT_IDS.pop(stale_tid, None)
+        return pruned
+    return ids
+
+
+def _write_muted_targets(target_ids: set[str]) -> None:
+    try:
+        _write_json_atomic(_muted_targets_path(), sorted(target_ids))
+    except Exception:
+        pass
+
+
+def _build_tab_mute_script(muted: bool) -> str:
+    """Build idempotent JS injected via CDP to mute/unmute media & WebAudio across Shadow DOM and iframes (#423)."""
+    flag = "true" if muted else "false"
+    return f"""(() => {{
+  const wantMuted = {flag};
+  const g = window;
+  if (!g.__aimAudioContexts) {{
+    g.__aimAudioContexts = new Set();
+    const wrapCtx = (CtorName) => {{
+      const Orig = g[CtorName];
+      if (typeof Orig !== 'function' || Orig.__aimWrapped) return;
+      const Wrapped = function(...args) {{
+        const ctx = new Orig(...args);
+        try {{
+          g.__aimAudioContexts.add(ctx);
+          if (g.__aimTabMuted && typeof ctx.suspend === 'function') {{
+            ctx.suspend().catch(() => {{}});
+          }}
+        }} catch {{}}
+        return ctx;
+      }};
+      Wrapped.prototype = Orig.prototype;
+      Object.setPrototypeOf(Wrapped, Orig);
+      Wrapped.__aimWrapped = true;
+      g[CtorName] = Wrapped;
+    }};
+    wrapCtx('AudioContext');
+    wrapCtx('webkitAudioContext');
+  }}
+
+  const collectMedia = (root, out) => {{
+    if (!root || !root.querySelectorAll) return;
+    try {{
+      const nodes = root.querySelectorAll('audio, video');
+      for (const el of nodes) out.push(el);
+      const all = root.querySelectorAll('*');
+      for (const el of all) {{
+        if (el.shadowRoot) collectMedia(el.shadowRoot, out);
+      }}
+      const frames = root.querySelectorAll('iframe');
+      for (const fr of frames) {{
+        try {{
+          if (fr.contentDocument) collectMedia(fr.contentDocument, out);
+        }} catch {{}}
+      }}
+    }} catch {{}}
+  }};
+
+  const applyAll = (shouldMute) => {{
+    const media = [];
+    collectMedia(document, media);
+    for (const el of media) {{
+      try {{
+        if (shouldMute) {{
+          if (el.dataset.aimPreMute === undefined) {{
+            el.dataset.aimPreMute = el.muted ? '1' : '0';
+          }}
+          if (!el.muted) el.muted = true;
+        }} else {{
+          const wasMuted = el.dataset.aimPreMute === '1';
+          delete el.dataset.aimPreMute;
+          if (!wasMuted) el.muted = false;
+        }}
+      }} catch {{}}
+    }}
+    for (const ctx of Array.from(g.__aimAudioContexts || [])) {{
+      try {{
+        if (shouldMute && typeof ctx.suspend === 'function') {{
+          ctx.suspend().catch(() => {{}});
+        }} else if (!shouldMute && typeof ctx.resume === 'function') {{
+          ctx.resume().catch(() => {{}});
+        }}
+      }} catch {{}}
+    }}
+    return media.length;
+  }};
+
+  g.__aimTabMuted = wantMuted;
+  if (!g.__aimMuteListenersInstalled) {{
+    g.__aimMuteListenersInstalled = true;
+    const enforce = (ev) => {{
+      if (!g.__aimTabMuted) return;
+      const t = ev && ev.target;
+      if (t && (t.tagName === 'AUDIO' || t.tagName === 'VIDEO')) {{
+        try {{
+          if (t.dataset.aimPreMute === undefined) t.dataset.aimPreMute = '0';
+          if (!t.muted) t.muted = true;
+        }} catch {{}}
+      }}
+    }};
+    document.addEventListener('play', enforce, true);
+    document.addEventListener('volumechange', enforce, true);
+  }}
+
+  if (wantMuted && !g.__aimMuteObserver && typeof MutationObserver !== 'undefined') {{
+    const startObs = () => {{
+      if (!document.documentElement || g.__aimMuteObserver) return;
+      const obs = new MutationObserver(() => {{
+        if (g.__aimTabMuted) applyAll(true);
+      }});
+      obs.observe(document.documentElement, {{ childList: true, subtree: true }});
+      g.__aimMuteObserver = obs;
+    }};
+    if (document.documentElement) startObs();
+    else document.addEventListener('DOMContentLoaded', startObs, {{ once: true }});
+  }} else if (!wantMuted && g.__aimMuteObserver) {{
+    try {{ g.__aimMuteObserver.disconnect(); }} catch {{}}
+    g.__aimMuteObserver = null;
+  }}
+
+  const count = applyAll(wantMuted);
+  return {{ muted: wantMuted, mediaCount: count }};
+}})()"""
+
+
+async def _cdp_send_and_recv(cdp_ws, req_id: int, method: str, params: dict | None = None, timeout: float = 2.5) -> dict:
+    await cdp_ws.send(json.dumps({"id": req_id, "method": method, "params": params or {}}))
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = max(0.05, deadline - time.monotonic())
+        raw = await asyncio.wait_for(cdp_ws.recv(), timeout=remaining)
+        msg = json.loads(raw)
+        if msg.get("id") == req_id:
+            return msg
+
+
+async def _apply_tab_mute_via_cdp(target_id: str, muted: bool) -> dict:
+    """Apply or remove persistent per-tab mute via loopback CDP WebSocket (#423)."""
+    resolved_tid, ws_url, _ = await _resolve_target_ws(target_id)
+    media_count = 0
+    async with websockets.connect(ws_url, max_size=4 * 1024 * 1024) as cdp_ws:
+        req_id = 1
+        await _cdp_send_and_recv(cdp_ws, req_id, "Page.enable", {})
+        req_id += 1
+
+        prev_script_id = _TAB_MUTE_SCRIPT_IDS.pop(resolved_tid, "")
+        if prev_script_id:
+            try:
+                await _cdp_send_and_recv(
+                    cdp_ws,
+                    req_id,
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    {"identifier": prev_script_id},
+                )
+                req_id += 1
+            except Exception:
+                pass
+
+        if muted:
+            add_res = await _cdp_send_and_recv(
+                cdp_ws,
+                req_id,
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": _build_tab_mute_script(True)},
+            )
+            req_id += 1
+            ident = ((add_res.get("result") or {}).get("identifier") or "").strip()
+            if ident:
+                _TAB_MUTE_SCRIPT_IDS[resolved_tid] = ident
+
+        eval_res = await _cdp_send_and_recv(
+            cdp_ws,
+            req_id,
+            "Runtime.evaluate",
+            {
+                "expression": _build_tab_mute_script(muted),
+                "returnByValue": True,
+                "awaitPromise": False,
+            },
+        )
+        val = ((eval_res.get("result") or {}).get("result") or {}).get("value")
+        if isinstance(val, dict):
+            media_count = int(val.get("mediaCount") or 0)
+
+    current_muted = _read_muted_targets()
+    if muted:
+        current_muted.add(resolved_tid)
+    else:
+        current_muted.discard(resolved_tid)
+    _write_muted_targets(current_muted)
+    return {
+        "target_id": resolved_tid,
+        "muted": bool(muted),
+        "applied": True,
+        "media_count": media_count,
+    }
 
 
 def _build_gui_spawn_env(
@@ -1655,6 +1872,10 @@ async def close_all_browser_tabs(req: CloseAllTabsRequest | None = None):
 
     if closed_ids:
         closed_set = set(closed_ids)
+        remaining_muted = _read_muted_targets() - closed_set
+        _write_muted_targets(remaining_muted)
+        for tid in closed_set:
+            _TAB_MUTE_SCRIPT_IDS.pop(tid, None)
 
         def _prune_closed_leases(curr: dict[str, dict]) -> tuple[dict[str, dict], bool]:
             filtered = {k: v for k, v in curr.items() if isinstance(v, dict) and v.get("targetId") not in closed_set}
@@ -1667,6 +1888,26 @@ async def close_all_browser_tabs(req: CloseAllTabsRequest | None = None):
 
     status = await _collect_browser_status()
     return {"closed_count": len(closed_ids), "closed_ids": closed_ids, "tabs": status["tabs"], "running": status["running"]}
+
+
+class TabMuteRequest(BaseModel):
+    muted: bool | None = None
+
+
+@router.post("/api/browser/tabs/{target_id}/mute", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def toggle_browser_tab_mute(target_id: str, req: TabMuteRequest | None = None):
+    """Mute or unmute audio in a specific Co-Pilot Browser tab via CDP (#423)."""
+    if not TARGET_ID_RE.match(target_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid target_id")
+    body = req or TabMuteRequest()
+    current_muted = _read_muted_targets()
+    desired = (not (target_id in current_muted)) if body.muted is None else bool(body.muted)
+    try:
+        return await _apply_tab_mute_via_cdp(target_id, desired)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Failed to toggle tab audio: {exc}")
 
 
 @router.delete("/api/browser/tabs/{target_id}", dependencies=[Depends(verify_token), Depends(require_admin)])
@@ -1692,6 +1933,11 @@ async def close_browser_tab(target_id: str):
     if target_id in _KNOWN_TAB_ORDER:
         _KNOWN_TAB_ORDER.remove(target_id)
     _delete_disk_tab_telemetry(target_id)
+    _TAB_MUTE_SCRIPT_IDS.pop(target_id, None)
+    rem_muted = _read_muted_targets()
+    if target_id in rem_muted:
+        rem_muted.discard(target_id)
+        _write_muted_targets(rem_muted)
 
     def _remove_closed_lease(curr: dict[str, dict]) -> tuple[dict[str, dict], bool]:
         filtered_map = {k: v for k, v in curr.items() if isinstance(v, dict) and v.get("targetId") != target_id}

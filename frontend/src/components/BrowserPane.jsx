@@ -32,6 +32,10 @@ import {
   preventMiddleClickAutoscroll,
   revealFileOnHostPc,
 } from '../fileContextUtils';
+import {
+  resolveTabSpeakerUi,
+  toggleTabMutedInList,
+} from '../browserTabAudioUtils';
 import Icon from './Icons';
 
 export default function BrowserPane({
@@ -644,6 +648,28 @@ export default function BrowserPane({
       return next;
     });
   }, []);
+
+  const handleToggleTabMute = async (e, tab) => {
+    e.stopPropagation();
+    if (!tab?.id) return;
+    const nextMuted = !Boolean(tab.muted);
+    setTabs((prev) => toggleTabMutedInList(prev, tab.id, nextMuted));
+    try {
+      const res = await fetch(`/api/browser/tabs/${encodeURIComponent(tab.id)}/mute`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ muted: nextMuted }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setTabs((prev) => toggleTabMutedInList(prev, tab.id, Boolean(data?.muted)));
+      } else {
+        setTabs((prev) => toggleTabMutedInList(prev, tab.id, !nextMuted));
+      }
+    } catch {
+      setTabs((prev) => toggleTabMutedInList(prev, tab.id, !nextMuted));
+    }
+  };
 
   const handleCloseTab = async (e, tabId) => {
     e.stopPropagation();
@@ -2571,6 +2597,26 @@ export default function BrowserPane({
                 <Icon name="globe" size={12} />
               )}
               <span>{tabLabel}</span>
+              {(() => {
+                const spk = resolveTabSpeakerUi(t, tabLabel);
+                return (
+                  <button
+                    type="button"
+                    className={`cp-tab-audio ${spk.muted ? 'is-muted' : ''}`}
+                    draggable={false}
+                    onMouseDown={(e) => {
+                      preventMiddleClickAutoscroll(e);
+                      e.stopPropagation();
+                    }}
+                    onClick={(e) => handleToggleTabMute(e, t)}
+                    aria-label={spk.ariaLabel}
+                    aria-pressed={spk.muted}
+                    title={spk.title}
+                  >
+                    <Icon name={spk.icon} size={12} />
+                  </button>
+                );
+              })()}
               <button
                 type="button"
                 className="cp-tab-close"

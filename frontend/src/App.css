@@ -4302,6 +4302,46 @@ mark.find-hit-mark.active-hit {
   transition: all 0.14s ease;
 }
 
+.cp-tab-audio {
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  margin: 0 0 0 2px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+
+.cp-tab-audio:hover,
+.cp-tab-audio:focus-visible {
+  opacity: 1;
+  color: var(--accent);
+  background: rgba(var(--accent-rgb), 0.14);
+  outline: none;
+}
+
+.cp-tab-audio.is-muted {
+  opacity: 1;
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.16);
+}
+
+.cp-tab-audio.is-muted:hover,
+.cp-tab-audio.is-muted:focus-visible {
+  color: #fde68a;
+  background: rgba(251, 191, 36, 0.26);
+}
+
 .cp-tab-close {
   width: 22px;
   height: 22px;
@@ -4336,6 +4376,7 @@ mark.find-hit-mark.active-hit {
     padding: 0 4px 0 10px;
   }
 
+  .cp-tab-audio,
   .cp-tab-close {
     width: 28px;
     height: 28px;
