@@ -38,9 +38,13 @@ jobs:
         working-directory: ./backend
         run: |
           python -m pytest tests/ test_auth.py -v
-      - name: Run frontend unit tests & oxlint
+      - name: Run frontend unit tests, oxlint & demo parity build
         working-directory: ./frontend
         run: |
           npm ci
           npm test
           npm run lint
+          npm run build:demo -- --outDir /tmp/aim-demo-ci-check
+          test -f /tmp/aim-demo-ci-check/index.html
+          test -f /tmp/aim-demo-ci-check/manifest.json
+          test -f /tmp/aim-demo-ci-check/guide/guide-cockpit-overview.png

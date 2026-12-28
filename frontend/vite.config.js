@@ -6,17 +6,24 @@ import react from '@vitejs/plugin-react';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-function demoManifestPlugin(demoOutDir) {
+function demoManifestPlugin(defaultDemoOutDir) {
+  let activeOutDir = defaultDemoOutDir;
   return {
     name: 'aim-demo-static-sync',
+    configResolved(resolved) {
+      if (resolved?.build?.outDir) {
+        activeOutDir = path.resolve(resolved.root || __dirname, resolved.build.outDir);
+      }
+    },
     buildStart() {
-      const assetsDir = path.join(demoOutDir, 'assets');
+      const assetsDir = path.join(activeOutDir, 'assets');
       if (fs.existsSync(assetsDir)) {
         fs.rmSync(assetsDir, { recursive: true, force: true });
       }
     },
     closeBundle() {
-      const manifestPath = path.join(demoOutDir, 'manifest.json');
+      fs.mkdirSync(activeOutDir, { recursive: true });
+      const manifestPath = path.join(activeOutDir, 'manifest.json');
       const demoManifest = {
         name: 'AIM Connect — Interactive Showcase',
         short_name: 'AIM Connect',

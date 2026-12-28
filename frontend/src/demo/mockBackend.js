@@ -3,6 +3,10 @@
 
 const DEMO_TOKEN = 'demo-showcase-token';
 
+// Valid 1x1 emerald PNG for interactive demo FileExplorer / #417 Image Markup Editor preview
+const DEMO_SAMPLE_PNG_B64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+P+/HgAFhAJ/wlseKgAAAABJRU5ErkJggg==';
+
 const SHOWCASE_NODES = [
   {
     name: 'aim-auditor',
@@ -10,6 +14,8 @@ const SHOWCASE_NODES = [
     badge: 'CLAUDE',
     status: 'THINKING',
     branch: 'feat/egm-goldfish-swarm',
+    model_label: 'Claude Opus 4.5',
+    effort_label: 'High',
     tokens_used: 46_200,
     tokens_limit: 200_000,
     has_browser_lease: false,
@@ -22,6 +28,11 @@ const SHOWCASE_NODES = [
     badge: 'AGY',
     status: 'IDLE',
     branch: 'master',
+    model_label: 'Gemini 2.5 Pro',
+    effort_label: 'Med',
+    background_tasks: [
+      { id: 'bg-cal-1', label: 'Delta sync watcher', status: 'running', elapsed: '12m' },
+    ],
     tokens_used: 88_000,
     tokens_limit: 1_000_000,
     has_browser_lease: false,
@@ -34,11 +45,13 @@ const SHOWCASE_NODES = [
     badge: 'AGY',
     status: 'IDLE',
     branch: 'master',
+    model_label: 'Gemini 2.5 Pro',
+    effort_label: 'High',
     tokens_used: 184_000,
     tokens_limit: 1_000_000,
     has_browser_lease: true,
     browser_tab_id: 'tab-connect',
-    preview: 'Dual-use fleet cockpit v2.0.1 — Claude Code, Passkeys, Safe-Boot & CDP :9222',
+    preview: 'Dual-use fleet cockpit v2.0.2 — 6 themes, Image Markup Editor, Co-Pilot Pin/Mute & CDP :9222',
     spoken: 'AIM Connect cockpit is online with 12 active tmux sessions and Co-Pilot Browser ready.',
   },
   {
@@ -241,19 +254,36 @@ function buildFortyHistoryRecords() {
 export function createDemoState() {
   const turnsBySession = {};
   SHOWCASE_NODES.forEach((n) => {
-    turnsBySession[n.name] = [
-      {
-        idx: 1,
-        stamp: '14:22:10',
-        user: `Inspect ${n.name} status on branch ${n.branch} and summarize next actions.`,
-        tools: [
-          `Read(/workspace/${n.name}/README.md)`,
-          'Bash(pytest -q && npm run lint)',
-        ],
-        body: `### ${n.name} (${n.badge})\n\n- **Branch:** \`${n.branch}\`\n- **Latest Status:** ${n.preview}\n- **Verification:** All unit & security checks green on \`127.0.0.1:8000\`.`,
-        spoken: n.spoken || `${n.name} is verified and ready for your next directive.`,
-      },
-    ];
+    const primaryBody = `### ${n.name} (${n.badge})\n\n- **Branch:** \`${n.branch}\`\n- **Latest Status:** ${n.preview}\n- **Verification:** All unit & security checks green on \`127.0.0.1:8000\`.`;
+    const primarySpoken = n.spoken || `${n.name} is verified and ready for your next directive.`;
+    const baseTurn = {
+      idx: 1,
+      stamp: '14:22:10',
+      user: `Inspect ${n.name} status on branch ${n.branch} and summarize next actions.`,
+      tools: [
+        `Read(/workspace/${n.name}/README.md)`,
+        'Bash(pytest -q && npm run lint)',
+      ],
+      body: primaryBody,
+      spoken: primarySpoken,
+    };
+    if (n.name === 'aim-connect') {
+      baseTurn.segments = [
+        {
+          stamp: '14:22:10',
+          tools: [`Read(/workspace/${n.name}/README.md)`],
+          body: 'Checked workspace status and active branch telemetry before running the verification suite.',
+          spoken: '',
+        },
+        {
+          stamp: '14:22:18',
+          tools: ['Bash(pytest -q && npm run lint)'],
+          body: primaryBody,
+          spoken: primarySpoken,
+        },
+      ];
+    }
+    turnsBySession[n.name] = [baseTurn];
   });
 
   const tabs = [
@@ -262,6 +292,8 @@ export function createDemoState() {
       title: 'BrianV1981/aim-connect — GitHub',
       url: 'https://github.com/BrianV1981/aim-connect',
       lease: 'aim-connect',
+      pinned: true,
+      muted: false,
       history: ['https://github.com/BrianV1981/aim-connect'],
       histIdx: 0,
     },
@@ -270,6 +302,8 @@ export function createDemoState() {
       title: 'AIM Ecosystem Architecture — GitHub',
       url: 'https://github.com/BrianV1981/aim-ecosystem',
       lease: 'aim-joshua',
+      pinned: false,
+      muted: false,
       history: ['https://github.com/BrianV1981/aim-ecosystem'],
       histIdx: 0,
     },
@@ -278,6 +312,8 @@ export function createDemoState() {
       title: 'Preview Deployment — 2FA Gate',
       url: 'https://portal.example.com/login',
       lease: 'aim-ld',
+      pinned: false,
+      muted: false,
       history: ['https://portal.example.com/login'],
       histIdx: 0,
     },
@@ -286,6 +322,8 @@ export function createDemoState() {
       title: 'Training Academy Portal',
       url: 'https://academy.example.com',
       lease: 'tbsoftwash-academy',
+      pinned: false,
+      muted: false,
       history: ['https://academy.example.com'],
       histIdx: 0,
     },
@@ -294,6 +332,8 @@ export function createDemoState() {
       title: 'Google Search',
       url: 'https://www.google.com',
       lease: '',
+      pinned: false,
+      muted: false,
       history: ['https://www.google.com'],
       histIdx: 0,
     },
@@ -302,6 +342,8 @@ export function createDemoState() {
       title: 'YouTube — AI Engineering',
       url: 'https://www.youtube.com',
       lease: '',
+      pinned: false,
+      muted: true,
       history: ['https://www.youtube.com'],
       histIdx: 0,
     },
@@ -325,6 +367,13 @@ export function createDemoState() {
         'AIM_HOST=0.0.0.0\nAIM_PORT=8000\nAIM_ENABLE_HOSTED_MODULES=false\nALLOW_HTTP=false\n',
       language: 'shell',
       mtime: 1733076200,
+    },
+    '/workspace/aim-connect/preview-card.png': {
+      content: `data:image/png;base64,${DEMO_SAMPLE_PNG_B64}`,
+      language: 'image',
+      is_binary: true,
+      mime: 'image/png',
+      mtime: 1733076300,
     },
   };
 
@@ -426,6 +475,9 @@ function buildFleetPayload(state) {
       repo_name: n.name,
       branch: n.branch,
       is_worktree: n.branch.startsWith('fix/') || n.branch.startsWith('feat/'),
+      model_label: n.model_label || '',
+      effort_label: n.effort_label || '',
+      background_tasks: Array.isArray(n.background_tasks) ? n.background_tasks : [],
       tokens_used: n.tokens_used,
       tokens_limit: n.tokens_limit,
       context_pct: pct,
@@ -831,6 +883,30 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
     const tid = decodeURIComponent(path.split('/')[4] || '');
     return { status: 200, body: { target_id: tid, reloaded: true } };
   }
+  if (path.startsWith('/api/browser/tabs/') && path.endsWith('/duplicate') && m === 'POST') {
+    const tid = decodeURIComponent(path.split('/')[4] || '');
+    const srcTab = state.browser.tabs.find((t) => t.id === tid) || state.browser.tabs[0];
+    const dup = {
+      id: `tab-dup-${Date.now().toString(36)}`,
+      title: srcTab?.title || 'New Tab',
+      url: srcTab?.url || 'about:blank',
+      lease: '',
+      pinned: false,
+      muted: Boolean(state.browser.settings?.mute_new_tabs),
+      history: [srcTab?.url || 'about:blank'],
+      histIdx: 0,
+    };
+    state.browser.tabs.push(dup);
+    return { status: 200, body: { tab: dup, tabs: state.browser.tabs } };
+  }
+  if (path === '/api/browser/tabs/order' && m === 'POST') {
+    const order = Array.isArray(bodyObj?.order) ? bodyObj.order : [];
+    if (order.length) {
+      const rank = new Map(order.map((id, i) => [id, i]));
+      state.browser.tabs.sort((a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999));
+    }
+    return { status: 200, body: { tabs: state.browser.tabs } };
+  }
   if (path === '/api/browser/tabs/close-all' && m === 'POST') {
     const keepPinned = bodyObj?.keep_pinned !== false;
     state.browser.tabs = keepPinned ? state.browser.tabs.filter((t) => t.pinned) : [];
@@ -892,6 +968,16 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
     });
     return { status: 200, body: { favorites: state.browser.favorites } };
   }
+  if (path === '/api/browser/favorites/order' && m === 'POST') {
+    return { status: 200, body: { favorites: state.browser.favorites } };
+  }
+  if (path.startsWith('/api/browser/favorites/') && m === 'DELETE') {
+    const fid = decodeURIComponent(path.split('/')[4] || '');
+    state.browser.favorites = state.browser.favorites
+      .filter((f) => f.id !== fid)
+      .map((f) => (f.type === 'folder' ? { ...f, items: (f.items || []).filter((i) => i.id !== fid) } : f));
+    return { status: 200, body: { favorites: state.browser.favorites } };
+  }
   if (path.startsWith('/api/browser/leases/') && path.endsWith('/clear-human')) {
     const node = state.nodes.find((n) => n.name === 'aim-ld');
     if (node) {
@@ -899,6 +985,34 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
       node.status = 'IDLE';
     }
     return { status: 200, body: { status: 'cleared' } };
+  }
+  if (path.startsWith('/api/browser/leases/') && m === 'DELETE') {
+    const leaseName = decodeURIComponent(path.split('/')[4] || '');
+    for (const t of state.browser.tabs) {
+      if (t.lease === leaseName) t.lease = '';
+    }
+    return { status: 200, body: { released: leaseName, tabs: state.browser.tabs } };
+  }
+  if (path === '/api/browser/telemetry/clear' && m === 'POST') {
+    return { status: 200, body: { cleared: true } };
+  }
+  if (path === '/api/browser/diagnostics/save' && m === 'POST') {
+    return { status: 200, body: { saved: true, path: '/workspace/aim-connect/browser-diagnostics.json' } };
+  }
+  if (path === '/api/browser/upload-staging' && m === 'POST') {
+    return { status: 200, body: { path: '/workspace/aim-connect/staged-upload.png', filename: 'staged-upload.png' } };
+  }
+  if (path === '/api/browser/host-window' && m === 'POST') {
+    return { status: 200, body: { opened: true, demo: true } };
+  }
+  if (path === '/api/browser/clean-signin' && m === 'POST') {
+    return { status: 200, body: { active: false, demo: true, message: 'Clean Sign-In requires a live host desktop display.' } };
+  }
+  if (path === '/api/browser/clean-signin/resume' && m === 'POST') {
+    return { status: 200, body: { running: true, tabs: state.browser.tabs } };
+  }
+  if (path.startsWith('/api/browser/downloads/') && m === 'GET') {
+    return { status: 200, body: { ok: true, demo: true } };
   }
   if (path === '/api/browser/downloads') {
     return { status: 200, body: { downloads: [] } };
@@ -952,7 +1066,67 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
         };
       });
     const dedup = Array.from(new Map(entries.map((e) => [e.path, e])).values());
-    return { status: 200, body: { current_path: dir, parent_path: '/workspace', items: dedup } };
+    return { status: 200, body: { path: dir, current_path: dir, parent_path: '/workspace', items: dedup } };
+  }
+  if (path === '/api/file/raw' && m === 'GET') {
+    const fpath = parsed.searchParams.get('path') || '/workspace/aim-connect/preview-card.png';
+    const entry = state.filesByPath[fpath];
+    if (entry?.is_binary && typeof entry.content === 'string' && entry.content.startsWith('data:')) {
+      return { status: 200, rawDataUrl: entry.content, contentType: entry.mime || 'image/png', body: {} };
+    }
+    return {
+      status: 200,
+      rawText: typeof entry?.content === 'string' ? entry.content : '',
+      contentType: 'text/plain; charset=utf-8',
+      body: {},
+    };
+  }
+  if (path === '/api/file/download' && m === 'GET') {
+    const fpath = parsed.searchParams.get('path') || '/workspace/aim-connect/README.md';
+    const entry = state.filesByPath[fpath];
+    return {
+      status: 200,
+      rawText: typeof entry?.content === 'string' ? entry.content : '',
+      contentType: 'application/octet-stream',
+      body: {},
+    };
+  }
+  if (path === '/api/file/image/save' && m === 'POST') {
+    const fpath = String(bodyObj?.path || '/workspace/aim-connect/preview-card.png');
+    const saveAsCopy = Boolean(bodyObj?.save_as_copy);
+    const outPath = saveAsCopy ? fpath.replace(/(\.[^.]+)?$/, '-markup$1') : fpath;
+    const dataUrl = String(bodyObj?.data_url || `data:image/png;base64,${DEMO_SAMPLE_PNG_B64}`);
+    const mtime = Date.now() / 1000;
+    state.filesByPath[outPath] = { content: dataUrl, language: 'image', is_binary: true, mime: 'image/png', mtime };
+    return { status: 200, body: { path: outPath, mtime, saved: true } };
+  }
+  if (path === '/api/file/rename' && m === 'POST') {
+    const oldPath = String(bodyObj?.path || '');
+    const newPath = String(bodyObj?.new_path || '');
+    if (oldPath && newPath && state.filesByPath[oldPath]) {
+      state.filesByPath[newPath] = state.filesByPath[oldPath];
+      delete state.filesByPath[oldPath];
+    }
+    return { status: 200, body: { old_path: oldPath, new_path: newPath || oldPath } };
+  }
+  if (path === '/api/file/duplicate' && m === 'POST') {
+    const srcPath = String(bodyObj?.path || '');
+    const copyPath = srcPath.replace(/(\.[^.]+)?$/, '-copy$1');
+    if (srcPath && state.filesByPath[srcPath]) {
+      state.filesByPath[copyPath] = { ...state.filesByPath[srcPath], mtime: Date.now() / 1000 };
+    }
+    return { status: 200, body: { path: copyPath } };
+  }
+  if (path === '/api/file/view-ticket' && m === 'POST') {
+    const fpath = String(bodyObj?.path || '/workspace/aim-connect/README.md');
+    const q = encodeURIComponent(fpath);
+    return { status: 200, body: { url: `/api/file/view?path=${q}`, local_view_url: `/api/file/view?path=${q}` } };
+  }
+  if (path === '/api/file/view' && m === 'GET') {
+    return { status: 200, rawText: '<html><body><p>Demo file preview</p></body></html>', contentType: 'text/html', body: {} };
+  }
+  if (path === '/api/file/reveal' && m === 'POST') {
+    return { status: 200, body: { revealed: true, demo: true } };
   }
   if (path === '/api/file/stat' && m === 'GET') {
     const fpath = parsed.searchParams.get('path') || '/workspace/aim-connect/README.md';
@@ -1005,6 +1179,67 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
         modified: state.filesByPath['/workspace/aim-connect/backend/harness_registry.py'].content,
       },
     };
+  }
+  if (path === '/api/brain/search') {
+    const q = String(bodyObj?.query || parsed.searchParams.get('q') || '').trim();
+    return {
+      status: 200,
+      body: {
+        query: q,
+        results: q
+          ? [
+              {
+                source: 'memory-wiki/pages/backend_architecture.md',
+                score: 0.94,
+                snippet: `Hybrid RAG match for "${q}" in AIM-Connect architecture wiki.`,
+              },
+            ]
+          : [],
+      },
+    };
+  }
+  if (path.startsWith('/api/sessions/') && path.endsWith('/interrupt') && m === 'POST') {
+    const sess = decodeURIComponent(path.split('/')[3] || '');
+    const node = state.nodes.find((n) => n.name === sess);
+    if (node) node.status = 'IDLE';
+    return { status: 200, body: { session: sess, interrupted: true, sequence: 'Escape' } };
+  }
+  if (path.startsWith('/api/sessions/') && path.endsWith('/fast-resume') && m === 'POST') {
+    const sess = decodeURIComponent(path.split('/')[3] || '');
+    return { status: 200, body: { session: sess, resumed: true, agent: 'claude' } };
+  }
+  if (path.startsWith('/api/sessions/') && path.endsWith('/command') && m === 'POST') {
+    const sess = decodeURIComponent(path.split('/')[3] || '');
+    return { status: 200, body: { session: sess, sent: true, command: String(bodyObj?.command || '') } };
+  }
+  if (path.startsWith('/api/sessions/history/') && m === 'GET') {
+    const hid = decodeURIComponent(path.split('/')[4] || '');
+    const rec = state.historyRecords.find((r) => r.id === hid) || state.historyRecords[0];
+    return {
+      status: 200,
+      body: {
+        id: rec?.id || hid,
+        session: rec?.session || 'aim-connect',
+        turns: state.turnsBySession[rec?.session || 'aim-connect'] || [],
+      },
+    };
+  }
+  if (path.startsWith('/api/tmux/') && path.endsWith('/windows') && m === 'GET') {
+    const sess = decodeURIComponent(path.split('/')[3] || 'aim-connect');
+    return {
+      status: 200,
+      body: {
+        session: sess,
+        windows: [{ index: 0, name: 'main', active: true, panes: 1 }],
+      },
+    };
+  }
+  if (path.startsWith('/api/tmux/') && path.endsWith('/exec') && m === 'POST') {
+    const sess = decodeURIComponent(path.split('/')[3] || 'aim-connect');
+    return { status: 200, body: { session: sess, ok: true, demo: true } };
+  }
+  if (path === '/api/tmux/host-control' && m === 'POST') {
+    return { status: 200, body: { ok: true, demo: true } };
   }
   if (path === '/api/forensics/search') {
     const q = (parsed.searchParams.get('q') || '').trim();
@@ -1126,6 +1361,28 @@ export function installDemoBackend() {
       }
     }
     const result = await handleDemoApiRequest(state, `${parsed.pathname}${parsed.search}`, init?.method || 'GET', bodyObj);
+    if (result.rawDataUrl) {
+      const b64 = result.rawDataUrl.split(',')[1] || '';
+      const binStr = atob(b64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i += 1) bytes[i] = binStr.charCodeAt(i);
+      return new Response(bytes, {
+        status: result.status,
+        headers: {
+          'Content-Type': result.contentType || 'application/octet-stream',
+          'X-AIM-Build': state.nodeInfo.build_id,
+        },
+      });
+    }
+    if (result.rawText !== undefined) {
+      return new Response(result.rawText, {
+        status: result.status,
+        headers: {
+          'Content-Type': result.contentType || 'text/plain; charset=utf-8',
+          'X-AIM-Build': state.nodeInfo.build_id,
+        },
+      });
+    }
     return new Response(JSON.stringify(result.body), {
       status: result.status,
       headers: {
@@ -1135,7 +1392,11 @@ export function installDemoBackend() {
     });
   };
 
-  class DemoWebSocket {
+  window.WebSocket = createDemoWebSocketClass(state);
+}
+
+export function createDemoWebSocketClass(state) {
+  return class DemoWebSocket {
     static CONNECTING = 0;
     static OPEN = 1;
     static CLOSING = 2;
@@ -1149,25 +1410,55 @@ export function installDemoBackend() {
       this.onmessage = null;
       this.onclose = null;
       this.onerror = null;
+      this._listeners = { open: new Set(), message: new Set(), close: new Set(), error: new Set() };
       this._activeSession = 'aim-connect';
       this._isBrowser = this.url.includes('/ws/browser');
 
       setTimeout(() => {
         if (this.readyState !== DemoWebSocket.CONNECTING) return;
         this.readyState = DemoWebSocket.OPEN;
-        this.onopen?.({ type: 'open' });
+        this._dispatch('open', { type: 'open' });
       }, 25);
+    }
+
+    addEventListener(type, listener) {
+      if (typeof listener !== 'function') return;
+      const bucket = this._listeners[type] || (this._listeners[type] = new Set());
+      bucket.add(listener);
+    }
+
+    removeEventListener(type, listener) {
+      this._listeners[type]?.delete(listener);
+    }
+
+    dispatchEvent(event) {
+      if (!event?.type) return false;
+      this._dispatch(event.type, event);
+      return true;
+    }
+
+    _dispatch(type, event) {
+      const handler = this[`on${type}`];
+      if (typeof handler === 'function') {
+        handler.call(this, event);
+      }
+      const bucket = this._listeners[type];
+      if (bucket) {
+        for (const fn of Array.from(bucket)) {
+          fn.call(this, event);
+        }
+      }
     }
 
     _emitJson(payload) {
       if (this.readyState !== DemoWebSocket.OPEN) return;
-      this.onmessage?.({ data: JSON.stringify(payload) });
+      this._dispatch('message', { type: 'message', data: JSON.stringify(payload) });
     }
 
     _emitPtyText(text) {
       if (this.readyState !== DemoWebSocket.OPEN) return;
       const enc = new TextEncoder().encode(text);
-      this.onmessage?.({ data: enc.buffer });
+      this._dispatch('message', { type: 'message', data: enc.buffer });
     }
 
     send(data) {
@@ -1252,9 +1543,7 @@ export function installDemoBackend() {
     close() {
       if (this.readyState === DemoWebSocket.CLOSED) return;
       this.readyState = DemoWebSocket.CLOSED;
-      this.onclose?.({ code: 1000, reason: 'Demo closed' });
+      this._dispatch('close', { type: 'close', code: 1000, reason: 'Demo closed' });
     }
-  }
-
-  window.WebSocket = DemoWebSocket;
+  };
 }

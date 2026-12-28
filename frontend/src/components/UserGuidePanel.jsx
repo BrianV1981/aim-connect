@@ -4,6 +4,7 @@ import {
   GUIDE_CATEGORIES,
   USER_GUIDE_SECTIONS,
   USER_GUIDE_SHORTCUTS,
+  resolveGuideAssetUrl,
   searchUserGuide,
 } from '../userGuideData';
 
@@ -108,7 +109,7 @@ export default function UserGuidePanel({
               title="Click to inspect full-size screenshot"
             >
               <img
-                src={section.screenshot.src}
+                src={resolveGuideAssetUrl(section.screenshot.src)}
                 alt={section.screenshot.alt}
                 className="guide-shot-img"
                 loading="lazy"
@@ -384,7 +385,11 @@ export default function UserGuidePanel({
               </button>
             </div>
             <div className="guide-lightbox-stage">
-              <img src={lightboxShot.src} alt={lightboxShot.alt} className="guide-lightbox-img" />
+              <img
+                src={resolveGuideAssetUrl(lightboxShot.src)}
+                alt={lightboxShot.alt}
+                className="guide-lightbox-img"
+              />
             </div>
             {lightboxShot.caption && (
               <div className="guide-lightbox-caption">{lightboxShot.caption}</div>

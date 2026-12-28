@@ -1,5 +1,17 @@
 // AIM-Connect Enterprise User Guide — Structured Knowledge Base & Search Engine (#420)
 
+export function resolveGuideAssetUrl(rawSrc, baseUrl) {
+  const clean = String(rawSrc || '').trim().replace(/^\.?\//, '');
+  if (!clean) return '';
+  if (/^(https?:|data:|blob:)/i.test(rawSrc)) return rawSrc;
+  const resolvedBase =
+    baseUrl !== undefined
+      ? String(baseUrl || '/')
+      : (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.BASE_URL) || '/';
+  const normalizedBase = resolvedBase.endsWith('/') ? resolvedBase : `${resolvedBase}/`;
+  return `${normalizedBase}${clean}`;
+}
+
 export const GUIDE_CATEGORIES = [
   { id: 'all', label: 'All Chapters' },
   { id: 'workspace', label: 'Cockpit & Fleet' },
@@ -34,7 +46,7 @@ export const USER_GUIDE_SECTIONS = [
     summary:
       'AIM-Connect unifies your local and cloud AI coding agents, a split-pane code & media explorer, an inline image markup editor, and a shared Co-Pilot Chromium browser into a single responsive web cockpit.',
     screenshot: {
-      src: '/guide/guide-cockpit-overview.png',
+      src: 'guide/guide-cockpit-overview.png',
       alt: 'AIM-Connect full desktop split-pane cockpit',
       caption: 'Full desktop workspace: Fleet Sidebar (left), active Chat View / Terminal stage (center), and Split-Pane File Explorer with pinned tab (right).',
       callouts: [
@@ -71,7 +83,7 @@ export const USER_GUIDE_SECTIONS = [
     summary:
       'The Fleet Sidebar monitors every running tmux session and CLI agent (Antigravity, Claude Code, Codex, OpenCode, Grok, Gemini, and background daemons) with live thinking state, context-window meters, and one-click session management.',
     screenshot: {
-      src: '/guide/guide-fleet-sidebar.png',
+      src: 'guide/guide-fleet-sidebar.png',
       alt: 'AIM-Connect Fleet Sidebar with status filters, context bars, and resurrect controls',
       caption: 'Fleet Sidebar showing filter pills, active model/effort badges, context usage meters, unread indicators, and bottom SAVE STATE / RESTORE controls.',
       callouts: [
@@ -109,7 +121,7 @@ export const USER_GUIDE_SECTIONS = [
     summary:
       'Every agent session supports two synchronized views: CHAT VIEW renders structured live transcripts, tool calls, spoken summaries, and interactive gate cards, while RAW TERM exposes the direct xterm.js PTY stream.',
     screenshot: {
-      src: '/guide/guide-chat-view.png',
+      src: 'guide/guide-chat-view.png',
       alt: 'AIM-Connect Chat View transcript and Composer stage',
       caption: 'Chat View showing operator prompts, collapsible tool call summaries, rendered Markdown replies, spoken summary (🔊) cards, and the multi-line Composer.',
       callouts: [
@@ -148,7 +160,7 @@ export const USER_GUIDE_SECTIONS = [
     summary:
       'The split-pane File Explorer combines a full Monaco code editor, 2 MiB chunked Markdown preview, inline media players, Git diff viewer, automatic disk sync, and browser-style pinned tabs.',
     screenshot: {
-      src: '/guide/guide-file-explorer-pinned.png',
+      src: 'guide/guide-file-explorer-pinned.png',
       alt: 'AIM-Connect File Explorer with pinned tab, breadcrumb action bar, and rendered Markdown preview',
       caption: 'File Explorer showing a locked pinned tab (pin icon, left-aligned, close × hidden), the breadcrumb action toolbar, and rendered Markdown preview.',
       callouts: [
@@ -188,7 +200,7 @@ export const USER_GUIDE_SECTIONS = [
     summary:
       'Click EDIT on any picture open in the File Explorer viewer to mark it up directly in place—no external app required. Built with familiar basic annotation tools, full Undo/Redo history, and flexible Save / Save as copy / Copy image actions.',
     screenshot: {
-      src: '/guide/guide-image-editor.png',
+      src: 'guide/guide-image-editor.png',
       alt: 'AIM-Connect Inline Image Markup Editor with Pen color palette, size slider, draw styles, and Save split button',
       caption: 'Inline Image Markup Editor open inside File Explorer with drawn annotation, Pen popover (30 colors, live size preview, 6 draw styles), Undo/Redo, Cancel, and Save split-dropdown.',
       callouts: [
@@ -228,7 +240,7 @@ export const USER_GUIDE_SECTIONS = [
     summary:
       'The Co-Pilot Browser streams a shared loopback Chromium (:9222) instance straight into your split pane. Both you and your CLI agents can collaborate in the same browser with per-agent tab isolation (--tab <lease>), human login handoff, and instant annotated screenshots.',
     screenshot: {
-      src: '/guide/guide-copilot-browser.png',
+      src: 'guide/guide-copilot-browser.png',
       alt: 'AIM-Connect Co-Pilot Browser split pane',
       caption: 'Co-Pilot Browser split pane with multi-tab strip, address bar, interactive screencast viewport, download progress controls, and screenshot capture.',
       callouts: [
@@ -266,7 +278,7 @@ export const USER_GUIDE_SECTIONS = [
     summary:
       'Navigate large fleets and months of engineering transcripts in milliseconds using the Command Palette, full-text Forensics search, and the per-project Session History Vault.',
     screenshot: {
-      src: '/guide/guide-command-palette.png',
+      src: 'guide/guide-command-palette.png',
       alt: 'AIM-Connect Command Palette quick search overlay',
       caption: 'Command Palette (Ctrl+K) for instant fuzzy jumping across active sessions, actions, macros, and settings tabs.',
       callouts: [
@@ -326,7 +338,7 @@ export const USER_GUIDE_SECTIONS = [
     summary:
       'System Settings & Vault centralizes visual themes, supervised boot/resurrect preferences, keyboard & alert tuning, voice engines, and zero-trust cryptographic security controls.',
     screenshot: {
-      src: '/guide/guide-settings-vault.png',
+      src: 'guide/guide-settings-vault.png',
       alt: 'AIM-Connect System Settings & Vault modal',
       caption: 'System Settings & Vault modal organizing Appearance & App, TMUX & Boot, Keyboard & Alerts, Voice & Neural TTS, Security & 3FA, and this built-in User Guide.',
       callouts: [
