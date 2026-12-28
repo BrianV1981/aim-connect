@@ -63,22 +63,34 @@ if ! tmux has-session 2>/dev/null; then
         echo "[boot-restore] Dead tmux daemon detected; bootstrapping cold-boot tmux-resurrect restore..."
         LAST_SNAP="$(resolve_last_snapshot)"
         STAGE_DIR=""
-        if is_supervised_systemd_installed && [ -f "$LAST_SNAP" ] && grep -q $'^pane\taim-connect-workspace\t' "$LAST_SNAP" 2>/dev/null; then
+        EXCLUDE_DAEMONS="0"
+        if is_supervised_systemd_installed; then
+            EXCLUDE_DAEMONS="1"
+        fi
+        if [ -f "$LAST_SNAP" ]; then
             STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aim_boot_resurrect.XXXXXX")"
             PYTHONPATH="$REPO_ROOT/backend" "$PYTHON_BIN" -c '
 import os, sys
 from pathlib import Path
+import pane_sessions as ps
 import tmux_workspace_manager as twm
 src = Path(sys.argv[1])
 dst_dir = Path(sys.argv[2])
-filtered, _ = twm.filter_resurrect_snapshot_text(src.read_text(encoding="utf-8", errors="ignore"), selected_sessions=None, exclude_daemons=True)
+exclude_daemons = sys.argv[3] == "1"
+manifest = ps.read_manifest()
+filtered, _ = twm.filter_resurrect_snapshot_text(
+    src.read_text(encoding="utf-8", errors="ignore"),
+    selected_sessions=None,
+    exclude_daemons=exclude_daemons,
+    manifest=manifest,
+)
 (dst_dir / "last").write_text(filtered, encoding="utf-8")
 archive = src.resolve().parent / "pane_contents.tar.gz"
 if not archive.is_file():
     archive = src.parent / "pane_contents.tar.gz"
 if archive.is_file():
     os.symlink(str(archive), str(dst_dir / "pane_contents.tar.gz"))
-' "$LAST_SNAP" "$STAGE_DIR" 2>/dev/null || { rm -rf "$STAGE_DIR"; STAGE_DIR=""; }
+' "$LAST_SNAP" "$STAGE_DIR" "$EXCLUDE_DAEMONS" 2>/dev/null || { rm -rf "$STAGE_DIR"; STAGE_DIR=""; }
         fi
 
         if is_supervised_systemd_installed && [ "${AIM_SKIP_SYSTEMCTL:-0}" != "1" ] && command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then

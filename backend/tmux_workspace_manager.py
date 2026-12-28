@@ -532,13 +532,65 @@ def is_control_plane_daemon_pane(session_name: str, pane_cmd: str = "", full_cmd
     return False
 
 
+def sanitize_resurrect_pane_line(
+    line: str,
+    manifest_panes: dict | None = None,
+) -> str:
+    """Repair empty-title column shifts and child-process hijacks on a tmux-resurrect pane TSV line (#414)."""
+    if not line.startswith("pane\t"):
+        return line
+    parts = line.split("\t")
+    if len(parts) < 6:
+        return line
+
+    # Repair classic tmux-resurrect empty-pane_title shift where IFS=$'\t' collapsed \t\t:
+    # pane <sess> <win> <wact> <wflg> <pidx> :<cwd> <pact> <cmd> <pid> :
+    if len(parts) >= 10 and parts[6].startswith(":/") and parts[7] in ("0", "1"):
+        rebuilt = parts[:6] + [
+            "-",
+            parts[6],
+            parts[7],
+            parts[8] if len(parts) > 8 else "bash",
+            parts[10] if len(parts) > 10 and parts[10].startswith(":") else ":",
+        ]
+        parts = rebuilt
+    else:
+        while len(parts) < 11:
+            parts.append(":" if len(parts) == 10 else "")
+        if len(parts) > 11:
+            parts = parts[:10] + [" ".join(parts[10:])]
+
+    # Never leave pane_title blank (prevents bash IFS=$'\t' from collapsing adjacent tabs on restore).
+    if not parts[6].strip():
+        parts[6] = "-"
+
+    if isinstance(manifest_panes, dict):
+        pane_key = f"{parts[1]}:{parts[2]}.{parts[5]}"
+        entry = manifest_panes.get(pane_key)
+        if isinstance(entry, dict):
+            cwd = str(entry.get("cwd") or "").strip()
+            if cwd and (not parts[7].startswith(":/") or parts[7] == ":"):
+                parts[7] = f":{cwd}"
+            harness = str(entry.get("harness") or "").strip().lower()
+            if harness and harness in pane_sessions.RESUMABLE_HARNESSES:
+                full_cmd = parts[10][1:] if parts[10].startswith(":") else parts[10]
+                full_low = full_cmd.lower()
+                if not full_low.strip() or harness not in full_low:
+                    parts[9] = harness
+                    parts[10] = f":{harness}"
+
+    return "\t".join(parts[:11])
+
+
 def filter_resurrect_snapshot_text(
     raw_text: str,
     selected_sessions: set[str] | None = None,
     exclude_daemons: bool = False,
+    manifest: dict | None = None,
 ) -> tuple[str, list[str]]:
-    """Filter a tmux-resurrect TSV snapshot down to selected sessions and/or non-daemon panes (#322)."""
+    """Filter and sanitize a tmux-resurrect TSV snapshot (#322, #414)."""
     lines = (raw_text or "").splitlines()
+    manifest_panes = (manifest or {}).get("panes") if isinstance(manifest, dict) else None
     kept_pane_lines: list[str] = []
     kept_sessions: set[str] = set()
     kept_windows: set[tuple[str, str]] = set()
@@ -546,7 +598,8 @@ def filter_resurrect_snapshot_text(
     for line in lines:
         if not line.startswith("pane\t"):
             continue
-        parts = line.split("\t")
+        repaired = sanitize_resurrect_pane_line(line, manifest_panes=manifest_panes)
+        parts = repaired.split("\t")
         if len(parts) < 2 or not parts[1]:
             continue
         sess = parts[1]
@@ -559,7 +612,7 @@ def filter_resurrect_snapshot_text(
             continue
         if selected_sessions is not None and sess not in selected_sessions:
             continue
-        kept_pane_lines.append(line)
+        kept_pane_lines.append(repaired)
         kept_sessions.add(sess)
         kept_windows.add((sess, win_num))
 
@@ -746,6 +799,20 @@ def save_tmux_workspace(force: bool = False, home_dir: str | None = None, timeou
     _, _, last_after = get_resurrect_paths(home_dir=home_dir)
     new_mtime = None
     if last_after is not None and last_after.exists():
+        # #414: Sanitize saved snapshot immediately against empty pane_title & MCP child hijacks.
+        try:
+            snap_target = last_after.resolve()
+            raw_saved = snap_target.read_text(encoding="utf-8", errors="ignore")
+            repaired_saved, _ = filter_resurrect_snapshot_text(
+                raw_saved,
+                selected_sessions=None,
+                exclude_daemons=False,
+                manifest=manifest,
+            )
+            if repaired_saved and repaired_saved != raw_saved:
+                snap_target.write_text(repaired_saved, encoding="utf-8")
+        except OSError:
+            pass
         new_mtime = last_after.stat().st_mtime
     verified = new_mtime is not None and (last_saved_at is None or new_mtime > last_saved_at)
     new_saved_count, _ = get_saved_resurrect_session_count(home_dir=home_dir)
@@ -1030,24 +1097,18 @@ def restore_tmux_workspace(home_dir: str | None = None, wait_seconds: int = 5) -
     bootstrapped = server_check.returncode != 0
 
     supervised = is_supervised_systemd_installed(home_dir=home_dir)
+    manifest = pane_sessions.read_manifest(home=home_dir)
     raw_text = last_file.read_text(encoding="utf-8", errors="ignore") if (last_file and last_file.is_file()) else ""
-    has_daemon_panes = False
-    if supervised and raw_text:
-        for ln in raw_text.splitlines():
-            if ln.startswith("pane\t"):
-                pts = ln.split("\t")
-                if len(pts) >= 2 and is_control_plane_daemon_pane(
-                    pts[1],
-                    pts[9] if len(pts) > 9 else "",
-                    pts[10] if len(pts) > 10 else "",
-                ):
-                    has_daemon_panes = True
-                    break
-
     stage_dir: Path | None = None
-    if has_daemon_panes and last_file is not None:
-        filtered_tsv, _ = filter_resurrect_snapshot_text(raw_text, selected_sessions=None, exclude_daemons=True)
-        stage_dir = _stage_filtered_snapshot_dir(last_file, filtered_tsv)
+    if raw_text and last_file is not None:
+        filtered_tsv, _ = filter_resurrect_snapshot_text(
+            raw_text,
+            selected_sessions=None,
+            exclude_daemons=supervised,
+            manifest=manifest,
+        )
+        if filtered_tsv and filtered_tsv != raw_text:
+            stage_dir = _stage_filtered_snapshot_dir(last_file, filtered_tsv)
 
     cmd = _build_staged_restore_shell_cmd(restore_script, stage_dir, bootstrapped, wait_seconds)
     subprocess.Popen(["bash", "-c", cmd])
@@ -1082,16 +1143,17 @@ def restore_selected_tmux_sessions(
         raise ValueError("Select at least one saved session to restore.")
 
     supervised = is_supervised_systemd_installed(home_dir=home_dir)
+    manifest = pane_sessions.read_manifest(home=home_dir)
     raw_text = last_file.read_text(encoding="utf-8", errors="ignore")
     filtered_tsv, kept_sessions = filter_resurrect_snapshot_text(
         raw_text,
         selected_sessions=set(cleaned),
         exclude_daemons=supervised,
+        manifest=manifest,
     )
     if not kept_sessions:
         raise ValueError("None of the requested sessions exist in the saved snapshot.")
 
-    manifest = pane_sessions.read_manifest(home=home_dir)
     manifest_panes = (manifest or {}).get("panes") or {}
     kept_set = set(kept_sessions)
     selected_manifest_panes = {

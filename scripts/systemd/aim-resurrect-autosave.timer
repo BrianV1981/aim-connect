@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic AIM-Connect Tmux Workspace Auto-Save Timer (#414)
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=15min
+AccuracySec=1min
+Unit=aim-resurrect-autosave.service
+
+[Install]
+WantedBy=timers.target

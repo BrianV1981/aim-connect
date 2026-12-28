@@ -1,0 +1,8 @@
+[Unit]
+Description=AIM-Connect Guarded Tmux Workspace & Exact Pane Manifest Auto-Save (#414)
+After=aim-connect.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=__REPO_ROOT__
+ExecStart=/usr/bin/env python3 __REPO_ROOT__/scripts/aim_pane_resume.py --autosave

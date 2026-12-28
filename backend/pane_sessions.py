@@ -25,6 +25,7 @@ import shlex
 import sqlite3
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -280,6 +281,108 @@ def store_candidates(harness: str, cwd: str, home: str | None = None) -> list[st
         return []
 
 
+def _parse_store_timestamp(raw: object) -> float:
+    if raw is None:
+        return 0.0
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val / 1000.0 if val > 1e12 else val
+    text = str(raw).strip()
+    if not text:
+        return 0.0
+    try:
+        val = float(text)
+        return val / 1000.0 if val > 1e12 else val
+    except ValueError:
+        pass
+    try:
+        norm = text.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _store_latest_with_mtime(harness: str, cwd: str, home: str | None = None) -> tuple[str | None, float]:
+    """Return (latest_session_id, mtime_epoch) for a harness+cwd store (#414)."""
+    if not cwd:
+        return None, 0.0
+    base_home = _home(home)
+    try:
+        if harness == "agy":
+            db = Path(os.environ.get("AIM_AGY_APP_DIR", str(base_home / ".gemini" / "antigravity-cli"))) / "conversation_summaries.db"
+            rows = _ro_query(
+                db,
+                "SELECT conversation_id, last_modified_time, workspace_uris FROM conversation_summaries "
+                "WHERE COALESCE(parent_conversation_id, '') = '' AND COALESCE(nesting_depth, 0) = 0 "
+                "AND workspace_uris LIKE ? ORDER BY last_modified_time DESC LIMIT 50",
+                (f"%{cwd}%",),
+            )
+            target = f"file://{cwd}"
+            for cid, lm, uris in rows:
+                try:
+                    uri_list = json.loads(uris or "[]")
+                except ValueError:
+                    continue
+                if target in uri_list and cid:
+                    return str(cid), _parse_store_timestamp(lm)
+            return None, 0.0
+        if harness == "opencode":
+            db = base_home / ".local" / "share" / "opencode" / "opencode.db"
+            rows = _ro_query(
+                db,
+                "SELECT id, time_updated FROM session WHERE directory = ? AND parent_id IS NULL "
+                "AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 1",
+                (cwd,),
+            )
+            if rows and rows[0][0]:
+                return str(rows[0][0]), _parse_store_timestamp(rows[0][1])
+            return None, 0.0
+        if harness == "grok":
+            base = base_home / ".grok" / "sessions" / quote(cwd, safe="")
+            if not base.is_dir():
+                return None, 0.0
+            found = [
+                ((entry / "events.jsonl").stat().st_mtime, entry.name)
+                for entry in base.iterdir()
+                if entry.is_dir() and (entry / "events.jsonl").is_file()
+            ]
+            if found:
+                mt, sid = max(found)
+                return sid, float(mt)
+            return None, 0.0
+        if harness == "claude":
+            claude_root = Path(os.environ.get("AIM_CLAUDE_HOME", "").strip() or str(base_home / ".claude"))
+            base = claude_root / "projects" / claude_project_slug(cwd)
+            if not base.is_dir():
+                return None, 0.0
+            files = [p for p in base.glob("*.jsonl") if not p.name.startswith("agent-")]
+            if files:
+                newest = max(files, key=lambda p: p.stat().st_mtime)
+                return newest.stem, float(newest.stat().st_mtime)
+            return None, 0.0
+        if harness == "codex":
+            base = base_home / ".codex" / "sessions"
+            if not base.is_dir():
+                return None, 0.0
+            files = sorted(base.rglob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:400]
+            for path in files:
+                try:
+                    with path.open("r", encoding="utf-8", errors="replace") as fh:
+                        first = json.loads(fh.readline() or "{}")
+                except (OSError, ValueError):
+                    continue
+                payload = first.get("payload") if isinstance(first, dict) else None
+                if isinstance(payload, dict) and payload.get("cwd") == cwd and payload.get("id"):
+                    return str(payload["id"]), float(path.stat().st_mtime)
+            return None, 0.0
+    except OSError:
+        return None, 0.0
+    return None, 0.0
+
+
 # ---------------------------------------------------------------------------
 # Capture (SAVE)
 # ---------------------------------------------------------------------------
@@ -463,8 +566,25 @@ def resolve_restore_argv(
     home: str | None = None,
 ) -> tuple[list[str], str]:
     """Return (argv, source) to relaunch ``harness`` in a restored pane."""
-    entry = ((manifest or {}).get("panes") or {}).get(pane_key)
+    panes_map = (manifest or {}).get("panes") or {}
+    entry = panes_map.get(pane_key)
     if isinstance(entry, dict) and entry.get("harness") == harness and entry.get("session_id"):
+        # #414: For single-pane (harness, cwd) workspaces, upgrade stale manifest pins when a newer
+        # top-level conversation (e.g. post-/aim-handoff) was modified after manifest.captured_at.
+        captured_at = _parse_store_timestamp((manifest or {}).get("captured_at"))
+        effective_cwd = cwd or str(entry.get("cwd") or "")
+        if captured_at > 0 and effective_cwd:
+            same_group = sum(
+                1
+                for v in panes_map.values()
+                if isinstance(v, dict)
+                and v.get("harness") == harness
+                and str(v.get("cwd") or "") == effective_cwd
+            )
+            if same_group <= 1:
+                latest_id, latest_mtime = _store_latest_with_mtime(harness, effective_cwd, home=home)
+                if latest_id and latest_id != entry["session_id"] and latest_mtime > captured_at + 5.0:
+                    return build_resume_argv(harness, latest_id, skip_permissions=skip_permissions), "store-newer"
         return build_resume_argv(harness, entry["session_id"], skip_permissions=skip_permissions), "manifest"
 
     spec = HARNESS_RESUME.get(harness) or {}

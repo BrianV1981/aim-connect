@@ -51,9 +51,31 @@ def _capture() -> int:
     return 0
 
 
+def _autosave() -> int:
+    """Periodic guarded tmux workspace + exact pane manifest save (#414)."""
+    check = subprocess.run(["tmux", "has-session"], capture_output=True)
+    if check.returncode != 0:
+        return 0
+    try:
+        res = twm.save_tmux_workspace(force=False)
+    except FileNotFoundError:
+        return 0
+    status = res.get("status", "unknown")
+    if status == "confirm_required":
+        print(f"[aim-autosave] skipped by Empty-Save Guardrail ({res.get('active_session_count')} active < {res.get('saved_session_count')} saved)")
+        return 0
+    print(
+        f"[aim-autosave] status={status} sessions={res.get('saved_session_count')} "
+        f"exact={res.get('exact_pane_count')}/{res.get('agent_pane_count')}"
+    )
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if "--capture" in argv:
         return _capture()
+    if "--autosave" in argv:
+        return _autosave()
 
     positional = [a for a in argv if not a.startswith("--")]
     if not positional:
