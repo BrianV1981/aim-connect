@@ -67,3 +67,11 @@ test('FleetSidebar, App, and App.css implement high-contrast NEW unread styling 
   assert.match(appCss, /\.fleet-status-dot\.unread\s*\{/);
   assert.match(appCss, /\.fleet-unread-badge\s*\{[^}]*flex-shrink:\s*0/);
 });
+
+test('WebSocket CONNECTED status indicator stays semantic green across all themes (#415)', () => {
+  const appCss = fs.readFileSync(path.join(__dirname, 'App.css'), 'utf8');
+  const m = appCss.match(/\.status-indicator\.connected\s*\{([^}]+)\}/);
+  assert.ok(m, 'Missing .status-indicator.connected rule');
+  assert.doesNotMatch(m[1], /var\(--accent\)/, 'CONNECTED LED must not bind to --accent (orange-red on Navy theme)');
+  assert.match(m[1], /#00ffa3|#10b981/i);
+});

@@ -650,9 +650,14 @@ svg.lucide {
 }
 
 .status-indicator.connected {
-  background-color: var(--accent);
-  box-shadow: 0 0 10px var(--accent);
+  background-color: #00ffa3;
+  box-shadow: 0 0 10px rgba(0, 255, 163, 0.78);
   animation: led-pulse 1.8s ease-in-out infinite;
+}
+
+[data-theme="light"] .status-indicator.connected {
+  background-color: #047857;
+  box-shadow: 0 0 8px rgba(4, 120, 87, 0.55);
 }
 
 .status-indicator.reconnecting {
