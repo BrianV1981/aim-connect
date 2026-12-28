@@ -1451,7 +1451,7 @@ SESSION_WORKSPACE_ALIASES = {
 _AGY_BRAIN_CACHE: dict = {"ts": 0.0, "by_key": {}, "compactions_by_key": {}}
 _TRANSCRIPT_STAT_CACHE: dict[str, tuple[int, int, int, int]] = {}
 _PANE_TELEMETRY_CACHE: dict[str, dict] = {}
-_FLEET_SNAPSHOT_CACHE: dict = {"ts": 0.0, "sessions_key": (), "fleet": [], "panes": []}
+_FLEET_SNAPSHOT_CACHE: dict = {"ts": 0.0, "fresh_ts": 0.0, "sessions_key": (), "fleet": [], "panes": []}
 _FLEET_SINGLEFLIGHT_LOCK = threading.Lock()
 _FLEET_SINGLEFLIGHT_INFLIGHT: dict[tuple, dict] = {}
 _FLEET_FRESH_MIN_INTERVAL_S = 0.75
@@ -1890,8 +1890,13 @@ def collect_fleet_telemetry(
     def _try_cache(ts_now: float) -> tuple[list[dict], list[dict]] | None:
         if not use_sf or _FLEET_SNAPSHOT_CACHE["sessions_key"] != sessions_key or not _FLEET_SNAPSHOT_CACHE["fleet"]:
             return None
-        age = ts_now - _FLEET_SNAPSHOT_CACHE["ts"]
-        ttl = _FLEET_FRESH_MIN_INTERVAL_S if force_fresh else 2.0
+        if force_fresh:
+            base_ts = min(_FLEET_SNAPSHOT_CACHE["ts"], _FLEET_SNAPSHOT_CACHE.get("fresh_ts", 0.0))
+            ttl = _FLEET_FRESH_MIN_INTERVAL_S
+        else:
+            base_ts = _FLEET_SNAPSHOT_CACHE["ts"]
+            ttl = 2.0
+        age = ts_now - base_ts
         if age < ttl:
             return list(_FLEET_SNAPSHOT_CACHE["fleet"]), list(_FLEET_SNAPSHOT_CACHE["panes"])
         return None
@@ -1901,13 +1906,16 @@ def collect_fleet_telemetry(
         return cached
 
     sf_entry: dict | None = None
+    sf_key = (sessions_key, bool(force_fresh))
     if use_sf:
         while True:
             with _FLEET_SINGLEFLIGHT_LOCK:
                 cached = _try_cache(time.time())
                 if cached is not None:
                     return cached
-                existing = _FLEET_SINGLEFLIGHT_INFLIGHT.get(sessions_key)
+                existing = _FLEET_SINGLEFLIGHT_INFLIGHT.get((sessions_key, True))
+                if existing is None and not force_fresh:
+                    existing = _FLEET_SINGLEFLIGHT_INFLIGHT.get((sessions_key, False))
                 if existing is None:
                     sf_entry = {
                         "event": threading.Event(),
@@ -1915,7 +1923,7 @@ def collect_fleet_telemetry(
                         "panes": [],
                         "error": None,
                     }
-                    _FLEET_SINGLEFLIGHT_INFLIGHT[sessions_key] = sf_entry
+                    _FLEET_SINGLEFLIGHT_INFLIGHT[sf_key] = sf_entry
                     break
             existing["event"].wait(timeout=15.0)
             if existing["event"].is_set():
@@ -1934,6 +1942,11 @@ def collect_fleet_telemetry(
             is_real_subprocess=is_real_subprocess,
             store_cache=use_sf,
         )
+        if use_sf and force_fresh and _FLEET_SNAPSHOT_CACHE.get("sessions_key") == sessions_key:
+            _FLEET_SNAPSHOT_CACHE["fresh_ts"] = max(
+                _FLEET_SNAPSHOT_CACHE.get("fresh_ts", 0.0),
+                _FLEET_SNAPSHOT_CACHE.get("ts", 0.0),
+            )
         if sf_entry is not None:
             sf_entry["fleet"] = list(fleet)
             sf_entry["panes"] = list(panes)
@@ -1945,8 +1958,8 @@ def collect_fleet_telemetry(
     finally:
         if sf_entry is not None:
             with _FLEET_SINGLEFLIGHT_LOCK:
-                if _FLEET_SINGLEFLIGHT_INFLIGHT.get(sessions_key) is sf_entry:
-                    _FLEET_SINGLEFLIGHT_INFLIGHT.pop(sessions_key, None)
+                if _FLEET_SINGLEFLIGHT_INFLIGHT.get(sf_key) is sf_entry:
+                    _FLEET_SINGLEFLIGHT_INFLIGHT.pop(sf_key, None)
             sf_entry["event"].set()
 
 
@@ -2238,7 +2251,10 @@ def _collect_fleet_telemetry_uncached(
         })
 
     if store_cache:
-        _FLEET_SNAPSHOT_CACHE["ts"] = time.time()
+        completed_ts = time.time()
+        _FLEET_SNAPSHOT_CACHE["ts"] = completed_ts
+        if force_fresh:
+            _FLEET_SNAPSHOT_CACHE["fresh_ts"] = completed_ts
         _FLEET_SNAPSHOT_CACHE["sessions_key"] = sessions_key
         _FLEET_SNAPSHOT_CACHE["fleet"] = list(fleet)
         _FLEET_SNAPSHOT_CACHE["panes"] = list(panes)
@@ -2658,6 +2674,7 @@ def exit_session_copy_mode(name: str, x_api_token: str = Header(None)) -> dict:
             exited_panes.append(pane_target)
 
     _FLEET_SNAPSHOT_CACHE["ts"] = 0.0
+    _FLEET_SNAPSHOT_CACHE["fresh_ts"] = 0.0
     return {"status": "ok", "session": name, "exited_panes": exited_panes}
 
 

@@ -78,6 +78,7 @@ def test_resolve_live_pane_session_id_direct_exec_skips_process_tree(monkeypatch
 def test_collect_fleet_telemetry_singleflight_coalesces_concurrent_fresh_stampede(monkeypatch):
     """#429: 16 concurrent force_fresh=True calls for the same session set execute ONLY ONE uncached telemetry pass."""
     rs._FLEET_SNAPSHOT_CACHE["ts"] = 0.0
+    rs._FLEET_SNAPSHOT_CACHE["fresh_ts"] = 0.0
     rs._FLEET_SNAPSHOT_CACHE["sessions_key"] = ()
     rs._FLEET_SNAPSHOT_CACHE["fleet"] = []
     rs._FLEET_SNAPSHOT_CACHE["panes"] = []
@@ -128,6 +129,92 @@ def test_collect_fleet_telemetry_singleflight_coalesces_concurrent_fresh_stamped
     # Immediate follow-up ?fresh=1 within _FLEET_FRESH_MIN_INTERVAL_S also reuses the just-computed snapshot
     rs.collect_fleet_telemetry(["aim-connect"], force_fresh=True, _use_singleflight=True)
     assert exec_count["n"] == 1
+
+
+def test_collect_fleet_telemetry_fresh_bypasses_non_fresh_cache_and_inflight(monkeypatch):
+    """#430: Explicit ?fresh=1 bypasses non-fresh snapshots & in-flight non-fresh polls while still coalescing fresh storms."""
+    rs._FLEET_SNAPSHOT_CACHE.update(
+        {"ts": 0.0, "fresh_ts": 0.0, "sessions_key": (), "fleet": [], "panes": []}
+    )
+    rs._FLEET_SINGLEFLIGHT_INFLIGHT.clear()
+
+    calls = []
+
+    def fake_uncached(allowed_sessions, allowed_set, sessions_key, **kwargs):
+        is_fresh = bool(kwargs.get("force_fresh"))
+        calls.append(is_fresh)
+        fleet = [{"session_name": "aim-connect", "step": len(calls), "fresh": is_fresh}]
+        panes = [{"session_name": "aim-connect", "target": "aim-connect:0.0"}]
+        completed_ts = time.time()
+        rs._FLEET_SNAPSHOT_CACHE["ts"] = completed_ts
+        if is_fresh:
+            rs._FLEET_SNAPSHOT_CACHE["fresh_ts"] = completed_ts
+        rs._FLEET_SNAPSHOT_CACHE["sessions_key"] = sessions_key
+        rs._FLEET_SNAPSHOT_CACHE["fleet"] = list(fleet)
+        rs._FLEET_SNAPSHOT_CACHE["panes"] = list(panes)
+        return fleet, panes
+
+    monkeypatch.setattr(rs, "_collect_fleet_telemetry_uncached", fake_uncached)
+
+    # 1. Initial non-fresh poll caches ts (not fresh_ts)
+    f1, _ = rs.collect_fleet_telemetry(["aim-connect"], force_fresh=False, _use_singleflight=True)
+    assert f1[0]["step"] == 1
+    assert calls == [False]
+
+    # 2. Immediate non-fresh poll hits 2.0s cache
+    f2, _ = rs.collect_fleet_telemetry(["aim-connect"], force_fresh=False, _use_singleflight=True)
+    assert f2[0]["step"] == 1
+    assert calls == [False]
+
+    # 3. Immediate explicit ?fresh=1 bypasses the non-fresh snapshot (#308)
+    f3, _ = rs.collect_fleet_telemetry(["aim-connect"], force_fresh=True, _use_singleflight=True)
+    assert f3[0]["step"] == 2
+    assert f3[0]["fresh"] is True
+    assert calls == [False, True]
+
+    # 4. Immediate back-to-back ?fresh=1 within _FLEET_FRESH_MIN_INTERVAL_S coalesces (#429)
+    f4, _ = rs.collect_fleet_telemetry(["aim-connect"], force_fresh=True, _use_singleflight=True)
+    assert f4[0]["step"] == 2
+    assert calls == [False, True]
+
+    # 5. Resetting ts=0.0 invalidates fresh_ts cache hits too
+    rs._FLEET_SNAPSHOT_CACHE["ts"] = 0.0
+    f5, _ = rs.collect_fleet_telemetry(["aim-connect"], force_fresh=True, _use_singleflight=True)
+    assert f5[0]["step"] == 3
+    assert calls == [False, True, True]
+
+    # 6. An explicit force_fresh=True does not piggyback on an in-flight non-fresh scan
+    rs._FLEET_SNAPSHOT_CACHE.update(
+        {"ts": 0.0, "fresh_ts": 0.0, "sessions_key": (), "fleet": [], "panes": []}
+    )
+    rs._FLEET_SINGLEFLIGHT_INFLIGHT.clear()
+    non_fresh_entered = threading.Event()
+    non_fresh_release = threading.Event()
+
+    def gated_uncached(allowed_sessions, allowed_set, sessions_key, **kwargs):
+        is_fresh = bool(kwargs.get("force_fresh"))
+        if not is_fresh:
+            non_fresh_entered.set()
+            non_fresh_release.wait(timeout=5.0)
+        return fake_uncached(allowed_sessions, allowed_set, sessions_key, **kwargs)
+
+    monkeypatch.setattr(rs, "_collect_fleet_telemetry_uncached", gated_uncached)
+
+    bg_result = []
+    t_bg = threading.Thread(
+        target=lambda: bg_result.append(
+            rs.collect_fleet_telemetry(["aim-connect"], force_fresh=False, _use_singleflight=True)
+        )
+    )
+    t_bg.start()
+    assert non_fresh_entered.wait(timeout=3.0)
+
+    # Fresh request completes independently while non-fresh is still blocked
+    f6, _ = rs.collect_fleet_telemetry(["aim-connect"], force_fresh=True, _use_singleflight=True)
+    assert f6[0]["fresh"] is True
+    non_fresh_release.set()
+    t_bg.join(timeout=5.0)
+    assert len(bg_result) == 1
 
 
 def test_pty_reads_and_telemetry_use_isolated_dedicated_executors():
