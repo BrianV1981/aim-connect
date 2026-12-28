@@ -463,14 +463,27 @@ function App() {
   );
   const agentStageModeRef = useRef(agentStageMode);
   agentStageModeRef.current = agentStageMode;
-  const setAgentStageMode = useCallback((mode) => {
-    const next = saveAgentStageMode(
-      typeof window !== 'undefined' ? window.localStorage : null,
-      mode
-    );
-    agentStageModeRef.current = next;
-    setAgentStageModeState(next);
-  }, []);
+  const setAgentStageMode = useCallback(
+    (mode, opts = {}) => {
+      const next = mode === 'pty' ? 'pty' : 'chat';
+      const shouldPersistGlobal =
+        Boolean(opts?.persistGlobal) ||
+        sessionLayoutModeRef.current === 'global' ||
+        !activeSessionRef.current;
+      if (shouldPersistGlobal) {
+        saveAgentStageMode(
+          typeof window !== 'undefined' ? window.localStorage : null,
+          next
+        );
+      }
+      if (sessionLayoutModeRef.current === 'per-session' && activeSessionRef.current) {
+        persistSessionLayout(activeSessionRef.current, { stageMode: next });
+      }
+      agentStageModeRef.current = next;
+      setAgentStageModeState(next);
+    },
+    [persistSessionLayout]
+  );
   const [tmuxStageMode, setTmuxStageMode] = useState('grid'); // grid | pty
   const [optimisticChatBySession, setOptimisticChatBySession] = useState({});
   const pendingSessionBottomScrollRef = useRef(false);
@@ -1794,9 +1807,15 @@ function App() {
       currentPane,
       currentSplitMode: splitMode,
       defaultSplit: desktopSplit,
+      currentStageMode: agentStageModeRef.current,
+      defaultStageMode: loadAgentStageMode(
+        typeof window !== 'undefined' ? window.localStorage : null
+      ),
       matchedFleet,
     });
     applyWorkspacePaneState(resolved.pane, resolved.splitMode);
+    agentStageModeRef.current = resolved.stageMode;
+    setAgentStageModeState(resolved.stageMode);
     setPreferredBrowserTargetId(resolved.browserTargetId);
     pendingSessionBottomScrollRef.current = true;
     rawTermWheelUpAtRef.current = 0;
@@ -4951,7 +4970,7 @@ function App() {
           editorWordWrap={editorWordWrap}
           setEditorWordWrap={setEditorWordWrap}
           agentStageMode={agentStageMode}
-          setAgentStageMode={setAgentStageMode}
+          setAgentStageMode={(m) => setAgentStageMode(m, { persistGlobal: true })}
           splitWidthPct={splitWidthPct}
           onSetSplitPreset={(pctVal) => {
             setSplitWidthPct(pctVal);

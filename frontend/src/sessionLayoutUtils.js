@@ -13,6 +13,11 @@ export function normalizePaneTool(pane) {
   return 'terminal';
 }
 
+export function normalizeStageMode(mode) {
+  if (mode === 'chat' || mode === 'pty') return mode;
+  return '';
+}
+
 export function sanitizeFilesSnapshot(snapshot) {
   if (!snapshot || typeof snapshot !== 'object') return null;
 
@@ -77,6 +82,7 @@ export function createEmptySessionLayout(defaultSplit = true) {
   return {
     pane: 'terminal',
     splitMode: Boolean(defaultSplit),
+    stageMode: '',
     browserTargetId: '',
     files: null,
     updatedAt: 0,
@@ -114,6 +120,7 @@ export function loadSessionLayoutMap(storage = typeof localStorage !== 'undefine
       normalized[sessionName] = {
         pane: normalizePaneTool(entry.pane),
         splitMode: typeof entry.splitMode === 'boolean' ? entry.splitMode : true,
+        stageMode: normalizeStageMode(entry.stageMode),
         browserTargetId: typeof entry.browserTargetId === 'string' ? entry.browserTargetId : '',
         files: sanitizeFilesSnapshot(entry.files),
         updatedAt: Number.isFinite(Number(entry.updatedAt)) ? Number(entry.updatedAt) : 0,
@@ -143,6 +150,10 @@ export function upsertSessionLayout(map, sessionName, patch = {}) {
   const nextPane = patch.pane !== undefined ? normalizePaneTool(patch.pane) : existing.pane;
   const nextSplit =
     typeof patch.splitMode === 'boolean' ? patch.splitMode : existing.splitMode;
+  const nextStageMode =
+    patch.stageMode !== undefined
+      ? normalizeStageMode(patch.stageMode)
+      : normalizeStageMode(existing.stageMode);
   const nextTargetId =
     typeof patch.browserTargetId === 'string' ? patch.browserTargetId : existing.browserTargetId;
   const nextFiles =
@@ -151,6 +162,7 @@ export function upsertSessionLayout(map, sessionName, patch = {}) {
   const nextEntry = {
     pane: nextPane,
     splitMode: nextSplit,
+    stageMode: nextStageMode,
     browserTargetId: nextTargetId,
     files: nextFiles,
     updatedAt: typeof patch.updatedAt === 'number' ? patch.updatedAt : Date.now(),
@@ -183,6 +195,8 @@ export function resolveSessionLayoutOnSwitch({
   currentPane = 'terminal',
   currentSplitMode = true,
   defaultSplit = true,
+  currentStageMode = 'chat',
+  defaultStageMode = 'chat',
   matchedFleet = null,
 }) {
   const mode = normalizeLayoutMode(layoutMode);
@@ -191,11 +205,13 @@ export function resolveSessionLayoutOnSwitch({
       ? matchedFleet.browser_tab_id
       : '';
   const saved = targetSession && layoutMap ? layoutMap[targetSession] : null;
+  const fallbackStage = normalizeStageMode(defaultStageMode) || 'chat';
 
   if (mode === 'global') {
     return {
       pane: normalizePaneTool(currentPane),
       splitMode: Boolean(currentSplitMode),
+      stageMode: normalizeStageMode(currentStageMode) || fallbackStage,
       browserTargetId: fleetTargetId,
       filesSnapshot: saved?.files || null,
     };
@@ -205,6 +221,7 @@ export function resolveSessionLayoutOnSwitch({
     return {
       pane: 'terminal',
       splitMode: Boolean(defaultSplit),
+      stageMode: fallbackStage,
       browserTargetId: fleetTargetId,
       filesSnapshot: null,
     };
@@ -213,6 +230,7 @@ export function resolveSessionLayoutOnSwitch({
   return {
     pane: normalizePaneTool(saved.pane),
     splitMode: typeof saved.splitMode === 'boolean' ? saved.splitMode : Boolean(defaultSplit),
+    stageMode: normalizeStageMode(saved.stageMode) || fallbackStage,
     browserTargetId: fleetTargetId || saved.browserTargetId || '',
     filesSnapshot: saved.files || null,
   };
