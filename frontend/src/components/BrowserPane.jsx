@@ -810,11 +810,16 @@ export default function BrowserPane({
           if (res.ok) {
             setDaemonRunning(true);
             setTabs(data.tabs || []);
-            const tid = data.tabs?.[0]?.id || '';
-            setActiveTargetId(tid);
-            setControlMode(true);
-            setStatusMsg('');
-            connectScreencast(tid);
+            if (data.started === false && !data.opened_target_id) {
+              setStatusMsg('');
+              await handleNewTab(targetUrl);
+            } else {
+              const tid = data.opened_target_id || data.tabs?.[0]?.id || '';
+              setActiveTargetId(tid);
+              setControlMode(true);
+              setStatusMsg('');
+              if (tid) connectScreencast(tid);
+            }
           } else {
             setStatusMsg(data?.detail || 'Failed to open URL in Co-Pilot Browser');
           }

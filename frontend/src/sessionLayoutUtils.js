@@ -40,9 +40,12 @@ export function sanitizeFilesSnapshot(snapshot) {
       typeof item.playbackRate === 'number' && Number.isFinite(item.playbackRate) && item.playbackRate > 0
         ? item.playbackRate
         : 1;
-    openFiles.push({ path, label, isDocsReader, playbackRate });
+    const pinned = Boolean(item.pinned) && !isDocsReader;
+    openFiles.push({ path, label, isDocsReader, playbackRate, pinned });
     if (openFiles.length >= MAX_REMEMBERED_TABS) break;
   }
+  // Keep pinned tabs locked on the left of the remembered strip (#419)
+  openFiles.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
 
   const activePath = typeof snapshot.activePath === 'string' ? snapshot.activePath.trim() : '';
   const activeIsDocsReader = Boolean(snapshot.activeIsDocsReader);

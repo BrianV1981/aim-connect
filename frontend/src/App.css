@@ -4718,6 +4718,23 @@ mark.find-hit-mark.active-hit {
   font-weight: 600;
 }
 
+.cp-tab.is-pinned {
+  border-color: rgba(var(--accent-rgb), 0.35);
+  background: rgba(var(--accent-rgb), 0.08);
+  padding-right: 10px;
+}
+
+.cp-tab.is-pinned.active {
+  border-color: rgba(var(--accent-rgb), 0.65);
+  background: rgba(var(--accent-rgb), 0.16);
+}
+
+.cp-tab-pin-mark {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+}
+
 .files-image-stage {
   flex: 1;
   min-height: 0;

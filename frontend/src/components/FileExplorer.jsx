@@ -34,9 +34,16 @@ import {
   downloadWorkspacePath,
   handleTabAuxClose,
   mintAndOpenInLocalBrowser,
+  mintFileViewUrl,
   preventMiddleClickAutoscroll,
   revealFileOnHostPc,
 } from '../fileContextUtils';
+import {
+  canCloseFileTab,
+  closeFileTab,
+  orderFileTabs,
+  togglePinFileTab,
+} from '../fileTabUtils';
 
 const MAX_TABS = 20;
 
@@ -383,6 +390,7 @@ export default function FileExplorer({
         label: t.label,
         isDocsReader: Boolean(t.isDocsReader),
         playbackRate: t.playbackRate || 1,
+        pinned: Boolean(t.pinned),
       })),
       activePath: activeTab?.path || '',
       activeIsDocsReader: Boolean(activeTab?.isDocsReader),
@@ -560,12 +568,14 @@ export default function FileExplorer({
 
   const pushOrFocusTab = (newTab, targetPath) => {
     setTabs((prev) =>
-      appendTabWithLimitAndRevoke(
-        prev,
-        newTab,
-        MAX_TABS,
-        (u) => URL.revokeObjectURL(u),
-        blobUrlsRef.current
+      orderFileTabs(
+        appendTabWithLimitAndRevoke(
+          prev,
+          newTab,
+          MAX_TABS,
+          (u) => URL.revokeObjectURL(u),
+          blobUrlsRef.current
+        )
       )
     );
     setActiveTabId(newTab.id);
@@ -793,16 +803,15 @@ export default function FileExplorer({
     openFileTab(target.path, target.label, { docsReader: true, skipHistoryPush: true });
   };
 
-  const pinActiveDocsReaderTab = () => {
-    if (!activeTab || activeTab.id !== DOCS_READER_TAB_ID) return;
-    const pinnedId = `file:${activeTab.path}`;
+  const togglePinTabById = (tabId) => {
+    if (!tabId) return;
     setTabs((prev) => {
-      const withoutExisting = prev.filter((t) => t.id !== pinnedId);
-      return withoutExisting.map((t) =>
-        t.id === DOCS_READER_TAB_ID ? { ...t, id: pinnedId, isDocsReader: false } : t
-      );
+      const res = togglePinFileTab(prev, tabId, activeTabId);
+      if (res.activeTabId !== activeTabId) {
+        setActiveTabId(res.activeTabId);
+      }
+      return res.tabs;
     });
-    setActiveTabId(pinnedId);
   };
 
   const loadGitStatus = async (sessionName = activeSession, targetPath = rootPath || currentPath) => {
@@ -863,18 +872,21 @@ export default function FileExplorer({
             setNavMode(saved.navMode === 'git' ? 'git' : 'files');
             setMdViewMode(saved.mdViewMode === 'code' ? 'code' : 'preview');
             mediaPositionsRef.current = { ...(saved.mediaPositions || {}) };
-            const stubTabs = saved.openFiles.map((item) => ({
-              id: item.isDocsReader ? DOCS_READER_TAB_ID : `file:${item.path}`,
-              type: 'file',
-              path: item.path,
-              label: item.label || item.path.split('/').pop(),
-              isDocsReader: Boolean(item.isDocsReader),
-              playbackRate: item.playbackRate || 1,
-              lazyPending: true,
-              content: '',
-              savedContent: '',
-              conflict: null,
-            }));
+            const stubTabs = orderFileTabs(
+              saved.openFiles.map((item) => ({
+                id: item.isDocsReader ? DOCS_READER_TAB_ID : `file:${item.path}`,
+                type: 'file',
+                path: item.path,
+                label: item.label || item.path.split('/').pop(),
+                isDocsReader: Boolean(item.isDocsReader),
+                pinned: Boolean(item.pinned) && !item.isDocsReader,
+                playbackRate: item.playbackRate || 1,
+                lazyPending: true,
+                content: '',
+                savedContent: '',
+                conflict: null,
+              }))
+            );
             setTabs(stubTabs);
             const activeItem =
               saved.openFiles.find((f) => f.path === saved.activePath) ||
@@ -1229,18 +1241,18 @@ export default function FileExplorer({
   const closeTab = (e, tabId) => {
     e.stopPropagation();
     setTabs((prev) => {
-      const closing = prev.find((t) => t.id === tabId);
-      if (closing?.blobUrl) {
+      const res = closeFileTab(prev, tabId, activeTabId);
+      if (!res.closedTab) return prev;
+      if (res.closedTab.blobUrl) {
         try {
-          URL.revokeObjectURL(closing.blobUrl);
+          URL.revokeObjectURL(res.closedTab.blobUrl);
         } catch {}
-        blobUrlsRef.current.delete(closing.blobUrl);
+        blobUrlsRef.current.delete(res.closedTab.blobUrl);
       }
-      const next = prev.filter((t) => t.id !== tabId);
-      if (activeTabId === tabId) {
-        setActiveTabId(next.length > 0 ? next[next.length - 1].id : '');
+      if (res.activeTabId !== activeTabId) {
+        setActiveTabId(res.activeTabId);
       }
-      return next;
+      return res.tabs;
     });
   };
 
@@ -1297,11 +1309,18 @@ export default function FileExplorer({
     }
   };
 
-  const handleOpenInCopilotBrowser = (targetPath) => {
-    if (!targetPath) return;
-    const fileUrl = buildFileUri(targetPath);
-    if (onOpenInBrowser && fileUrl) {
-      onOpenInBrowser(fileUrl);
+  const handleOpenInCopilotBrowser = async (targetPath) => {
+    if (!targetPath || !onOpenInBrowser) return;
+    try {
+      const data = await mintFileViewUrl(targetPath);
+      const targetUrl =
+        data.local_view_url ||
+        (typeof window !== 'undefined' ? `${window.location.origin}${data.view_url}` : data.view_url);
+      if (targetUrl) {
+        onOpenInBrowser(targetUrl);
+      }
+    } catch (err) {
+      showExplorerToast(`Co-Pilot open failed: ${err.message}`);
     }
   };
 
@@ -1412,6 +1431,8 @@ export default function FileExplorer({
       path: item.path,
       name: item.name || item.path.split('/').pop() || '/',
       isDir: Boolean(item.isDir),
+      tabId: item.tabId || '',
+      isPinned: Boolean(item.isPinned),
     });
   };
 
@@ -2062,19 +2083,29 @@ export default function FileExplorer({
                   ? { icon: 'bookOpen', color: 'var(--accent)' }
                   : getTabIconMeta(t.type);
                 const shownLabel = t.isDocsReader ? `DOCS · ${t.label}` : t.label;
+                const isPinned = Boolean(t.pinned);
                 return (
                   <div
                     key={t.id}
-                    className={`cp-tab ${isSelected ? 'active' : ''}`}
+                    className={`cp-tab ${isSelected ? 'active' : ''} ${isPinned ? 'is-pinned' : ''}`}
                     draggable
                     onDragStart={(e) =>
                       handleTreeDragStart(e, { path: t.path, name: t.label, isDir: false })
                     }
                     onContextMenu={(e) =>
-                      openItemContextMenu(e, { path: t.path, name: t.label, isDir: false })
+                      openItemContextMenu(e, {
+                        path: t.path,
+                        name: t.label,
+                        isDir: false,
+                        tabId: t.id,
+                        isPinned,
+                      })
                     }
                     onMouseDown={preventMiddleClickAutoscroll}
-                    onAuxClick={(e) => handleTabAuxClose(e, (ev) => closeTab(ev, t.id))}
+                    onAuxClick={(e) => {
+                      if (!canCloseFileTab(t)) return;
+                      handleTabAuxClose(e, (ev) => closeTab(ev, t.id));
+                    }}
                     onClick={() => {
                       if (t.lazyPending) {
                         openFileTab(t.path, t.label, {
@@ -2087,9 +2118,14 @@ export default function FileExplorer({
                         void syncTabFromDisk(t);
                       }
                     }}
-                    title={t.path}
+                    title={isPinned ? `${t.path} (Pinned — right-click or use UNPIN to unlock)` : t.path}
                   >
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                      {isPinned && (
+                        <span className="cp-tab-pin-mark" aria-label="Pinned tab">
+                          <Icon name="pin" size={10} />
+                        </span>
+                      )}
                       {tabMeta && (
                         <span style={{ color: tabMeta.color, display: 'inline-flex' }}>
                           <Icon name={tabMeta.icon} size={11} />
@@ -2098,20 +2134,22 @@ export default function FileExplorer({
                       {isDirty ? '● ' : ''}
                       {shownLabel}
                     </span>
-                    <button
-                      type="button"
-                      className="cp-tab-close"
-                      draggable={false}
-                      onMouseDown={(e) => {
-                        preventMiddleClickAutoscroll(e);
-                        e.stopPropagation();
-                      }}
-                      onClick={(e) => closeTab(e, t.id)}
-                      aria-label={`Close ${shownLabel}`}
-                      title="Close tab"
-                    >
-                      <Icon name="close" size={13} />
-                    </button>
+                    {!isPinned && (
+                      <button
+                        type="button"
+                        className="cp-tab-close"
+                        draggable={false}
+                        onMouseDown={(e) => {
+                          preventMiddleClickAutoscroll(e);
+                          e.stopPropagation();
+                        }}
+                        onClick={(e) => closeTab(e, t.id)}
+                        aria-label={`Close ${shownLabel}`}
+                        title="Close tab"
+                      >
+                        <Icon name="close" size={13} />
+                      </button>
+                    )}
                   </div>
                 );
               })}
@@ -2166,15 +2204,21 @@ export default function FileExplorer({
               </div>
 
               <div className="files-breadcrumb-actions">
-                {activeTab?.id === DOCS_READER_TAB_ID && (
+                {activeTab && (
                   <button
                     type="button"
-                    className="fav-chip"
-                    onClick={pinActiveDocsReaderTab}
-                    title="Pin current doc as its own standalone tab so future Docs navigation opens alongside it"
+                    className={`fav-chip ${activeTab.pinned ? 'active' : ''}`}
+                    onClick={() => togglePinTabById(activeTab.id)}
+                    title={
+                      activeTab.pinned
+                        ? 'Unpin this tab so it can be closed'
+                        : 'Pin this tab to the left of the tab strip and lock it against closing'
+                    }
                   >
                     <Icon name="pin" size={11} />
-                    <span style={{ marginLeft: '4px' }}>PIN TAB</span>
+                    <span style={{ marginLeft: '4px' }}>
+                      {activeTab.pinned ? 'UNPIN' : 'PIN TAB'}
+                    </span>
                   </button>
                 )}
 
@@ -2729,6 +2773,23 @@ export default function FileExplorer({
           onMouseDown={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
         >
+          {treeContextMenu.tabId && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="pop-item"
+                onClick={() => {
+                  const tid = treeContextMenu.tabId;
+                  setTreeContextMenu(null);
+                  togglePinTabById(tid);
+                }}
+              >
+                <span>{treeContextMenu.isPinned ? 'Unpin Tab' : 'Pin Tab'}</span>
+              </button>
+              <div className="files-ctx-sep" />
+            </>
+          )}
           <button
             type="button"
             role="menuitem"

@@ -1285,15 +1285,25 @@ class CleanSignInResumeRequest(BaseModel):
 
 @router.post("/api/browser/start", dependencies=[Depends(verify_token), Depends(require_admin)])
 async def start_browser_daemon(req: BrowserStartRequest | None = None):
-    """Idempotently start local loopback Chromium CDP daemon on 127.0.0.1 (#240, #326, #327)."""
+    """Idempotently start local loopback Chromium CDP daemon on 127.0.0.1 (#240, #326, #327, #419)."""
     body = req or BrowserStartRequest()
+    raw_url = (body.url or "").strip()
     try:
-        initial_url = _normalize_nav_url(body.url)
+        initial_url = _normalize_nav_url(raw_url)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
     current = await _collect_browser_status()
     if current["running"]:
+        if raw_url and initial_url != "about:blank":
+            try:
+                created = await _cdp_open_tab(initial_url, background=False)
+                opened_tid = (created or {}).get("id", "")
+                if opened_tid:
+                    refreshed = await _collect_browser_status(target_id=opened_tid)
+                    return {**refreshed, "started": False, "opened_target_id": opened_tid}
+            except Exception:
+                pass
         return {**current, "started": False}
 
     use_headless = body.mode != "headed"

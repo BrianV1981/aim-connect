@@ -78,7 +78,11 @@ export function appendTabWithLimitAndRevoke(
       revokeUrlSafe(prevMatch.blobUrl, revokeFn, trackedBlobUrls);
     }
     const copy = [...list];
-    copy[existingIdx] = newTab;
+    const mergedTab =
+      newTab.pinned === undefined && prevMatch?.pinned
+        ? { ...newTab, pinned: true }
+        : newTab;
+    copy[existingIdx] = mergedTab;
     return copy;
   }
 
@@ -86,13 +90,28 @@ export function appendTabWithLimitAndRevoke(
   if (next.length <= maxTabs) {
     return next;
   }
-  const evictCount = next.length - maxTabs;
-  for (let i = 0; i < evictCount; i += 1) {
-    if (next[i]?.blobUrl) {
-      revokeUrlSafe(next[i].blobUrl, revokeFn, trackedBlobUrls);
+  // Never evict pinned tabs when enforcing MAX_TABS; evict oldest unpinned tabs first (#419)
+  let evictRemaining = next.length - maxTabs;
+  const kept = [];
+  for (const item of next) {
+    if (evictRemaining > 0 && !item?.pinned) {
+      if (item?.blobUrl) {
+        revokeUrlSafe(item.blobUrl, revokeFn, trackedBlobUrls);
+      }
+      evictRemaining -= 1;
+      continue;
     }
+    kept.push(item);
   }
-  return next.slice(evictCount);
+  if (evictRemaining > 0) {
+    for (let i = 0; i < evictRemaining; i += 1) {
+      if (kept[i]?.blobUrl) {
+        revokeUrlSafe(kept[i].blobUrl, revokeFn, trackedBlobUrls);
+      }
+    }
+    return kept.slice(evictRemaining);
+  }
+  return kept;
 }
 
 export function computeBrowserWsReconnectDelay(

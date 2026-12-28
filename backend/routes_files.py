@@ -846,18 +846,25 @@ class RenameFileRequest(BaseModel):
 
 
 @router.post("/api/file/view-ticket", dependencies=[Depends(verify_token), Depends(require_admin)])
-def create_file_view_ticket(req: PathRequest):
-    """Mint a short-lived local PC browser view ticket for a validated path (#405)."""
+def create_file_view_ticket(req: PathRequest, request: Request):
+    """Mint a short-lived local PC / Co-Pilot browser view ticket for a validated path (#405, #419)."""
     try:
         safe_path = secure_path(req.path, allow_home=True)
         if not os.path.exists(safe_path):
             raise FileNotFoundError(f"Path not found: {req.path}")
         scope_root = safe_path if os.path.isdir(safe_path) else os.path.dirname(safe_path)
         vt = mint_admin_file_view_ticket(scope_root)
+        view_url = _build_view_href(safe_path, vt)
+        try:
+            env_port = int(os.environ.get("PORT", "8000"))
+        except ValueError:
+            env_port = 8000
+        local_port = request.url.port if (request.url.scheme == "http" and request.url.port) else env_port
         return {
             "ticket": vt,
             "path": safe_path,
-            "view_url": _build_view_href(safe_path, vt),
+            "view_url": view_url,
+            "local_view_url": f"http://127.0.0.1:{local_port}{view_url}",
         }
     except Exception as e:
         return handle_file_error(e)

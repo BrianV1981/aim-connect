@@ -93,7 +93,7 @@ export function parseDraggedAimFile(dataTransfer) {
   return null;
 }
 
-export async function mintAndOpenInLocalBrowser(targetPath) {
+export async function mintFileViewUrl(targetPath) {
   const res = await fetch('/api/file/view-ticket', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -101,8 +101,13 @@ export async function mintAndOpenInLocalBrowser(targetPath) {
   });
   const data = await res.json();
   if (!res.ok || !data?.view_url) {
-    throw new Error(data?.error || data?.detail || 'Failed to open file in local browser');
+    throw new Error(data?.error || data?.detail || 'Failed to mint file view link');
   }
+  return data;
+}
+
+export async function mintAndOpenInLocalBrowser(targetPath) {
+  const data = await mintFileViewUrl(targetPath);
   if (typeof window !== 'undefined') {
     window.open(data.view_url, '_blank', 'noopener,noreferrer');
   }
