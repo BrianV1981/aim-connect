@@ -429,11 +429,9 @@ export default function SettingsModal({
   }, [onClose, guideLightboxOpen]);
 
   const modalWidthClass =
-    activeTab === 'guide'
-      ? guideExpanded
-        ? 'ld-modal-card wide guide-wide guide-fullscreen'
-        : 'ld-modal-card wide guide-wide'
-      : 'ld-modal-card wide';
+    activeTab === 'guide' && guideExpanded
+      ? 'ld-modal-card wide settings-modal-shell guide-fullscreen'
+      : 'ld-modal-card wide settings-modal-shell';
 
   return (
     <div className="modal-overlay modal-veil" role="dialog" aria-modal="true" onClick={onClose}>

@@ -5244,19 +5244,28 @@ mark.find-hit-mark.active-hit {
   }
 }
 
-/* Enterprise Built-In User Guide inside System Settings (#420) */
-.ld-modal-card.guide-wide {
-  width: min(1140px, 94vw);
-  max-width: 1140px;
+/* Enterprise Built-In User Guide & Unified Settings Modal Frame (#420, #421) */
+.ld-modal-card.settings-modal-shell {
+  width: min(1040px, 94vw);
+  max-width: 1040px;
   height: min(86vh, 840px);
+  max-height: 88vh;
   display: flex;
   flex-direction: column;
 }
 
-.ld-modal-card.guide-wide.guide-fullscreen {
+.ld-modal-card.settings-modal-shell .modal-body-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.ld-modal-card.settings-modal-shell.guide-fullscreen {
   width: 96vw;
   max-width: 1520px;
   height: 92vh;
+  max-height: 92vh;
 }
 
 .modal-body-scroll.guide-body-host {
