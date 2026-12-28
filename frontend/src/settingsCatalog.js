@@ -17,7 +17,7 @@ export const SETTINGS_SEARCH_INDEX = [
   { id: 'installApp', section: 'general', title: 'Install App & Refresh Bundle', keywords: ['pwa', 'install', 'update', 'refresh', 'cache', 'bundle', 'home screen'] },
   { id: 'serverIdentity', section: 'general', title: 'Server Identity & Multi-Server Switcher', keywords: ['server', 'peer', 'switch', 'cloud', 'vps', 'home pc', 'badge', 'monogram', 'node'] },
   // Appearance
-  { id: 'colorScheme', section: 'appearance', title: 'Color Theme', keywords: ['theme', 'dark', 'light', 'emerald', 'oled', 'navy', 'daylight', 'colors'] },
+  { id: 'colorScheme', section: 'appearance', title: 'Color Theme', keywords: ['theme', 'dark', 'light', 'emerald', 'oled', 'navy', 'cyber', 'amethyst', 'purple', 'violet', 'amber', 'gold', 'phosphor', 'daylight', 'colors'] },
   { id: 'operatorReplies', section: 'appearance', title: 'Your Messages (Color & Side)', keywords: ['operator', 'messages', 'bubble', 'cyan', 'gold', 'left', 'right', 'chat'] },
   { id: 'terminalFont', section: 'appearance', title: 'Terminal Text Size & Colors', keywords: ['terminal', 'font', 'size', 'xterm', 'hacker', 'contrast'] },
   // Workspace & Files

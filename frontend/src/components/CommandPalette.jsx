@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import Icon from './Icons';
+import { COLOR_THEMES } from '../themeCatalog';
 
 function fuzzyMatch(query, text) {
   if (!query) return true;
@@ -290,38 +291,14 @@ export default function CommandPalette({
 
     // 5. SETTINGS & THEME
     items.push(
-      {
-        id: 'uitheme:emerald',
+      ...COLOR_THEMES.map((spec) => ({
+        id: `uitheme:${spec.id}`,
         category: 'SETTINGS & THEME',
-        label: 'UI Scheme // Emerald Matrix (Default)',
-        keywords: 'theme emerald matrix mint obsidian dark',
-        badge: '#00FFA3',
-        action: () => onSetUiTheme?.('emerald'),
-      },
-      {
-        id: 'uitheme:oled',
-        category: 'SETTINGS & THEME',
-        label: 'UI Scheme // Pure OLED Black',
-        keywords: 'theme oled black contrast',
-        badge: '#000000',
-        action: () => onSetUiTheme?.('oled'),
-      },
-      {
-        id: 'uitheme:light',
-        category: 'SETTINGS & THEME',
-        label: 'UI Scheme // Daylight Crisp',
-        keywords: 'theme light white day outdoor',
-        badge: '#F8FAFC',
-        action: () => onSetUiTheme?.('light'),
-      },
-      {
-        id: 'uitheme:navy',
-        category: 'SETTINGS & THEME',
-        label: 'UI Scheme // Classic AIM Navy',
-        keywords: 'theme classic aim navy orange',
-        badge: '#050A14',
-        action: () => onSetUiTheme?.('navy'),
-      },
+        label: spec.commandLabel,
+        keywords: spec.commandKeywords,
+        badge: spec.commandBadge,
+        action: () => onSetUiTheme?.(spec.id),
+      })),
       {
         id: 'theme:standard',
         category: 'SETTINGS & THEME',

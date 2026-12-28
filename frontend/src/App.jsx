@@ -110,35 +110,11 @@ import {
   loadKeyboardAutoHide,
   shouldAutoHideKeyboardOnPointerDown,
 } from './keyboardUtils';
-
-const THEME_META_COLORS = {
-  emerald: '#050505',
-  oled: '#000000',
-  light: '#f8fafc',
-  navy: '#050a14',
-};
-
-function resolveXtermPalette(uiTheme, termPalette) {
-  if (termPalette === 'hacker') {
-    return { background: '#000000', foreground: '#22c55e', cursor: '#00ffa3' };
-  }
-  if (termPalette === 'high-contrast' || termPalette === 'contrast') {
-    return { background: '#000000', foreground: '#ffffff', cursor: '#ffffff' };
-  }
-  if (termPalette === 'standard') {
-    return { background: '#0B162C', foreground: '#e2e8f0', cursor: '#ff5722' };
-  }
-  if (uiTheme === 'light') {
-    return { background: '#ffffff', foreground: '#09090b', cursor: '#047857' };
-  }
-  if (uiTheme === 'oled') {
-    return { background: '#000000', foreground: '#ffffff', cursor: '#00ffa3' };
-  }
-  if (uiTheme === 'navy') {
-    return { background: '#081122', foreground: '#e2e8f0', cursor: '#ff5722' };
-  }
-  return { background: '#040505', foreground: '#f3f4f6', cursor: '#00ffa3' };
-}
+import {
+  THEME_META_COLORS,
+  normalizeUiTheme,
+  resolveXtermPalette,
+} from './themeCatalog';
 
 function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -158,13 +134,12 @@ function App() {
     localStorage.setItem('aim-e2ee-secret', nextVal);
   };
 
-  // Emerald Matrix V4 Theme & Operator Reply Preferences (#256)
-  const [theme, setThemeState] = useState(() => {
-    const saved = localStorage.getItem('aim-ui-theme');
-    return ['emerald', 'oled', 'light', 'navy'].includes(saved) ? saved : 'emerald';
-  });
+  // Emerald Matrix V4 Theme & Operator Reply Preferences (#256, #426)
+  const [theme, setThemeState] = useState(() =>
+    normalizeUiTheme(localStorage.getItem('aim-ui-theme'))
+  );
   const setTheme = useCallback((nextTheme) => {
-    const valid = ['emerald', 'oled', 'light', 'navy'].includes(nextTheme) ? nextTheme : 'emerald';
+    const valid = normalizeUiTheme(nextTheme);
     setThemeState(valid);
     localStorage.setItem('aim-ui-theme', valid);
   }, []);

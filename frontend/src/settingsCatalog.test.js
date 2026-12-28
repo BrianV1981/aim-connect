@@ -35,6 +35,9 @@ test('searchSettingsCatalog finds controls across categories and respects Mode B
   assert.equal(gem[0]?.id, 'agentDefaults');
   assert.equal(gem[0]?.section, 'tmux');
 
+  assert.equal(searchSettingsCatalog('cyber amethyst')[0]?.id, 'colorScheme');
+  assert.equal(searchSettingsCatalog('amber')[0]?.id, 'colorScheme');
+
   // Integrations Vault hidden when showIntegrationsVault=false
   assert.equal(searchSettingsCatalog('gmail', { showIntegrationsVault: false }).length, 0);
   assert.equal(searchSettingsCatalog('gmail', { showIntegrationsVault: true })[0]?.section, 'integrations');

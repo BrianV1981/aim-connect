@@ -1,8 +1,8 @@
 /* ==========================================================================
    AIM-CONNECT V4 — EMERALD MATRIX DESIGN SYSTEM
-   4 Semantic Color Schemes (emerald default, oled, light, navy), 4px pill
-   scrollbars, Inter + JetBrains Mono, 40px architectural grid, refractive
-   .ld-mask-glass, Spotlight cards, and 1.85px geometric Lucide line icons.
+   6 Semantic Color Schemes (emerald default, oled, light, navy, cyber, amber),
+   4px pill scrollbars, Inter + JetBrains Mono, 40px architectural grid,
+   refractive .ld-mask-glass, Spotlight cards, and 1.85px geometric Lucide icons.
    ========================================================================== */
 
 :root,
@@ -125,6 +125,64 @@
   --scrollbar-hover: #ff5722;
   --shadow-float: 0 24px 60px rgba(0, 0, 0, 0.75);
   --pill-text: #f8fafc;
+}
+
+[data-theme="cyber"] {
+  --bg-canvas: #07050f;
+  --bg-panel: rgba(13, 9, 24, 0.92);
+  --bg-card: rgba(168, 85, 247, 0.045);
+  --bg-card-active: rgba(168, 85, 247, 0.12);
+  --bg-input: #0c0918;
+  --bg-elevated: #120d22;
+  --bg-surface: rgba(16, 12, 31, 0.96);
+  --bg-popover: rgba(13, 9, 26, 0.98);
+  --bg-header: rgba(10, 7, 20, 0.94);
+  --bg-term: #07050f;
+  --bg-subtle: rgba(255, 255, 255, 0.045);
+  --border-hairline: rgba(168, 85, 247, 0.2);
+  --border-strong: rgba(168, 85, 247, 0.42);
+  --accent: #a855f7;
+  --accent-rgb: 168, 85, 247;
+  --accent-secondary: #22d3ee;
+  --accent-fg: #ffffff;
+  --text-primary: #f5f3ff;
+  --text-secondary: #b4a9d1;
+  --text-muted: #7c7299;
+  --grid-line: rgba(168, 85, 247, 0.045);
+  --aurora-top: radial-gradient(70% 160px at 50% -22px, rgba(168, 85, 247, 0.16), rgba(34, 211, 238, 0.06) 52%, transparent 82%);
+  --scrollbar-thumb: rgba(168, 85, 247, 0.3);
+  --scrollbar-hover: #a855f7;
+  --shadow-float: 0 24px 60px rgba(0, 0, 0, 0.85), 0 0 28px rgba(168, 85, 247, 0.14);
+  --pill-text: #f5f3ff;
+}
+
+[data-theme="amber"] {
+  --bg-canvas: #090704;
+  --bg-panel: rgba(17, 13, 7, 0.92);
+  --bg-card: rgba(245, 158, 11, 0.036);
+  --bg-card-active: rgba(245, 158, 11, 0.1);
+  --bg-input: #110d06;
+  --bg-elevated: #181208;
+  --bg-surface: rgba(20, 15, 8, 0.97);
+  --bg-popover: rgba(16, 12, 6, 0.98);
+  --bg-header: rgba(13, 10, 5, 0.94);
+  --bg-term: #090704;
+  --bg-subtle: rgba(255, 244, 214, 0.048);
+  --border-hairline: rgba(245, 158, 11, 0.18);
+  --border-strong: rgba(245, 158, 11, 0.38);
+  --accent: #f59e0b;
+  --accent-rgb: 245, 158, 11;
+  --accent-secondary: #38bdf8;
+  --accent-fg: #120b02;
+  --text-primary: #fef3c7;
+  --text-secondary: #cbb890;
+  --text-muted: #8a7957;
+  --grid-line: rgba(245, 158, 11, 0.04);
+  --aurora-top: radial-gradient(70% 160px at 50% -22px, rgba(245, 158, 11, 0.13), transparent 78%);
+  --scrollbar-thumb: rgba(245, 158, 11, 0.28);
+  --scrollbar-hover: #f59e0b;
+  --shadow-float: 0 24px 60px rgba(0, 0, 0, 0.85), 0 0 26px rgba(245, 158, 11, 0.1);
+  --pill-text: #fef3c7;
 }
 
 /* ==========================================================================
@@ -1459,6 +1517,53 @@ svg.lucide {
   border-color: var(--accent);
   background: rgba(var(--accent-rgb), 0.1);
   box-shadow: 0 0 18px rgba(var(--accent-rgb), 0.12);
+}
+
+.theme-swatch-chip {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  padding: 4px;
+  position: relative;
+  overflow: hidden;
+}
+
+.theme-swatch-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.theme-card-name {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.theme-card-active-tag {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+  background: rgba(var(--accent-rgb), 0.14);
+  border: 1px solid rgba(var(--accent-rgb), 0.35);
+  border-radius: 999px;
+  padding: 1px 6px;
+}
+
+.theme-card-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
 }
 
 .setting-check-row {

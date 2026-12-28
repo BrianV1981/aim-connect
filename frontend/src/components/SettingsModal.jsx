@@ -10,6 +10,7 @@ import {
   searchSettingsCatalog,
 } from '../settingsCatalog';
 import { saveSessionAutoScroll } from '../sessionScrollUtils';
+import { COLOR_THEMES } from '../themeCatalog';
 
 const TTS_VOICES = [
   { id: 'piper:en_GB-alan-medium', label: 'Offline Piper — Alan (UK J.O.S.H.U.A. / JARVIS)' },
@@ -914,34 +915,42 @@ export default function SettingsModal({
                 </div>
                 <Summary k="colorScheme" />
                 <div className="theme-swatch-grid">
-                  {[
-                    ['emerald', 'Emerald Matrix', 'Black with neon green (default)', '#050505', '#00FFA3'],
-                    ['oled', 'Pure OLED Black', 'True black; saves battery on OLED phones', '#000000', '#00FFA3'],
-                    ['light', 'Daylight Crisp', 'Light background for bright rooms', '#ffffff', '#047857'],
-                    ['navy', 'Classic AIM Navy', 'Dark navy with orange accents', '#0b162c', '#ff5722'],
-                  ].map(([id, title, sub, bg, acc]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      className={`theme-option-card ${theme === id ? 'selected' : ''}`}
-                      onClick={() => setTheme?.(id)}
-                    >
-                      <span
-                        style={{
-                          width: '28px',
-                          height: '28px',
-                          borderRadius: '8px',
-                          background: bg,
-                          border: `2px solid ${acc}`,
-                          flexShrink: 0,
-                        }}
-                      />
-                      <div>
-                        <div style={{ fontWeight: 600, fontSize: '12.5px' }}>{title}</div>
-                        <div style={{ fontSize: '10.5px', color: 'var(--text-muted)', marginTop: '2px' }}>{sub}</div>
-                      </div>
-                    </button>
-                  ))}
+                  {COLOR_THEMES.map((spec) => {
+                    const isSelected = theme === spec.id;
+                    return (
+                      <button
+                        key={spec.id}
+                        type="button"
+                        data-theme-option={spec.id}
+                        className={`theme-option-card ${isSelected ? 'selected' : ''}`}
+                        onClick={() => setTheme?.(spec.id)}
+                      >
+                        <span
+                          className="theme-swatch-chip"
+                          style={{
+                            background: spec.bg,
+                            border: `2px solid ${spec.accent}`,
+                            boxShadow: isSelected ? `0 0 14px ${spec.accent}44` : 'none',
+                          }}
+                        >
+                          <span
+                            className="theme-swatch-dot"
+                            style={{
+                              background: spec.secondary,
+                              boxShadow: `0 0 6px ${spec.secondary}`,
+                            }}
+                          />
+                        </span>
+                        <div style={{ minWidth: 0 }}>
+                          <div className="theme-card-name">
+                            {spec.name}
+                            {isSelected && <span className="theme-card-active-tag">ACTIVE</span>}
+                          </div>
+                          <div className="theme-card-sub">{spec.tagline}</div>
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 

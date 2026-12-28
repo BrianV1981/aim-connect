@@ -351,7 +351,7 @@ export const USER_GUIDE_SECTIONS = [
     tips: [
       'Never share a Cloudflare Tunnel UUID between your Home PC and Cloud VPS—each paired node uses its own dedicated tunnel and node_identity.json.',
     ],
-    keywords: ['settings', 'vault', 'security', '3fa', 'passkey', 'webauthn', 'totp', 'e2ee', 'encryption', 'theme', 'light', 'dark', 'navy', 'emerald', 'oled', 'systemd', 'boot', 'recovery', 'guardrail'],
+    keywords: ['settings', 'vault', 'security', '3fa', 'passkey', 'webauthn', 'totp', 'e2ee', 'encryption', 'theme', 'light', 'dark', 'navy', 'emerald', 'oled', 'cyber', 'amethyst', 'amber', 'systemd', 'boot', 'recovery', 'guardrail'],
   },
   {
     id: 'shortcuts-and-troubleshooting',
