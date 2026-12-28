@@ -166,9 +166,11 @@ def test_send_session_command_two_step_tmux_protocol(client, valid_token):
         )
         assert resp.status_code == 200
         assert resp.json()["status"] == "sent"
-        assert calls[0][:3] == ["tmux", "load-buffer", "-b"]
-        buf_name = calls[0][3]
-        assert calls[:3] == [
+        assert calls[0] == ["tmux", "copy-mode", "-q", "-t", "aim-connect"]
+        assert calls[1][:3] == ["tmux", "load-buffer", "-b"]
+        buf_name = calls[1][3]
+        assert calls[:4] == [
+            ["tmux", "copy-mode", "-q", "-t", "aim-connect"],
             ["tmux", "load-buffer", "-b", buf_name, "-"],
             ["tmux", "paste-buffer", "-p", "-r", "-d", "-b", buf_name, "-t", "aim-connect"],
             ["tmux", "send-keys", "-t", "aim-connect", "Enter"],
@@ -212,10 +214,12 @@ def test_execute_bracketed_paste_no_enter_sent():
         )
         assert ok is True
         assert communicated_inputs == [b"# HANDOFF\nLine 1\nLine 2"]
-        assert len(spawned_cmds) == 2
-        buf_name = spawned_cmds[0][3]
+        assert len(spawned_cmds) == 3
+        assert spawned_cmds[0] == ["tmux", "copy-mode", "-q", "-t", "aim-connect"]
+        buf_name = spawned_cmds[1][3]
         assert buf_name.startswith("aim_ws_")
         assert spawned_cmds == [
+            ["tmux", "copy-mode", "-q", "-t", "aim-connect"],
             ["tmux", "load-buffer", "-b", buf_name, "-"],
             ["tmux", "paste-buffer", "-p", "-r", "-d", "-b", buf_name, "-t", "aim-connect"],
         ]

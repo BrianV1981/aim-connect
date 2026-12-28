@@ -107,7 +107,7 @@ def test_host_window_popout_and_zero_cdp_clean_signin_lifecycle(admin_ctx, monke
     async def fake_reopen_tabs(saved_tabs):
         mock_daemon["tabs"] = list(saved_tabs)
 
-    async def fake_collect_status(target_id: str = ""):
+    async def fake_collect_status(target_id: str = "", _reconcile: bool = True):
         clean = routes_browser._get_clean_signin_status(is_pid_alive_fn=lambda p: p in alive_pids)
         return {
             "running": mock_daemon["running"],

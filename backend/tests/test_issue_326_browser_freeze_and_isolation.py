@@ -221,7 +221,7 @@ def test_start_browser_daemon_includes_renderer_unthrottling_flags(admin_token, 
 
     call_count = {"n": 0}
 
-    async def fake_status(target_id: str = ""):
+    async def fake_status(target_id: str = "", _reconcile: bool = True):
         call_count["n"] += 1
         if call_count["n"] == 1:
             return {"running": False, "cdp_port": 9222, "browser": "", "tabs": [], "favorites": [], "hud": None, "waiting_leases": []}

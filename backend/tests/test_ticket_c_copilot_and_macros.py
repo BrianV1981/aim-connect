@@ -73,7 +73,7 @@ def test_browser_start_auto_defaults_to_headless_new_even_with_display(
         {"running": True, "cdp_port": 9222, "browser": "Chrome/144", "tabs": [], "favorites": [], "hud": None},
     ]
 
-    async def fake_collect():
+    async def fake_collect(*_args, **_kwargs):
         return status_calls.pop(0) if len(status_calls) > 1 else status_calls[0]
 
     client = TestClient(main.app)

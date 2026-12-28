@@ -196,7 +196,7 @@ cd ../frontend
 npm ci && npm test && npm run lint && npm run build:demo
 ```
 
-**618+ automated tests (170+ core backend/security assertions + Mode B sandbox, Claude/Codex/OpenCode/Grok/AGY parity, restore, browser, frontend unit, and shareability contracts)** run locally and on GitHub Actions CI on every push and pull request.
+**837+ automated tests (`737` backend pytest tests including `170+` core backend/security assertions + `100` frontend unit & Demo Parity Gate tests covering Mode B sandbox, Claude/Codex/OpenCode/Grok/AGY parity, restore, browser, crash diagnostics, themes, and shareability contracts)** run locally and on GitHub Actions CI on every push and pull request.
 
 ---
 
