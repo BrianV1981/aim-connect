@@ -1,3 +1,5 @@
+import asyncio
+import concurrent.futures
 import subprocess
 import os
 import io
@@ -9,6 +11,7 @@ import hashlib
 import sqlite3
 import shutil
 import logging
+import threading
 import uuid
 from pydantic import BaseModel
 from fastapi import APIRouter, Header, HTTPException, Depends, Request, Response
@@ -1449,6 +1452,16 @@ _AGY_BRAIN_CACHE: dict = {"ts": 0.0, "by_key": {}, "compactions_by_key": {}}
 _TRANSCRIPT_STAT_CACHE: dict[str, tuple[int, int, int, int]] = {}
 _PANE_TELEMETRY_CACHE: dict[str, dict] = {}
 _FLEET_SNAPSHOT_CACHE: dict = {"ts": 0.0, "sessions_key": (), "fleet": [], "panes": []}
+_FLEET_SINGLEFLIGHT_LOCK = threading.Lock()
+_FLEET_SINGLEFLIGHT_INFLIGHT: dict[tuple, dict] = {}
+_FLEET_FRESH_MIN_INTERVAL_S = 0.75
+
+# Dedicated small executor for /api/sessions & /api/fleet/panes so telemetry polling
+# never saturates loop._default_executor (#429).
+_FLEET_TELEMETRY_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=max(2, int(os.environ.get("AIM_TELEMETRY_WORKERS", "4") or 4)),
+    thread_name_prefix="aim-telemetry",
+)
 
 
 def _normalize_workspace_root(path: str) -> str:
@@ -1856,8 +1869,9 @@ def collect_fleet_telemetry(
     allowed_sessions: list[str],
     *,
     force_fresh: bool = False,
+    _use_singleflight: bool | None = None,
 ) -> tuple[list[dict], list[dict]]:
-    """Collect pane-level and session-level telemetry for all allowed tmux sessions."""
+    """Collect pane-level and session-level telemetry with singleflight coalescing (#429)."""
     allowed_sessions = sorted(allowed_sessions, key=lambda s: s.lower())
     allowed_set = set(allowed_sessions)
     if not allowed_set:
@@ -1865,20 +1879,87 @@ def collect_fleet_telemetry(
 
     now = time.time()
     is_real_subprocess = getattr(subprocess.run, "__module__", "") == "subprocess"
+    use_sf = is_real_subprocess if _use_singleflight is None else bool(_use_singleflight)
     leases_mtime_ns = 0
     try:
         leases_mtime_ns = os.stat(_get_browser_leases_path()).st_mtime_ns
     except OSError:
         leases_mtime_ns = 0
     sessions_key = (*allowed_sessions, f"__leases__:{leases_mtime_ns}")
-    if (
-        not force_fresh
-        and is_real_subprocess
-        and _FLEET_SNAPSHOT_CACHE["sessions_key"] == sessions_key
-        and (now - _FLEET_SNAPSHOT_CACHE["ts"]) < 2.0
-        and _FLEET_SNAPSHOT_CACHE["fleet"]
-    ):
-        return list(_FLEET_SNAPSHOT_CACHE["fleet"]), list(_FLEET_SNAPSHOT_CACHE["panes"])
+
+    def _try_cache(ts_now: float) -> tuple[list[dict], list[dict]] | None:
+        if not use_sf or _FLEET_SNAPSHOT_CACHE["sessions_key"] != sessions_key or not _FLEET_SNAPSHOT_CACHE["fleet"]:
+            return None
+        age = ts_now - _FLEET_SNAPSHOT_CACHE["ts"]
+        ttl = _FLEET_FRESH_MIN_INTERVAL_S if force_fresh else 2.0
+        if age < ttl:
+            return list(_FLEET_SNAPSHOT_CACHE["fleet"]), list(_FLEET_SNAPSHOT_CACHE["panes"])
+        return None
+
+    cached = _try_cache(now)
+    if cached is not None:
+        return cached
+
+    sf_entry: dict | None = None
+    if use_sf:
+        while True:
+            with _FLEET_SINGLEFLIGHT_LOCK:
+                cached = _try_cache(time.time())
+                if cached is not None:
+                    return cached
+                existing = _FLEET_SINGLEFLIGHT_INFLIGHT.get(sessions_key)
+                if existing is None:
+                    sf_entry = {
+                        "event": threading.Event(),
+                        "fleet": [],
+                        "panes": [],
+                        "error": None,
+                    }
+                    _FLEET_SINGLEFLIGHT_INFLIGHT[sessions_key] = sf_entry
+                    break
+            existing["event"].wait(timeout=15.0)
+            if existing["event"].is_set():
+                if existing["error"] is not None:
+                    raise existing["error"]
+                return list(existing["fleet"]), list(existing["panes"])
+            break
+
+    try:
+        fleet, panes = _collect_fleet_telemetry_uncached(
+            allowed_sessions,
+            allowed_set,
+            sessions_key,
+            now=time.time(),
+            force_fresh=force_fresh,
+            is_real_subprocess=is_real_subprocess,
+            store_cache=use_sf,
+        )
+        if sf_entry is not None:
+            sf_entry["fleet"] = list(fleet)
+            sf_entry["panes"] = list(panes)
+        return fleet, panes
+    except Exception as exc:
+        if sf_entry is not None:
+            sf_entry["error"] = exc
+        raise
+    finally:
+        if sf_entry is not None:
+            with _FLEET_SINGLEFLIGHT_LOCK:
+                if _FLEET_SINGLEFLIGHT_INFLIGHT.get(sessions_key) is sf_entry:
+                    _FLEET_SINGLEFLIGHT_INFLIGHT.pop(sessions_key, None)
+            sf_entry["event"].set()
+
+
+def _collect_fleet_telemetry_uncached(
+    allowed_sessions: list[str],
+    allowed_set: set[str],
+    sessions_key: tuple,
+    *,
+    now: float,
+    force_fresh: bool = False,
+    is_real_subprocess: bool = True,
+    store_cache: bool = True,
+) -> tuple[list[dict], list[dict]]:
 
     fmt = "#{session_name}@@@#{window_index}@@@#{window_name}@@@#{pane_index}@@@#{pane_current_command}@@@#{pane_current_path}@@@#{pane_pid}@@@#{session_attached}@@@#{window_activity}@@@#{pane_in_mode}"
     res = subprocess.run(["tmux", "list-panes", "-a", "-F", fmt], capture_output=True, text=True)
@@ -2156,8 +2237,8 @@ def collect_fleet_telemetry(
             "panes": sess_panes,
         })
 
-    if is_real_subprocess:
-        _FLEET_SNAPSHOT_CACHE["ts"] = now
+    if store_cache:
+        _FLEET_SNAPSHOT_CACHE["ts"] = time.time()
         _FLEET_SNAPSHOT_CACHE["sessions_key"] = sessions_key
         _FLEET_SNAPSHOT_CACHE["fleet"] = list(fleet)
         _FLEET_SNAPSHOT_CACHE["panes"] = list(panes)
@@ -2237,14 +2318,16 @@ def _get_sessions_sync(
 
 @router.get("/api/sessions", dependencies=[Depends(verify_token)])
 async def get_sessions(fresh: bool = False, x_api_token: str = Header(None)) -> dict:
-    return await asyncio.to_thread(_get_sessions_sync, x_api_token, False, bool(fresh))
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_FLEET_TELEMETRY_EXECUTOR, _get_sessions_sync, x_api_token, False, bool(fresh))
 
 
 @router.get("/api/fleet/panes", dependencies=[Depends(verify_token_or_loopback)])
 async def get_fleet_panes(request: Request, fresh: bool = False, x_api_token: str = Header(None)) -> dict:
-    """Return enriched pane and session telemetry for all allowed sessions (#209, #221, #236)."""
+    """Return enriched pane and session telemetry for all allowed sessions (#209, #221, #236, #429)."""
     local_ok = is_authorized_local_loopback(request)
-    data = await asyncio.to_thread(_get_sessions_sync, x_api_token, local_ok, bool(fresh))
+    loop = asyncio.get_running_loop()
+    data = await loop.run_in_executor(_FLEET_TELEMETRY_EXECUTOR, _get_sessions_sync, x_api_token, local_ok, bool(fresh))
     return {
         "sessions": data.get("sessions", []),
         "fleet": data.get("fleet", []),

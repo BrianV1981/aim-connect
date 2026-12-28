@@ -4,6 +4,7 @@ import sys
 import re
 import time
 import asyncio
+import concurrent.futures
 import base64
 import hashlib
 import hmac
@@ -390,6 +391,14 @@ def _cleanup_admin_pty_entry(entry: dict) -> None:
         os.waitpid(entry["pid"], 0)
     except Exception:
         pass
+
+
+# Dedicated PTY reader executor isolated from loop._default_executor so HTTP polling
+# or subprocess calls can never starve live WebSocket terminal output (#429).
+_PTY_READ_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=max(16, int(os.environ.get("AIM_PTY_READ_WORKERS", "64") or 64)),
+    thread_name_prefix="aim-pty-read",
+)
 
 
 def _read_pty_coalesced(
@@ -1694,7 +1703,7 @@ async def _websocket_endpoint(websocket: WebSocket) -> None:
         loop = asyncio.get_running_loop()
         while not pty_entry["evict_event"].is_set():
             try:
-                data = await loop.run_in_executor(None, _read_pty_coalesced, fd)
+                data = await loop.run_in_executor(_PTY_READ_EXECUTOR, _read_pty_coalesced, fd)
                 if not data:
                     break
                 eff_pty_en, eff_pty_sec = _get_plane_a_e2ee()

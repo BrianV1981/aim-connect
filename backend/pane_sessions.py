@@ -119,8 +119,48 @@ def _read_argv(pid: int) -> list[str]:
     return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
 
 
-def process_tree(root_pid: int, max_depth: int = 4) -> list[tuple[int, list[str]]]:
-    """Return (pid, argv) for every descendant of ``root_pid`` (breadth-first, excluding root)."""
+def _direct_children_from_proc(pid: int) -> list[int] | None:
+    """Read direct child PIDs via /proc/<pid>/task/<tid>/children in O(threads) without scanning all OS PIDs (#429).
+
+    Returns a sorted list of child PIDs, [] if the process exited, or None if the kernel
+    does not expose /proc/<pid>/task/<tid>/children (triggering the legacy full-/proc fallback).
+    """
+    task_dir = f"/proc/{pid}/task"
+    try:
+        tids = os.listdir(task_dir)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    if not tids:
+        return []
+    found_any_children_file = False
+    kids: set[int] = set()
+    for tid in tids:
+        if not tid.isdigit():
+            continue
+        cpath = f"{task_dir}/{tid}/children"
+        try:
+            raw = Path(cpath).read_text(encoding="utf-8", errors="replace")
+            found_any_children_file = True
+        except FileNotFoundError:
+            # Either the thread exited or the kernel lacks CONFIG_PROC_CHILDREN
+            continue
+        except OSError:
+            continue
+        for tok in raw.split():
+            if tok.isdigit():
+                kids.add(int(tok))
+    if not found_any_children_file:
+        # Distinguish exited process from missing CONFIG_PROC_CHILDREN
+        if not os.path.exists(f"/proc/{pid}"):
+            return []
+        return None
+    return sorted(kids)
+
+
+def _process_tree_full_proc_fallback(root_pid: int, max_depth: int = 4) -> list[tuple[int, list[str]]]:
+    """Legacy O(all_OS_PIDs) fallback used only when /proc/<pid>/task/<tid>/children is unavailable."""
     children: dict[int, list[int]] = {}
     try:
         entries = os.listdir("/proc")
@@ -138,10 +178,39 @@ def process_tree(root_pid: int, max_depth: int = 4) -> list[tuple[int, list[str]
 
     result: list[tuple[int, list[str]]] = []
     frontier = [root_pid]
+    seen = {root_pid}
     for _ in range(max_depth):
         nxt: list[int] = []
         for pid in frontier:
             for child in sorted(children.get(pid, [])):
+                if child in seen:
+                    continue
+                seen.add(child)
+                result.append((child, _read_argv(child)))
+                nxt.append(child)
+        frontier = nxt
+        if not frontier:
+            break
+    return result
+
+
+def process_tree(root_pid: int, max_depth: int = 4) -> list[tuple[int, list[str]]]:
+    """Return (pid, argv) for every descendant of ``root_pid`` (breadth-first, excluding root) in O(subtree) (#429)."""
+    if root_pid <= 0 or max_depth <= 0:
+        return []
+    result: list[tuple[int, list[str]]] = []
+    frontier = [root_pid]
+    seen = {root_pid}
+    for _ in range(max_depth):
+        nxt: list[int] = []
+        for pid in frontier:
+            direct = _direct_children_from_proc(pid)
+            if direct is None:
+                return _process_tree_full_proc_fallback(root_pid, max_depth=max_depth)
+            for child in direct:
+                if child in seen:
+                    continue
+                seen.add(child)
                 result.append((child, _read_argv(child)))
                 nxt.append(child)
         frontier = nxt
@@ -403,8 +472,24 @@ def _agent_process(pane_pid: int) -> tuple[str | None, list[tuple[int, list[str]
 
 
 def resolve_live_pane_session_id(pane_pid: int) -> tuple[str | None, str | None, str]:
-    """Return (harness, session_id, source) for a live tmux pane via open FDs or explicit argv (#396)."""
-    harness, procs = _agent_process(int(pane_pid or 0))
+    """Return (harness, session_id, source) for a live tmux pane via open FDs or explicit argv (#396, #429)."""
+    pid_int = int(pane_pid or 0)
+    if pid_int <= 0:
+        return None, None, "none"
+
+    # Fast-path (#429): when pane_pid itself is the agent binary (e.g., direct-exec agy.real),
+    # inspect its open files / argv directly without traversing child processes at all.
+    root_argv = _read_argv(pid_int)
+    root_harness = detect_harness(root_argv) if root_argv else None
+    if root_harness:
+        sid = session_id_from_open_files(root_harness, open_files(pid_int))
+        if sid:
+            return root_harness, sid, "open-file"
+        sid = explicit_session_id(root_harness, root_argv)
+        if sid:
+            return root_harness, sid, "argv"
+
+    harness, procs = _agent_process(pid_int)
     if harness is None:
         return None, None, "none"
     for pid, _ in procs:

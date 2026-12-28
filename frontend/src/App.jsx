@@ -115,6 +115,7 @@ import {
   normalizeUiTheme,
   resolveXtermPalette,
 } from './themeCatalog';
+import { createFleetRefreshController } from './fleetRefreshUtils';
 
 function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -1206,13 +1207,10 @@ function App() {
   }, [isAuthenticated]);
 
   const fetchSessionsNowRef = useRef(null);
+  const fleetRefreshCtrlRef = useRef(null);
 
   const scheduleFastFleetRefresh = useCallback(() => {
-    [180, 550, 2150].forEach((ms) => {
-      setTimeout(() => {
-        fetchSessionsNowRef.current?.(true);
-      }, ms);
-    });
+    fleetRefreshCtrlRef.current?.scheduleFast();
   }, []);
 
   const applyRecentSessionsPayload = useCallback((data) => {
@@ -1343,14 +1341,20 @@ function App() {
         console.error(err);
       }
     };
-    fetchSessionsNowRef.current = fetchSessions;
-    fetchSessions();
-    const interval = setInterval(fetchSessions, 5000);
+    const refreshCtrl = createFleetRefreshController({
+      fetchFn: fetchSessions,
+    });
+    fleetRefreshCtrlRef.current = refreshCtrl;
+    fetchSessionsNowRef.current = (forceFresh = false) => refreshCtrl.run(forceFresh === true);
+    refreshCtrl.run(false);
+    const interval = setInterval(() => refreshCtrl.run(false), 5000);
     return () => {
       clearInterval(interval);
-      if (fetchSessionsNowRef.current === fetchSessions) {
-        fetchSessionsNowRef.current = null;
+      refreshCtrl.dispose();
+      if (fleetRefreshCtrlRef.current === refreshCtrl) {
+        fleetRefreshCtrlRef.current = null;
       }
+      fetchSessionsNowRef.current = null;
     };
   }, [isAuthenticated, activeSession]);
 
@@ -2489,10 +2493,14 @@ function App() {
     const handleWheelCapture = (e) => {
       if (isNativeScrollModeRef.current) return;
       if (e.deltaY < -4 && activeSessionRef.current) {
-        rawTermWheelUpAtRef.current = Date.now();
+        const now = Date.now();
+        const wasRecent = now - rawTermWheelUpAtRef.current < 1500;
+        rawTermWheelUpAtRef.current = now;
         rawTermExitedAtRef.current = 0;
         setRawTermCopyModeOptimistic(true);
-        scheduleFastFleetRefresh();
+        if (!wasRecent) {
+          scheduleFastFleetRefresh();
+        }
       }
     };
 
