@@ -18,7 +18,12 @@ from main import (
     SESSION_NAME_RE, AGENT_WORKSPACES_DIR, AIM_CONNECT_ROOT,
     ENABLE_E2EE, E2EE_SECRET, HOME_DIR, get_frontend_build_id,
 )
-from ws_handler import is_single_slash_command, pane_still_holds_prompt, pane_still_holds_slash_command
+from ws_handler import (
+    is_single_slash_command,
+    pane_still_holds_prompt,
+    pane_still_holds_slash_command,
+    prompt_has_at_mention,
+)
 import pane_sessions
 import tmux_workspace_manager as twm
 from harness_registry import (
@@ -2457,6 +2462,13 @@ def send_session_command(name: str, req: SessionCommandRequest) -> dict:
 
     buf_name = f"aim_cmd_{uuid.uuid4().hex[:10]}"
     try:
+        # Exit tmux copy-mode/view-mode if active so Enter submits to the CLI instead of dismissing copy-mode (#418)
+        subprocess.run(
+            ["tmux", "copy-mode", "-q", "-t", name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         subprocess.run(
             ["tmux", "load-buffer", "-b", buf_name, "-"],
             input=cmd_text,
@@ -2472,10 +2484,10 @@ def send_session_command(name: str, req: SessionCommandRequest) -> dict:
         )
         time.sleep(0.25)
         subprocess.run(["tmux", "send-keys", "-t", name, "Enter"], capture_output=True, text=True, check=True)
-        if is_single_slash_command(cmd_text) or translated_skill_prompt:
-            time.sleep(0.15)
+        if is_single_slash_command(cmd_text) or translated_skill_prompt or prompt_has_at_mention(cmd_text):
+            time.sleep(0.18)
             cap = subprocess.run(
-                ["tmux", "capture-pane", "-t", name, "-S", "-12", "-p"],
+                ["tmux", "capture-pane", "-t", name, "-S", "-24", "-p"],
                 capture_output=True,
                 text=True,
             )

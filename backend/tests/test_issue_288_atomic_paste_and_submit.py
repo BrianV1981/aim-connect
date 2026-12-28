@@ -68,9 +68,10 @@ def test_execute_bracketed_paste_atomic_submit_uses_named_buffer_and_settle():
     assert ok is True
     assert communicated_inputs == [b"Run pytest now"]
     assert sleeps == [0.25]
-    assert len(spawned_cmds) == 3
+    assert len(spawned_cmds) == 4
 
-    load_cmd, paste_cmd, enter_cmd = spawned_cmds
+    exit_mode_cmd, load_cmd, paste_cmd, enter_cmd = spawned_cmds
+    assert exit_mode_cmd == ["tmux", "copy-mode", "-q", "-t", "aim-connect"]
     assert load_cmd[:3] == ["tmux", "load-buffer", "-b"]
     buf_name = load_cmd[3]
     assert load_cmd[4] == "-"
@@ -149,10 +150,11 @@ def test_send_session_command_hardened_bracketed_named_buffer_and_slash_confirm(
     assert resp.status_code == 200
     assert resp.json()["status"] == "sent"
     assert sleeps[0] >= 0.25
-    assert calls[0][:3] == ["tmux", "load-buffer", "-b"]
-    buf_name = calls[0][3]
-    assert calls[1] == ["tmux", "paste-buffer", "-p", "-r", "-d", "-b", buf_name, "-t", "aim-connect"]
-    assert calls[2] == ["tmux", "send-keys", "-t", "aim-connect", "Enter"]
+    assert calls[0] == ["tmux", "copy-mode", "-q", "-t", "aim-connect"]
+    assert calls[1][:3] == ["tmux", "load-buffer", "-b"]
+    buf_name = calls[1][3]
+    assert calls[2] == ["tmux", "paste-buffer", "-p", "-r", "-d", "-b", buf_name, "-t", "aim-connect"]
+    assert calls[3] == ["tmux", "send-keys", "-t", "aim-connect", "Enter"]
 
 
 def test_frontend_submit_composer_prompt_uses_atomic_paste_submit():

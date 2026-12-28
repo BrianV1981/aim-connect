@@ -44,10 +44,11 @@ def _current_pane_key() -> str:
     return res.stdout.strip() if res.returncode == 0 else ""
 
 
-def _capture() -> int:
+def _capture(*, verbose: bool = False) -> int:
     manifest = twm.capture_and_store_pane_sessions()
-    summary = pane_sessions.summarize_manifest(manifest)
-    print(f"[aim-restore] captured {summary['exact_pane_count']}/{summary['agent_pane_count']} exact agent pane session(s)")
+    if verbose:
+        summary = pane_sessions.summarize_manifest(manifest)
+        print(f"[aim-restore] captured {summary['exact_pane_count']}/{summary['agent_pane_count']} exact agent pane session(s)")
     return 0
 
 
@@ -73,7 +74,7 @@ def _autosave() -> int:
 
 def main(argv: list[str]) -> int:
     if "--capture" in argv:
-        return _capture()
+        return _capture(verbose="--verbose" in argv)
     if "--autosave" in argv:
         return _autosave()
 

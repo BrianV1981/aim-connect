@@ -124,7 +124,7 @@ def test_resurrect_save_and_cold_boot_restore_endpoints(tmp_path, monkeypatch, a
         mock_run.assert_not_called()
         mock_capture.assert_not_called()
 
-        # Save with force=True -> captures pane sessions, then runs save.sh synchronously via tmux run-shell (#313)
+        # Save with force=True -> captures pane sessions, then runs save.sh directly in quiet mode (#313, #418)
         save_forced = client.post(
             "/api/tmux/resurrect/save",
             json={"force": True},
@@ -134,7 +134,7 @@ def test_resurrect_save_and_cold_boot_restore_endpoints(tmp_path, monkeypatch, a
         # save.sh is a no-op fixture here, so the snapshot is honestly reported as unverified (#313)
         assert save_forced.json()["status"] == "save_unverified"
         mock_capture.assert_called_once()
-        assert mock_run.call_args[0][0] == ["tmux", "run-shell", str(save_sh)]
+        assert mock_run.call_args[0][0] == ["bash", str(save_sh), "quiet"]
 
     # Cold-boot restore when tmux daemon is dead (has-session rc=1) -> aim_restore_tmp bootstrap
     dead_check = MagicMock(returncode=1)

@@ -429,6 +429,8 @@ _REAL_RUN = subprocess.run  # patch() replaces subprocess.run module-wide; keep 
 def _run_shell_executes_script(cmd, *args, **kwargs):
     if cmd[:2] == ["tmux", "run-shell"]:
         return _REAL_RUN(["bash", cmd[2]], capture_output=True, text=True)
+    if cmd and cmd[0] == "bash":
+        return _REAL_RUN(cmd, capture_output=True, text=True)
     return MagicMock(returncode=0, stdout="", stderr="")
 
 

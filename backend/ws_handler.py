@@ -698,6 +698,49 @@ _PANE_BOX_PREFIX_CHARS = "┃│║|"
 _PANE_PROMPT_PREFIX_CHARS = ">›❯$#"
 _PANE_TRAILING_GLYPHS = " \t┃│║|█▌▍▎▏▋▊▉▐▔▁▂▃▄▅▆▇░▒▓"
 _PANE_PASTE_PLACEHOLDER_RE = re.compile(r"\s*\[Pasted[^\]]*\]\s*$")
+_PANE_HORIZONTAL_RULE_RE = re.compile(r"^[\s─━═_—\-]{12,}$")
+_AT_MENTION_RE = re.compile(r'(?:^|\s)@(?:"([^"\r\n]+)"|(\S+))')
+
+
+def _extract_at_mention_targets(text: str) -> list[str]:
+    targets: list[str] = []
+    for match in _AT_MENTION_RE.finditer(text or ""):
+        tok = (match.group(1) or match.group(2) or "").strip()
+        if tok:
+            targets.append(tok)
+    return targets
+
+
+def prompt_has_at_mention(text: str) -> bool:
+    """Return True when a prompt contains an @file / @image mention that may trigger CLI autocomplete (#418)."""
+    return bool(_extract_at_mention_targets(text))
+
+
+def _extract_active_composer_lines(pane_text: str) -> list[str]:
+    """Isolate lines inside the active bottom CLI composer box (preventing false positives from history above) (#418)."""
+    lines = [ln for ln in (pane_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return []
+    tail = lines[-24:]
+
+    rule_indices = [idx for idx, ln in enumerate(tail) if _PANE_HORIZONTAL_RULE_RE.match(ln)]
+    if len(rule_indices) >= 2 and rule_indices[-1] >= len(tail) - 5:
+        box_slice = tail[rule_indices[-2] + 1 : rule_indices[-1]]
+        cleaned_box: list[str] = []
+        for ln in box_slice:
+            content = _clean_pane_composer_content(ln)
+            if content:
+                cleaned_box.append(content)
+        return cleaned_box
+
+    composer_contents: list[str] = []
+    for ln in tail[-12:]:
+        if not _is_composer_prefixed_line(ln):
+            continue
+        content = _clean_pane_composer_content(ln)
+        if content:
+            composer_contents.append(content)
+    return composer_contents
 
 
 def _strip_pane_line_prefix(line: str) -> str:
@@ -740,22 +783,14 @@ def pane_still_holds_slash_command(pane_text: str, slash_cmd: str) -> bool:
 
 
 def pane_still_holds_prompt(pane_text: str, sent_text: str) -> bool:
-    """Return True if the pasted command or OpenCode skill prompt still sits unsubmitted in the composer (#386)."""
+    """Return True if the pasted command, skill prompt, or @-mention prompt still sits unsubmitted (#386, #418)."""
     clean = (sent_text or "").strip()
     if not clean:
         return False
     if is_single_slash_command(clean):
         return pane_still_holds_slash_command(pane_text, clean)
 
-    lines = [ln for ln in (pane_text or "").splitlines() if ln.strip()]
-    tail = lines[-12:]
-    composer_contents: list[str] = []
-    for ln in tail:
-        if not _is_composer_prefixed_line(ln):
-            continue
-        content = _clean_pane_composer_content(ln)
-        if content:
-            composer_contents.append(content)
+    composer_contents = _extract_active_composer_lines(pane_text)
     if not composer_contents:
         return False
 
@@ -764,10 +799,18 @@ def pane_still_holds_prompt(pane_text: str, sent_text: str) -> bool:
     if target in joined:
         return True
     prefix_len = min(len(target), 32)
-    if prefix_len >= 16 and joined.startswith(target[:prefix_len]):
+    if prefix_len >= 12 and target[:prefix_len] in joined:
         return True
     if len(clean) > 40 and re.search(r"\[Pasted[^\]]*\]", joined):
         return True
+
+    for tok in _extract_at_mention_targets(clean):
+        if f"@{tok}" in joined:
+            return True
+        base = os.path.basename(tok.rstrip("/"))
+        if base and (f"@[{base}]" in joined or f"@{base}" in joined or base in joined):
+            return True
+
     return False
 
 
@@ -806,6 +849,17 @@ async def execute_bracketed_paste(
         return False
 
     if not submit_enter:
+        proc_exit_mode = await asyncio.create_subprocess_exec(
+            "tmux",
+            "copy-mode",
+            "-q",
+            "-t",
+            session_name,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc_exit_mode.wait()
+
         buf_name = f"aim_ws_{uuid.uuid4().hex[:10]}"
         proc1 = await asyncio.create_subprocess_exec(
             "tmux",
@@ -845,6 +899,18 @@ async def execute_bracketed_paste(
                 proc_start_ts=proc_start_ts,
             )
             translated_skill_prompt = normalized != original and not is_single_slash_command(normalized)
+
+    # Exit tmux copy-mode/view-mode if active so Enter submits to the CLI instead of dismissing copy-mode (#418)
+    proc_exit_mode = await asyncio.create_subprocess_exec(
+        "tmux",
+        "copy-mode",
+        "-q",
+        "-t",
+        session_name,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    await proc_exit_mode.wait()
 
     buf_name = f"aim_ws_{uuid.uuid4().hex[:10]}"
     proc1 = await asyncio.create_subprocess_exec(
@@ -886,15 +952,15 @@ async def execute_bracketed_paste(
     if proc_enter.returncode != 0:
         return False
 
-    if is_single_slash_command(normalized) or translated_skill_prompt:
-        await asyncio.sleep(0.15)
+    if is_single_slash_command(normalized) or translated_skill_prompt or prompt_has_at_mention(normalized):
+        await asyncio.sleep(0.18)
         proc_cap = await asyncio.create_subprocess_exec(
             "tmux",
             "capture-pane",
             "-t",
             session_name,
             "-S",
-            "-12",
+            "-24",
             "-p",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

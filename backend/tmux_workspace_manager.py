@@ -787,8 +787,10 @@ def save_tmux_workspace(force: bool = False, home_dir: str | None = None, timeou
     summary = pane_sessions.summarize_manifest(manifest)
 
     try:
+        # Run save.sh directly in quiet mode outside `tmux run-shell` so hook/script stdout
+        # can never force the active tmux pane into [0/0] view-mode (copy-mode) (#418).
         subprocess.run(
-            ["tmux", "run-shell", str(save_script)],
+            ["bash", str(save_script), "quiet"],
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
