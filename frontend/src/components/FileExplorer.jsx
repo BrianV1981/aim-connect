@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Editor, { DiffEditor } from '@monaco-editor/react';
 import Icon from './Icons';
 import MarkdownBody from './MarkdownBody';
+import FileImageEditor from './FileImageEditor';
 import {
   DOCS_READER_TAB_ID,
   formatBrainChipLabel,
@@ -183,6 +184,13 @@ export default function FileExplorer({
   const [docsHistory, setDocsHistory] = useState({ entries: [], index: -1 });
   const [mdViewMode, setMdViewMode] = useState('preview'); // preview | code
   const [imageZoomMode, setImageZoomMode] = useState('fit'); // fit | actual
+  const [editingImageTabId, setEditingImageTabId] = useState(null);
+
+  useEffect(() => {
+    if (editingImageTabId && editingImageTabId !== activeTabId) {
+      setEditingImageTabId(null);
+    }
+  }, [activeTabId, editingImageTabId]);
   const [saveBadge, setSaveBadge] = useState('');
   const [copyBadge, setCopyBadge] = useState('');
   const [downloadBadge, setDownloadBadge] = useState('');
@@ -1105,6 +1113,7 @@ export default function FileExplorer({
 
   const syncTabFromDisk = useCallback(async (targetTab) => {
     if (!isSyncableFileTab(targetTab)) return;
+    if (editingImageTabId && targetTab.id === editingImageTabId) return;
     const syncKey = `${targetTab.id}::${targetTab.path}`;
     if (syncInFlightRef.current.has(syncKey)) return;
     syncInFlightRef.current.add(syncKey);
@@ -1135,7 +1144,7 @@ export default function FileExplorer({
     } finally {
       syncInFlightRef.current.delete(syncKey);
     }
-  }, [reloadTabFromDisk]);
+  }, [reloadTabFromDisk, editingImageTabId]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -2204,14 +2213,31 @@ export default function FileExplorer({
                 )}
 
                 {activeTab?.type === 'image' && (
-                  <button
-                    type="button"
-                    className={`fav-chip ${imageZoomMode === 'actual' ? 'active' : ''}`}
-                    onClick={() => setImageZoomMode((prev) => (prev === 'fit' ? 'actual' : 'fit'))}
-                    title="Toggle Fit-to-Pane vs 1:1 Actual Pixel Size"
-                  >
-                    {imageZoomMode === 'fit' ? '1:1 ZOOM' : 'FIT PANE'}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className={`fav-chip ${editingImageTabId === activeTab.id ? 'active' : ''}`}
+                      onClick={() =>
+                        setEditingImageTabId((prev) => (prev === activeTab.id ? null : activeTab.id))
+                      }
+                      title="Edit image directly in the browser viewer (Pen, Highlighter, Eraser)"
+                    >
+                      <Icon name="edit" size={11} />
+                      <span style={{ marginLeft: '4px' }}>
+                        {editingImageTabId === activeTab.id ? 'EDITING' : 'EDIT'}
+                      </span>
+                    </button>
+                    {editingImageTabId !== activeTab.id && (
+                      <button
+                        type="button"
+                        className={`fav-chip ${imageZoomMode === 'actual' ? 'active' : ''}`}
+                        onClick={() => setImageZoomMode((prev) => (prev === 'fit' ? 'actual' : 'fit'))}
+                        title="Toggle Fit-to-Pane vs 1:1 Actual Pixel Size"
+                      >
+                        {imageZoomMode === 'fit' ? '1:1 ZOOM' : 'FIT PANE'}
+                      </button>
+                    )}
+                  </>
                 )}
 
                 {activeTab && isMediaOrBinaryTab(activeTab) && (
@@ -2330,22 +2356,51 @@ export default function FileExplorer({
                 Select a file, Markdown doc, or media asset from the explorer tree to preview or edit.
               </div>
             ) : activeTab.type === 'image' ? (
-              <div className={`files-image-stage ${imageZoomMode === 'actual' ? 'zoom-actual' : 'zoom-fit'}`}>
-                <img
-                  src={activeTab.blobUrl}
-                  alt={activeTab.label}
-                  onLoad={(ev) => {
-                    const nw = ev.currentTarget?.naturalWidth;
-                    const nh = ev.currentTarget?.naturalHeight;
-                    if (nw && nh && !activeTab.dims) {
-                      const dimsStr = `${nw} × ${nh}`;
-                      setTabs((prev) =>
-                        prev.map((t) => (t.id === activeTab.id ? { ...t, dims: dimsStr } : t))
-                      );
+              editingImageTabId === activeTab.id ? (
+                <FileImageEditor
+                  key={`${activeTab.id}::${activeTab.path}`}
+                  filePath={activeTab.path}
+                  fileLabel={activeTab.label}
+                  blobUrl={activeTab.blobUrl}
+                  onCancel={() => setEditingImageTabId(null)}
+                  onSavedOverwrite={async (saved) => {
+                    setEditingImageTabId(null);
+                    await reloadTabFromDisk(activeTab);
+                    const parentDir = activeTab.path.slice(0, Math.max(0, activeTab.path.lastIndexOf('/'))) || rootPath;
+                    if (parentDir) await fetchDirectoryEntries(parentDir);
+                    loadGitStatus();
+                    showExplorerToast(`Saved ${saved?.filename || activeTab.label}`);
+                  }}
+                  onSavedCopy={async (saved) => {
+                    setEditingImageTabId(null);
+                    const savedPath = saved?.path || '';
+                    const parentDir = savedPath.slice(0, Math.max(0, savedPath.lastIndexOf('/'))) || rootPath;
+                    if (parentDir) await fetchDirectoryEntries(parentDir);
+                    loadGitStatus();
+                    if (savedPath) {
+                      await openFile(savedPath);
                     }
+                    showExplorerToast(`Saved copy ${saved?.filename || ''}`.trim());
                   }}
                 />
-              </div>
+              ) : (
+                <div className={`files-image-stage ${imageZoomMode === 'actual' ? 'zoom-actual' : 'zoom-fit'}`}>
+                  <img
+                    src={activeTab.blobUrl}
+                    alt={activeTab.label}
+                    onLoad={(ev) => {
+                      const nw = ev.currentTarget?.naturalWidth;
+                      const nh = ev.currentTarget?.naturalHeight;
+                      if (nw && nh && !activeTab.dims) {
+                        const dimsStr = `${nw} × ${nh}`;
+                        setTabs((prev) =>
+                          prev.map((t) => (t.id === activeTab.id ? { ...t, dims: dimsStr } : t))
+                        );
+                      }
+                    }}
+                  />
+                </div>
+              )
             ) : activeTab.type === 'audio' ? (
               <div className="files-media-stage audio-stage">
                 <div className="files-media-card">

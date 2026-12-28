@@ -10,9 +10,10 @@ import os
 import secrets
 import shutil
 import subprocess
+import tempfile
 import time
 import urllib.parse
-from typing import Optional
+from typing import Literal, Optional
 from pydantic import BaseModel
 from fastapi import APIRouter, UploadFile, File, Depends, HTTPException, Header, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
@@ -1084,6 +1085,194 @@ def duplicate_file_item(req: PathRequest):
         shutil.copy2(src, dst)
         return {"duplicated": True, "source_path": src, "path": dst}
     except Exception as e:
+        return handle_file_error(e)
+
+
+MAX_IMAGE_SAVE_BYTES = 50 * 1024 * 1024  # 50 MB decoded cap (#417)
+_EDITABLE_IMAGE_EXTS = frozenset({
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".svg",
+    ".ico",
+    ".bmp",
+    ".avif",
+})
+_OVERWRITABLE_RASTER_EXTS = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+_RASTER_SAVE_EXT_BY_MIME = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+}
+
+
+def _sniff_raster_image_mime(raw_bytes: bytes) -> str:
+    if len(raw_bytes) >= 8 and raw_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if len(raw_bytes) >= 3 and raw_bytes[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+def _decode_raster_image_payload(raw_b64: str) -> tuple[bytes, str]:
+    payload = (raw_b64 or "").strip()
+    if not payload:
+        raise ValueError("Missing image_base64 payload.")
+    if payload.startswith("data:"):
+        header, sep, b64_part = payload.partition(",")
+        if not sep or ";base64" not in header.lower():
+            raise ValueError("Invalid image data URL.")
+        declared_mime = header[5:].split(";", 1)[0].strip().lower()
+        if declared_mime not in ("image/png", "image/jpeg", "image/jpg", "image/webp"):
+            raise ValueError(f"Unsupported image MIME type: {declared_mime or 'unknown'}")
+        payload = b64_part.strip()
+    if len(payload) > (MAX_IMAGE_SAVE_BYTES * 4 // 3) + 128:
+        raise OverflowError("Image exceeds 50 MB save limit.")
+    try:
+        raw_bytes = base64.b64decode(payload, validate=True)
+    except Exception as exc:
+        raise ValueError("Malformed base64 image payload.") from exc
+    if not raw_bytes:
+        raise ValueError("Decoded image payload is empty.")
+    if len(raw_bytes) > MAX_IMAGE_SAVE_BYTES:
+        raise OverflowError("Image exceeds 50 MB save limit.")
+    detected_mime = _sniff_raster_image_mime(raw_bytes)
+    if not detected_mime:
+        raise ValueError("Payload is not a valid PNG, JPEG, or WebP image.")
+    return raw_bytes, detected_mime
+
+
+class ImageSaveRequest(BaseModel):
+    path: str
+    image_base64: str
+    mode: Literal["overwrite", "copy"] = "overwrite"
+
+
+@router.post("/api/file/image/save", dependencies=[Depends(verify_token), Depends(require_admin)])
+def save_edited_image(req: ImageSaveRequest):
+    """Save an inline-edited image from FileExplorer either overwriting the source or as a sibling copy (#417)."""
+    tmp_path = ""
+    try:
+        src = secure_path(req.path, allow_home=True, for_write=True)
+        if os.path.isdir(src):
+            raise IsADirectoryError(f"Cannot save image over directory: {req.path}")
+        if not os.path.isfile(src):
+            raise FileNotFoundError(f"File not found: {req.path}")
+
+        parent = os.path.dirname(src)
+        base = os.path.basename(src)
+        stem, orig_ext = os.path.splitext(base)
+        orig_ext_lower = orig_ext.lower()
+        if orig_ext_lower not in _EDITABLE_IMAGE_EXTS:
+            return JSONResponse(
+                status_code=415,
+                content={"error": f"Unsupported image extension: {orig_ext_lower or 'none'}"},
+            )
+
+        try:
+            img_bytes, detected_mime = _decode_raster_image_payload(req.image_base64)
+        except OverflowError as exc:
+            return JSONResponse(status_code=413, content={"error": str(exc)})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+
+        if req.mode == "overwrite":
+            expected_mime = _OVERWRITABLE_RASTER_EXTS.get(orig_ext_lower)
+            if not expected_mime:
+                return JSONResponse(
+                    status_code=415,
+                    content={
+                        "error": (
+                            f"Direct overwrite is not supported for {orig_ext_lower} files. "
+                            "Use 'Save as copy' to export a PNG copy."
+                        )
+                    },
+                )
+            if detected_mime != expected_mime:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": (
+                            f"Image payload format ({detected_mime}) does not match target file ({orig_ext_lower})."
+                        )
+                    },
+                )
+            target = src
+            try:
+                target_mode = os.stat(src).st_mode & 0o777
+            except OSError:
+                target_mode = 0o644
+        else:
+            if not stem:
+                stem = base
+            if (
+                orig_ext_lower in _OVERWRITABLE_RASTER_EXTS
+                and _OVERWRITABLE_RASTER_EXTS[orig_ext_lower] == detected_mime
+            ):
+                out_ext = orig_ext
+            else:
+                out_ext = _RASTER_SAVE_EXT_BY_MIME[detected_mime]
+            target = secure_path(os.path.join(parent, f"{stem}_copy{out_ext}"), allow_home=True, for_write=True)
+            idx = 2
+            while os.path.exists(target):
+                target = secure_path(
+                    os.path.join(parent, f"{stem}_copy_{idx}{out_ext}"),
+                    allow_home=True,
+                    for_write=True,
+                )
+                idx += 1
+            target_mode = 0o644
+
+        fd, tmp_path = tempfile.mkstemp(prefix=".imgsave_", dir=parent)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(img_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.chmod(tmp_path, target_mode)
+            except OSError:
+                pass
+            os.replace(tmp_path, target)
+            tmp_path = ""
+        finally:
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+        return {
+            "status": "success",
+            "mode": req.mode,
+            "path": target,
+            "source_path": src,
+            "filename": os.path.basename(target),
+            "size_bytes": len(img_bytes),
+            "mtime": os.path.getmtime(target),
+            "mime_type": detected_mime,
+        }
+    except Exception as e:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         return handle_file_error(e)
 
 class FileSaveRequest(BaseModel):
