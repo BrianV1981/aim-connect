@@ -134,6 +134,11 @@ export default function SettingsModal({
   const [pwaHint, setPwaHint] = useState('');
   const [browserDownloadDir, setBrowserDownloadDir] = useState('');
   const [browserDefaultDownloadDir, setBrowserDefaultDownloadDir] = useState('');
+  const [browserNewTabUrl, setBrowserNewTabUrl] = useState('about:blank');
+  const [browserMuteNewTabs, setBrowserMuteNewTabs] = useState(false);
+  const [browserIdleShutdown, setBrowserIdleShutdown] = useState(0);
+  const [browserScreencastQuality, setBrowserScreencastQuality] = useState('balanced');
+  const [browserAutoControl, setBrowserAutoControl] = useState(true);
   const [downloadDirStatus, setDownloadDirStatus] = useState('');
   const bodyScrollRef = useRef(null);
   const highlightTimerRef = useRef(null);
@@ -265,23 +270,32 @@ export default function SettingsModal({
         if (!data) return;
         setBrowserDownloadDir(data.download_dir || '');
         setBrowserDefaultDownloadDir(data.default_download_dir || '');
+        if (data.default_new_tab_url !== undefined) setBrowserNewTabUrl(data.default_new_tab_url || 'about:blank');
+        if (typeof data.mute_new_tabs === 'boolean') setBrowserMuteNewTabs(data.mute_new_tabs);
+        if (data.idle_shutdown_minutes !== undefined) setBrowserIdleShutdown(Number(data.idle_shutdown_minutes) || 0);
+        if (data.screencast_quality) setBrowserScreencastQuality(data.screencast_quality);
+        if (typeof data.auto_control_operator_tabs === 'boolean') setBrowserAutoControl(data.auto_control_operator_tabs);
       })
       .catch(() => {});
   }, [activeTab]);
 
-  const handleSaveBrowserDownloadDir = async (overridePath = null) => {
-    const nextPath = overridePath !== null ? overridePath : browserDownloadDir.trim();
+  const persistBrowserSettingsPatch = async (patch, toastLabel = 'BROWSER SETTINGS SAVED ✓') => {
     try {
       const res = await fetch('/api/browser/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ download_dir: nextPath }),
+        body: JSON.stringify(patch),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        setBrowserDownloadDir(data.download_dir || '');
+        if (data.download_dir !== undefined) setBrowserDownloadDir(data.download_dir || '');
         if (data.default_download_dir) setBrowserDefaultDownloadDir(data.default_download_dir);
-        setDownloadDirStatus(nextPath ? 'DOWNLOAD FOLDER SAVED ✓' : 'RESET TO DEFAULT ✓');
+        if (data.default_new_tab_url !== undefined) setBrowserNewTabUrl(data.default_new_tab_url || 'about:blank');
+        if (typeof data.mute_new_tabs === 'boolean') setBrowserMuteNewTabs(data.mute_new_tabs);
+        if (data.idle_shutdown_minutes !== undefined) setBrowserIdleShutdown(Number(data.idle_shutdown_minutes) || 0);
+        if (data.screencast_quality) setBrowserScreencastQuality(data.screencast_quality);
+        if (typeof data.auto_control_operator_tabs === 'boolean') setBrowserAutoControl(data.auto_control_operator_tabs);
+        setDownloadDirStatus(toastLabel);
       } else {
         setDownloadDirStatus(data.detail || data.error || 'Save failed');
       }
@@ -289,6 +303,14 @@ export default function SettingsModal({
       setDownloadDirStatus('Network error');
     }
     setTimeout(() => setDownloadDirStatus(''), 2800);
+  };
+
+  const handleSaveBrowserDownloadDir = async (overridePath = null) => {
+    const nextPath = overridePath !== null ? overridePath : browserDownloadDir.trim();
+    await persistBrowserSettingsPatch(
+      { download_dir: nextPath },
+      nextPath ? 'DOWNLOAD FOLDER SAVED ✓' : 'RESET TO DEFAULT ✓'
+    );
   };
 
   useEffect(() => {
@@ -1325,11 +1347,11 @@ export default function SettingsModal({
 
               <div
                 data-setting-card="downloadFolder"
-                data-flash={highlightedCardId === 'downloadFolder' ? '1' : undefined}
+                data-flash={['downloadFolder', 'defaultNewTabUrl', 'muteNewTabs', 'idleShutdownMinutes', 'screencastQuality', 'autoControlOperatorTabs'].includes(highlightedCardId) ? '1' : undefined}
                 className="settings-group-card"
               >
                 <div className="settings-group-title">
-                  CO-PILOT BROWSER DOWNLOAD FOLDER
+                  CO-PILOT BROWSER SETTINGS
                   <Help k="downloadFolder" />
                 </div>
                 <Summary k="downloadFolder" />
@@ -1359,6 +1381,146 @@ export default function SettingsModal({
                     <Icon name="folder" size={12} />
                     <span>SAVE FOLDER</span>
                   </button>
+                </div>
+
+                <div data-setting-card="defaultNewTabUrl" style={{ paddingTop: '8px', borderTop: '1px solid var(--border-hairline)', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <div style={{ fontSize: '12px', fontWeight: 600 }}>
+                    Default New Tab Homepage
+                    <Help k="defaultNewTabUrl" />
+                  </div>
+                  <Summary k="defaultNewTabUrl" />
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                    <input
+                      type="text"
+                      className="ld-text-input"
+                      style={{ flex: '1 1 240px', fontFamily: 'var(--font-mono)', fontSize: '11.5px' }}
+                      placeholder="about:blank or https://www.google.com"
+                      value={browserNewTabUrl}
+                      onChange={(e) => setBrowserNewTabUrl(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="subbar-util-btn"
+                      style={{ height: '32px', padding: '0 10px' }}
+                      onClick={() => persistBrowserSettingsPatch({ default_new_tab_url: 'about:blank' }, 'NEW TAB RESET TO BLANK ✓')}
+                    >
+                      <span>BLANK</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="subbar-util-btn"
+                      style={{ height: '32px', padding: '0 10px' }}
+                      onClick={() => persistBrowserSettingsPatch({ default_new_tab_url: 'https://www.google.com' }, 'HOMEPAGE SET TO GOOGLE ✓')}
+                    >
+                      <span>GOOGLE</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="neon-cta-btn"
+                      style={{ height: '32px', padding: '0 13px' }}
+                      onClick={() => persistBrowserSettingsPatch({ default_new_tab_url: browserNewTabUrl.trim() || 'about:blank' }, 'HOMEPAGE SAVED ✓')}
+                    >
+                      <Icon name="globe" size={12} />
+                      <span>SAVE URL</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div data-setting-card="screencastQuality" style={{ paddingTop: '8px', borderTop: '1px solid var(--border-hairline)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+                  <div style={{ flex: '1 1 220px' }}>
+                    <div style={{ fontSize: '12px', fontWeight: 600 }}>
+                      Browser Stream Quality
+                      <Help k="screencastQuality" />
+                    </div>
+                    <Summary k="screencastQuality" style={{ marginTop: '2px' }} />
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                    {[
+                      ['saver', 'DATA SAVER'],
+                      ['balanced', 'BALANCED'],
+                      ['hd', 'HD SHARP'],
+                    ].map(([qId, qLabel]) => (
+                      <button
+                        key={qId}
+                        type="button"
+                        className={`subbar-util-btn ${browserScreencastQuality === qId ? 'active' : ''}`}
+                        onClick={() => persistBrowserSettingsPatch({ screencast_quality: qId }, `STREAM QUALITY: ${qLabel} ✓`)}
+                      >
+                        {qLabel}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div data-setting-card="idleShutdownMinutes" style={{ paddingTop: '8px', borderTop: '1px solid var(--border-hairline)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+                  <div style={{ flex: '1 1 220px' }}>
+                    <div style={{ fontSize: '12px', fontWeight: 600 }}>
+                      Auto-Shutdown When Idle
+                      <Help k="idleShutdownMinutes" />
+                    </div>
+                    <Summary k="idleShutdownMinutes" style={{ marginTop: '2px' }} />
+                  </div>
+                  <select
+                    className="ld-select"
+                    style={{ width: 'auto', minWidth: '150px' }}
+                    value={String(browserIdleShutdown)}
+                    onChange={(e) => {
+                      const mins = Number(e.target.value) || 0;
+                      persistBrowserSettingsPatch(
+                        { idle_shutdown_minutes: mins },
+                        mins > 0 ? `IDLE SHUTDOWN: ${mins}m ✓` : 'IDLE SHUTDOWN: NEVER ✓'
+                      );
+                    }}
+                  >
+                    <option value="0">Never</option>
+                    <option value="15">After 15 minutes</option>
+                    <option value="30">After 30 minutes</option>
+                    <option value="60">After 60 minutes</option>
+                  </select>
+                </div>
+
+                <div data-setting-card="muteNewTabs" style={{ paddingTop: '8px', borderTop: '1px solid var(--border-hairline)' }}>
+                  <label className="setting-check-row">
+                    <div>
+                      <div>
+                        Mute New Browser Tabs by Default
+                        <Help k="muteNewTabs" />
+                      </div>
+                      <Summary k="muteNewTabs" style={{ marginTop: '2px' }} />
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(browserMuteNewTabs)}
+                      onChange={(e) =>
+                        persistBrowserSettingsPatch(
+                          { mute_new_tabs: e.target.checked },
+                          e.target.checked ? 'NEW TABS MUTED BY DEFAULT ✓' : 'NEW TABS AUDIO ENABLED ✓'
+                        )
+                      }
+                    />
+                  </label>
+                </div>
+
+                <div data-setting-card="autoControlOperatorTabs" style={{ paddingTop: '8px', borderTop: '1px solid var(--border-hairline)' }}>
+                  <label className="setting-check-row">
+                    <div>
+                      <div>
+                        Auto-Enable Control on Your Own Tabs
+                        <Help k="autoControlOperatorTabs" />
+                      </div>
+                      <Summary k="autoControlOperatorTabs" style={{ marginTop: '2px' }} />
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(browserAutoControl)}
+                      onChange={(e) =>
+                        persistBrowserSettingsPatch(
+                          { auto_control_operator_tabs: e.target.checked },
+                          e.target.checked ? 'AUTO-CONTROL ENABLED ✓' : 'WATCH-ONLY DEFAULT ✓'
+                        )
+                      }
+                    />
+                  </label>
                 </div>
               </div>
             </>

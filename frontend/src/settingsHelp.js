@@ -97,6 +97,31 @@ export const SETTINGS_HELP = {
     details:
       'Sets the default save folder used by the Co-Pilot Browser when you download files from websites. Leave blank to use the default AIM-Connect downloads directory.',
   },
+  defaultNewTabUrl: {
+    summary: 'The starting webpage that opens whenever you click + TAB in the built-in browser.',
+    details:
+      'Leave blank or set to about:blank to open a clean empty tab with your cursor ready in the address bar. Or enter a webpage like https://www.google.com to load it automatically.',
+  },
+  muteNewTabs: {
+    summary: 'Start every new browser tab muted so videos or alerts never play audio unexpectedly.',
+    details:
+      'When ON, newly opened tabs start with their speaker icon muted. You can still unmute any tab at any time by clicking its speaker button or right-clicking the tab.',
+  },
+  idleShutdownMinutes: {
+    summary: 'Automatically shut down the built-in browser to save memory after it sits unused.',
+    details:
+      'Frees memory when nobody is viewing the built-in browser and no AI agent is actively using a browser tab. Set to Never if you prefer the browser to stay warm until you click QUIT.',
+  },
+  screencastQuality: {
+    summary: 'Balance image sharpness against bandwidth when viewing the live browser stream.',
+    details:
+      'Data Saver uses less bandwidth on mobile data. Balanced is crisp and responsive for everyday work. HD Sharp streams higher detail for reading small text or inspecting designs.',
+  },
+  autoControlOperatorTabs: {
+    summary: 'Turn interactive clicking and typing on automatically when you open or navigate your own tabs.',
+    details:
+      'When ON, opening a new tab or typing a web address lets you click and type immediately without pressing CONTROL ON first. Agent-owned tabs still open in safe Watch-Only mode.',
+  },
 
   // ---------------------------------------------------------------- TMUX & BOOT (sessions & restart)
   agentDefaults: {

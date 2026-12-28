@@ -688,6 +688,7 @@ def _merge_tabs_with_leases(raw_targets: list[dict]) -> list[dict]:
             _KNOWN_TAB_ORDER.append(tid)
     ordered_pages = [live_by_id[tid] for tid in _KNOWN_TAB_ORDER if tid in live_by_id]
     muted_targets = _read_muted_targets(prune_live_ids=live_ids)
+    pinned_targets = _read_pinned_targets(prune_live_ids=live_ids)
 
     now_ms = int(time.time() * 1000)
     initial_leases = _read_leases()
@@ -736,7 +737,11 @@ def _merge_tabs_with_leases(raw_targets: list[dict]) -> list[dict]:
             }
 
     enriched = []
-    for idx, p in enumerate(ordered_pages):
+    # Keep pinned tabs locked on the left of the browser tab strip (#424)
+    sorted_pages = [p for p in ordered_pages if p.get("id") in pinned_targets] + [
+        p for p in ordered_pages if p.get("id") not in pinned_targets
+    ]
+    for idx, p in enumerate(sorted_pages):
         tid = p.get("id", "")
         lmeta = lease_by_target.get(tid, {})
         enriched.append(
@@ -751,6 +756,7 @@ def _merge_tabs_with_leases(raw_targets: list[dict]) -> list[dict]:
                 "updatedAt": lmeta.get("updatedAt", 0),
                 "waitingForHuman": lmeta.get("waitingForHuman"),
                 "muted": tid in muted_targets,
+                "pinned": tid in pinned_targets,
                 "webSocketDebuggerUrl": p.get("webSocketDebuggerUrl", ""),
             }
         )
@@ -758,6 +764,67 @@ def _merge_tabs_with_leases(raw_targets: list[dict]) -> list[dict]:
 
 
 _TAB_MUTE_SCRIPT_IDS: dict[str, str] = {}
+_LAST_BROWSER_ACTIVITY_TS: float = time.monotonic()
+
+_SCREENCAST_QUALITY_PRESETS = {
+    "saver": {"quality": 45, "everyNthFrame": 2},
+    "balanced": {"quality": 70, "everyNthFrame": 1},
+    "hd": {"quality": 88, "everyNthFrame": 1},
+}
+
+
+def _touch_browser_activity(now: float | None = None) -> None:
+    global _LAST_BROWSER_ACTIVITY_TS
+    _LAST_BROWSER_ACTIVITY_TS = time.monotonic() if now is None else float(now)
+
+
+async def _maybe_reap_idle_browser(tabs: list[dict], now: float | None = None) -> bool:
+    """Stop the idle :9222 daemon when idle_shutdown_minutes > 0 with zero active bridges or agent leases (#424)."""
+    saved = _read_browser_settings()
+    try:
+        idle_mins = int(saved.get("idle_shutdown_minutes") or 0)
+    except (TypeError, ValueError):
+        idle_mins = 0
+    if idle_mins <= 0:
+        return False
+    cur_now = time.monotonic() if now is None else float(now)
+    if _ACTIVE_BROWSER_BRIDGES or any(bool(t.get("lease")) for t in (tabs or [])):
+        _touch_browser_activity(cur_now)
+        return False
+    if (cur_now - _LAST_BROWSER_ACTIVITY_TS) < (idle_mins * 60):
+        return False
+    logger.info("Co-Pilot Browser idle for >= %dm with no active viewer or agent lease; stopping daemon", idle_mins)
+    await _stop_cdp_daemon_process()
+    _touch_browser_activity(cur_now)
+    return True
+
+
+def _pinned_targets_path() -> str:
+    return os.path.join(_get_profile_dir(), "tab_pinned.json")
+
+
+def _read_pinned_targets(prune_live_ids: set[str] | None = None) -> set[str]:
+    raw = _read_json_file(_pinned_targets_path(), [])
+    ids = {str(x).strip() for x in raw if isinstance(x, str) and TARGET_ID_RE.match(x.strip())} if isinstance(raw, list) else set()
+    if prune_live_ids is not None:
+        pruned = ids & prune_live_ids
+        if pruned != ids:
+            _write_pinned_targets(pruned)
+        return pruned
+    return ids
+
+
+def _write_pinned_targets(target_ids: set[str]) -> None:
+    try:
+        _write_json_atomic(_pinned_targets_path(), sorted(target_ids))
+    except Exception:
+        pass
+
+
+def _resolve_screencast_quality_params() -> dict[str, int]:
+    saved = _read_browser_settings()
+    preset = str(saved.get("screencast_quality") or "balanced").strip().lower()
+    return dict(_SCREENCAST_QUALITY_PRESETS.get(preset, _SCREENCAST_QUALITY_PRESETS["balanced"]))
 
 
 def _muted_targets_path() -> str:
@@ -1230,6 +1297,20 @@ async def _collect_browser_status(target_id: str = "", _reconcile: bool = True) 
         version_info = await _cdp_http_json("/json/version", timeout=1.5)
         targets = await _cdp_http_json("/json/list", timeout=1.5)
         tabs = _merge_tabs_with_leases(targets if isinstance(targets, list) else [])
+        if _reconcile and await _maybe_reap_idle_browser(tabs):
+            return {
+                "running": False,
+                "headless": True,
+                "has_display": has_display,
+                "clean_signin": clean_signin,
+                "cdp_port": port,
+                "browser": "",
+                "tabs": [],
+                "favorites": favorites,
+                "hud": hud,
+                "waiting_leases": _extract_waiting_leases_summary(_read_leases()),
+                "idle_reaped": True,
+            }
         ua_sig = f"{version_info.get('User-Agent', '')} {version_info.get('Browser', '')}"
         is_headless = bool(re.search(r"headlesschrome", ua_sig, re.IGNORECASE))
         waiting_leases = [
@@ -1510,7 +1591,8 @@ async def start_browser_daemon(req: BrowserStartRequest | None = None):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    current = await _collect_browser_status()
+    _touch_browser_activity()
+    current = await _collect_browser_status(_reconcile=False)
     if current["running"]:
         if raw_url and initial_url != "about:blank":
             try:
@@ -1543,7 +1625,8 @@ async def toggle_host_browser_window(req: HostWindowRequest | None = None):
             detail="No host GUI display (WSLg / X11 / Wayland) detected on server.",
         )
 
-    current = await _collect_browser_status()
+    _touch_browser_activity()
+    current = await _collect_browser_status(_reconcile=False)
     saved_tabs = list(current.get("tabs") or [])
     fallback_url = "https://accounts.google.com"
     if body.url:
@@ -1603,7 +1686,8 @@ async def start_clean_host_signin(req: CleanSignInRequest | None = None):
     if not binary:
         raise HTTPException(status_code=503, detail="No Chrome/Chromium binary found on host.")
 
-    current = await _collect_browser_status()
+    _touch_browser_activity()
+    current = await _collect_browser_status(_reconcile=False)
     saved_tabs = list(current.get("tabs") or [])
     raw_target_url = (body.url or "").strip() or (saved_tabs[0].get("url") if saved_tabs else "") or "https://accounts.google.com"
     try:
@@ -1763,6 +1847,12 @@ async def open_browser_tab(req: OpenTabRequest):
         raise HTTPException(status_code=503, detail=f"CDP daemon unreachable: {exc}")
 
     tid = created.get("id", "")
+    _touch_browser_activity()
+    if tid and bool(_read_browser_settings().get("mute_new_tabs", False)):
+        try:
+            await _apply_tab_mute_via_cdp(tid, True)
+        except Exception:
+            pass
     if not lease:
         _write_json_atomic(
             os.path.join(_get_state_dir(), "operator_activity.json"),
@@ -1795,6 +1885,7 @@ class ReorderTabsRequest(BaseModel):
 
 class CloseAllTabsRequest(BaseModel):
     keep_leased: bool = False
+    keep_pinned: bool = True
     stop_browser: bool = False
 
 
@@ -1830,7 +1921,8 @@ async def reorder_browser_tabs(req: ReorderTabsRequest):
             clean_ids.append(tid)
 
     # Ensure _KNOWN_TAB_ORDER is hydrated from live targets first if empty
-    current = await _collect_browser_status()
+    _touch_browser_activity()
+    current = await _collect_browser_status(_reconcile=False)
     live_ids = [t["id"] for t in (current.get("tabs") or []) if t.get("id")]
     merged_order = [tid for tid in clean_ids if tid in live_ids or not live_ids]
     for tid in live_ids:
@@ -1846,11 +1938,14 @@ async def reorder_browser_tabs(req: ReorderTabsRequest):
 async def close_all_browser_tabs(req: CloseAllTabsRequest | None = None):
     """Close all open CDP tabs (or all non-leased tabs when keep_leased=True) in one call (#328)."""
     body = req or CloseAllTabsRequest()
-    current = await _collect_browser_status()
+    _touch_browser_activity()
+    current = await _collect_browser_status(_reconcile=False)
     tabs_to_close = [
         t
         for t in (current.get("tabs") or [])
-        if t.get("id") and (not body.keep_leased or not t.get("lease"))
+        if t.get("id")
+        and (not body.keep_leased or not t.get("lease"))
+        and (not body.keep_pinned or not t.get("pinned"))
     ]
     closed_ids: list[str] = []
     now_mono = time.monotonic()
@@ -1874,6 +1969,8 @@ async def close_all_browser_tabs(req: CloseAllTabsRequest | None = None):
         closed_set = set(closed_ids)
         remaining_muted = _read_muted_targets() - closed_set
         _write_muted_targets(remaining_muted)
+        remaining_pinned = _read_pinned_targets() - closed_set
+        _write_pinned_targets(remaining_pinned)
         for tid in closed_set:
             _TAB_MUTE_SCRIPT_IDS.pop(tid, None)
 
@@ -1910,6 +2007,45 @@ async def toggle_browser_tab_mute(target_id: str, req: TabMuteRequest | None = N
         raise HTTPException(status_code=503, detail=f"Failed to toggle tab audio: {exc}")
 
 
+class TabPinRequest(BaseModel):
+    pinned: bool | None = None
+
+
+@router.post("/api/browser/tabs/{target_id}/pin", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def toggle_browser_tab_pin(target_id: str, req: TabPinRequest | None = None):
+    """Pin or unpin a Co-Pilot Browser tab (locked left, protected from close) (#424)."""
+    if not TARGET_ID_RE.match(target_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid target_id")
+    body = req or TabPinRequest()
+    current_pinned = _read_pinned_targets()
+    desired = (not (target_id in current_pinned)) if body.pinned is None else bool(body.pinned)
+    if desired:
+        current_pinned.add(target_id)
+    else:
+        current_pinned.discard(target_id)
+    _write_pinned_targets(current_pinned)
+    _touch_browser_activity()
+    status = await _collect_browser_status()
+    return {"target_id": target_id, "pinned": desired, "tabs": status.get("tabs") or []}
+
+
+@router.post("/api/browser/tabs/{target_id}/reload", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def reload_browser_tab(target_id: str):
+    """Reload a specific Co-Pilot Browser tab via CDP without switching active focus (#424)."""
+    if not TARGET_ID_RE.match(target_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid target_id")
+    _touch_browser_activity()
+    try:
+        resolved_tid, ws_url, _ = await _resolve_target_ws(target_id)
+        async with websockets.connect(ws_url, max_size=4 * 1024 * 1024) as cdp_ws:
+            await _cdp_send_and_recv(cdp_ws, 1, "Page.reload", {"ignoreCache": False})
+        return {"target_id": resolved_tid, "reloaded": True}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Failed to reload tab: {exc}")
+
+
 @router.delete("/api/browser/tabs/{target_id}", dependencies=[Depends(verify_token), Depends(require_admin)])
 async def close_browser_tab(target_id: str):
     """Close a CDP tab by targetId, detaching active screencast bridges first (#240, #249)."""
@@ -1938,6 +2074,10 @@ async def close_browser_tab(target_id: str):
     if target_id in rem_muted:
         rem_muted.discard(target_id)
         _write_muted_targets(rem_muted)
+    rem_pinned = _read_pinned_targets()
+    if target_id in rem_pinned:
+        rem_pinned.discard(target_id)
+        _write_pinned_targets(rem_pinned)
 
     def _remove_closed_lease(curr: dict[str, dict]) -> tuple[dict[str, dict], bool]:
         filtered_map = {k: v for k, v in curr.items() if isinstance(v, dict) and v.get("targetId") != target_id}
@@ -2298,21 +2438,42 @@ async def save_annotated_or_pasted_screenshot(req: SaveShotImageRequest):
 
 
 class BrowserSettingsUpdateRequest(BaseModel):
-    download_dir: str = ""
+    download_dir: str | None = None
+    default_new_tab_url: str | None = None
+    mute_new_tabs: bool | None = None
+    idle_shutdown_minutes: int | None = None
+    screencast_quality: str | None = None
+    auto_control_operator_tabs: bool | None = None
 
 
 def _build_browser_settings_payload() -> dict:
     env_custom = (os.environ.get("AIM_BROWSER_DOWNLOAD_DIR") or "").strip()
-    saved_dir = str(_read_browser_settings().get("download_dir") or "").strip()
+    saved = _read_browser_settings()
+    saved_dir = str(saved.get("download_dir") or "").strip()
     default_dir = os.path.join(HOME_DIR, "Downloads", "aim-browser")
     home_dl_dir = os.path.join(HOME_DIR, "Downloads")
     eff_dir, dl_warn = _resolve_downloads_dir_with_status()
+    raw_quality = str(saved.get("screencast_quality") or "balanced").strip().lower()
+    if raw_quality not in _SCREENCAST_QUALITY_PRESETS:
+        raw_quality = "balanced"
+    try:
+        idle_mins = int(saved.get("idle_shutdown_minutes") or 0)
+    except (TypeError, ValueError):
+        idle_mins = 0
+    if idle_mins < 0:
+        idle_mins = 0
+    default_url = str(saved.get("default_new_tab_url") or "about:blank").strip() or "about:blank"
     payload: dict[str, Any] = {
         "download_dir": saved_dir or default_dir,
         "effective_download_dir": eff_dir,
         "default_download_dir": default_dir,
         "home_downloads_dir": home_dl_dir,
         "env_override": bool(env_custom),
+        "default_new_tab_url": default_url,
+        "mute_new_tabs": bool(saved.get("mute_new_tabs", False)),
+        "idle_shutdown_minutes": idle_mins,
+        "screencast_quality": raw_quality,
+        "auto_control_operator_tabs": saved.get("auto_control_operator_tabs", True) is not False,
     }
     if dl_warn:
         payload["warning"] = dl_warn
@@ -2321,32 +2482,65 @@ def _build_browser_settings_payload() -> dict:
 
 @router.get("/api/browser/settings", dependencies=[Depends(verify_token), Depends(require_admin)])
 async def get_browser_settings():
-    """Return configured Co-Pilot browser download folder settings (#399)."""
+    """Return configured Co-Pilot browser settings (#399, #424)."""
     return _build_browser_settings_payload()
 
 
 @router.put("/api/browser/settings", dependencies=[Depends(verify_token), Depends(require_admin)])
 async def update_browser_settings(req: BrowserSettingsUpdateRequest):
-    """Persist custom Co-Pilot browser download folder and apply live to open CDP tabs (#399)."""
-    raw = (req.download_dir or "").strip()
-    if not raw:
-        clean_dir = ""
-    else:
-        try:
-            clean_dir = _validate_download_dir_candidate(raw)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
+    """Persist Co-Pilot browser settings and apply live to open CDP tabs (#399, #424)."""
     cur = _read_browser_settings()
-    if clean_dir:
-        cur["download_dir"] = clean_dir
-    else:
-        cur.pop("download_dir", None)
+    downloads_changed = False
+    screencast_changed = False
+
+    if req.download_dir is not None:
+        raw = req.download_dir.strip()
+        if not raw:
+            cur.pop("download_dir", None)
+        else:
+            try:
+                cur["download_dir"] = _validate_download_dir_candidate(raw)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        downloads_changed = True
+
+    if req.default_new_tab_url is not None:
+        raw_url = req.default_new_tab_url.strip()
+        if not raw_url:
+            cur["default_new_tab_url"] = "about:blank"
+        else:
+            try:
+                cur["default_new_tab_url"] = _normalize_nav_url(raw_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+
+    if req.mute_new_tabs is not None:
+        cur["mute_new_tabs"] = bool(req.mute_new_tabs)
+
+    if req.idle_shutdown_minutes is not None:
+        mins = int(req.idle_shutdown_minutes)
+        if mins != 0 and (mins < 5 or mins > 240):
+            raise HTTPException(status_code=400, detail="idle_shutdown_minutes must be 0 (Never) or between 5 and 240.")
+        cur["idle_shutdown_minutes"] = mins
+
+    if req.screencast_quality is not None:
+        q = req.screencast_quality.strip().lower()
+        if q not in _SCREENCAST_QUALITY_PRESETS:
+            raise HTTPException(status_code=400, detail="screencast_quality must be 'saver', 'balanced', or 'hd'.")
+        cur["screencast_quality"] = q
+        screencast_changed = True
+
+    if req.auto_control_operator_tabs is not None:
+        cur["auto_control_operator_tabs"] = bool(req.auto_control_operator_tabs)
+
     _write_browser_settings(cur)
 
     for bridge in list(_ACTIVE_BROWSER_BRIDGES):
         try:
-            await bridge._configure_downloads()
+            if downloads_changed:
+                await bridge._configure_downloads()
+            if screencast_changed:
+                await bridge._apply_metrics_and_screencast(bridge.viewport_width, bridge.viewport_height)
         except Exception:
             pass
 
@@ -2735,14 +2929,15 @@ class _CdpPageBridge:
                 "mobile": False,
             },
         )
+        sc_params = _resolve_screencast_quality_params()
         await self.send_cmd(
             "Page.startScreencast",
             {
                 "format": "jpeg",
-                "quality": 70,
+                "quality": sc_params["quality"],
                 "maxWidth": self.viewport_width,
                 "maxHeight": self.viewport_height,
-                "everyNthFrame": 1,
+                "everyNthFrame": sc_params["everyNthFrame"],
             },
         )
         if self._initial_frame_task and not self._initial_frame_task.done():
@@ -3077,6 +3272,7 @@ async def browser_viewport_ws(websocket: WebSocket):
             await websocket.close(code=1008)
             return
         _main.reset_auth_failures(client_ip)
+        _touch_browser_activity()
 
         requested_target = (auth_msg.get("target_id") or "").strip()
         vp_width = _clamp_viewport_dim(auth_msg.get("width"), 1280)

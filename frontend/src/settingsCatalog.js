@@ -29,6 +29,11 @@ export const SETTINGS_SEARCH_INDEX = [
   { id: 'autoScroll', section: 'workspace', title: 'Jump to Newest Reply Automatically', keywords: ['scroll', 'auto-scroll', 'bottom', 'follow'] },
   { id: 'recentSessions', section: 'workspace', title: 'Recent Sessions Limit', keywords: ['recent', 'history', 'sidebar', 'limit'] },
   { id: 'downloadFolder', section: 'workspace', title: 'Co-Pilot Browser Download Folder', keywords: ['download', 'folder', 'directory', 'browser', 'co-pilot', 'chrome'] },
+  { id: 'defaultNewTabUrl', section: 'workspace', title: 'Co-Pilot Browser Homepage / New Tab URL', keywords: ['browser', 'homepage', 'new tab', 'url', 'start page', 'google', 'about:blank'] },
+  { id: 'muteNewTabs', section: 'workspace', title: 'Mute New Browser Tabs by Default', keywords: ['browser', 'mute', 'audio', 'speaker', 'sound', 'tab', 'quiet'] },
+  { id: 'idleShutdownMinutes', section: 'workspace', title: 'Browser Auto-Shutdown When Idle', keywords: ['browser', 'idle', 'shutdown', 'memory', 'ram', 'sleep', 'quit'] },
+  { id: 'screencastQuality', section: 'workspace', title: 'Browser Stream Quality (Saver / Balanced / HD)', keywords: ['browser', 'quality', 'hd', 'saver', 'bandwidth', 'stream', 'sharp'] },
+  { id: 'autoControlOperatorTabs', section: 'workspace', title: 'Auto-Enable Control on Your Own Browser Tabs', keywords: ['browser', 'control', 'watch only', 'interactive', 'click', 'type'] },
   // Tmux & Boot
   { id: 'agentDefaults', section: 'tmux', title: 'Default AI Agent, Resume & Permissions', keywords: ['agent', 'agy', 'claude', 'codex', 'opencode', 'grok', 'gemini', 'resume', 'permissions', 'sync'] },
   { id: 'autoRestoreOnBoot', section: 'tmux', title: 'Auto-Restore After Restart (Safe Mode)', keywords: ['boot', 'restart', 'restore', 'safe mode', 'reboot'] },

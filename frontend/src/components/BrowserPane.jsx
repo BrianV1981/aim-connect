@@ -24,6 +24,7 @@ import {
 } from '../browserFrameUtils';
 import { computeBrowserWsReconnectDelay } from '../asyncSessionGuards';
 import {
+  clampFloatingMenuPosition,
   downloadWorkspacePath,
   extractLocalPathFromBrowserUrl,
   handleTabAuxClose,
@@ -33,8 +34,13 @@ import {
   revealFileOnHostPc,
 } from '../fileContextUtils';
 import {
+  getOtherClosableTabIds,
+  getOtherMutableTabIds,
+  getRightClosableTabIds,
+  resolveNewTabUrl,
   resolveTabSpeakerUi,
   toggleTabMutedInList,
+  toggleTabPinnedInList,
 } from '../browserTabAudioUtils';
 import Icon from './Icons';
 
@@ -102,6 +108,7 @@ export default function BrowserPane({
   const [showErrorsPopover, setShowErrorsPopover] = useState(false);
   const [recentlyClosedTabs, setRecentlyClosedTabs] = useState([]);
   const [contextMenu, setContextMenu] = useState(null);
+  const [tabContextMenu, setTabContextMenu] = useState(null);
   const lastHandledRequestedUrlSeqRef = useRef(0);
   const recentlyClosedRef = useRef([]);
 
@@ -423,6 +430,7 @@ export default function BrowserPane({
       setFailedRequests([]);
       setShowErrorsPopover(false);
       setContextMenu(null);
+      setTabContextMenu(null);
       setActiveTargetId(tab.id);
       activeTargetRef.current = tab.id;
       setAddressInput(tab.url || '');
@@ -570,10 +578,11 @@ export default function BrowserPane({
     setStartingDaemon(true);
     setStatusMsg('Starting headless loopback Chromium CDP...');
     try {
+      const startUrl = addressInput || resolveNewTabUrl(browserSettings, '') || 'https://example.com';
       const res = await fetch('/api/browser/start', {
         method: 'POST',
         headers: authHeaders(),
-        body: JSON.stringify({ mode: 'auto', url: addressInput || 'https://example.com' }),
+        body: JSON.stringify({ mode: 'auto', url: startUrl === 'about:blank' ? 'https://example.com' : startUrl }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -593,9 +602,9 @@ export default function BrowserPane({
     }
   };
 
-  const handleNewTab = async (initialUrl = 'about:blank') => {
+  const handleNewTab = async (initialUrl = '') => {
     try {
-      const targetUrl = initialUrl || 'about:blank';
+      const targetUrl = resolveNewTabUrl(browserSettings, initialUrl);
       const res = await fetch('/api/browser/tabs', {
         method: 'POST',
         headers: authHeaders(),
@@ -604,7 +613,9 @@ export default function BrowserPane({
       if (!res.ok) return;
       const data = await res.json();
       if (data.tabs) setTabs(data.tabs.filter((t) => !closingIdsRef.current.has(t.id)));
-      setControlMode(true);
+      if (browserSettings?.auto_control_operator_tabs !== false) {
+        setControlMode(true);
+      }
       if (data.tab?.id) {
         const createdUrl = data.tab.url || targetUrl;
         handleSelectTab({ id: data.tab.id, url: createdUrl });
@@ -650,7 +661,7 @@ export default function BrowserPane({
   }, []);
 
   const handleToggleTabMute = async (e, tab) => {
-    e.stopPropagation();
+    e?.stopPropagation?.();
     if (!tab?.id) return;
     const nextMuted = !Boolean(tab.muted);
     setTabs((prev) => toggleTabMutedInList(prev, tab.id, nextMuted));
@@ -671,9 +682,130 @@ export default function BrowserPane({
     }
   };
 
+  const handleMuteOtherTabs = async (tab) => {
+    if (!tab?.id) return;
+    const otherIds = getOtherMutableTabIds(tabs, tab.id);
+    if (otherIds.length === 0) return;
+    setTabs((prev) => prev.map((t) => (otherIds.includes(t.id) ? { ...t, muted: true } : t)));
+    await Promise.all(
+      otherIds.map((tid) =>
+        fetch(`/api/browser/tabs/${encodeURIComponent(tid)}/mute`, {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ muted: true }),
+        }).catch(() => {})
+      )
+    );
+    setStatusMsg(`Muted ${otherIds.length} other tab(s).`);
+    setTimeout(() => setStatusMsg(''), 2000);
+  };
+
+  const handleToggleTabPin = async (tab) => {
+    if (!tab?.id) return;
+    const nextPinned = !Boolean(tab.pinned);
+    setTabs((prev) => toggleTabPinnedInList(prev, tab.id, nextPinned));
+    try {
+      const res = await fetch(`/api/browser/tabs/${encodeURIComponent(tab.id)}/pin`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ pinned: nextPinned }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.tabs)) {
+          setTabs(data.tabs.filter((t) => !closingIdsRef.current.has(t.id)));
+        }
+      } else {
+        setTabs((prev) => toggleTabPinnedInList(prev, tab.id, !nextPinned));
+      }
+    } catch {
+      setTabs((prev) => toggleTabPinnedInList(prev, tab.id, !nextPinned));
+    }
+  };
+
+  const handleReloadTab = async (tab) => {
+    if (!tab?.id) return;
+    try {
+      const res = await fetch(`/api/browser/tabs/${encodeURIComponent(tab.id)}/reload`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      if (res.ok) {
+        setStatusMsg(`Reloading ${tab.title || 'tab'}...`);
+        setTimeout(() => setStatusMsg(''), 1800);
+      }
+    } catch {}
+  };
+
+  const handleDuplicateTab = async (tab) => {
+    if (!tab) return;
+    await handleNewTab(tab.url || 'about:blank');
+  };
+
+  const handleCopyTabUrl = (tab) => {
+    const url = String(tab?.url || '').trim();
+    if (!url) return;
+    navigator.clipboard?.writeText?.(url).catch(() => {});
+    setStatusMsg('Copied tab URL to clipboard.');
+    setTimeout(() => setStatusMsg(''), 1800);
+  };
+
+  const handleBookmarkTab = async (tab) => {
+    const url = String(tab?.url || '').trim();
+    if (!url || url === 'about:blank') return;
+    try {
+      const res = await fetch('/api/browser/favorites', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ url, title: tab.title || '', folderId: '' }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.favorites)) setFavorites(data.favorites);
+        setStatusMsg(`Bookmarked ${tab.title || url}`);
+        setTimeout(() => setStatusMsg(''), 2000);
+      }
+    } catch {}
+  };
+
+  const handleCloseMultipleTabs = async (tabIds = []) => {
+    const ids = (tabIds || []).filter((id) => {
+      const found = tabs.find((t) => t.id === id);
+      return found && !found.pinned;
+    });
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    tabs.filter((t) => idSet.has(t.id)).forEach((t) => recordClosedTab(t));
+    ids.forEach((id) => closingIdsRef.current.add(id));
+    const remaining = tabs.filter((t) => !idSet.has(t.id));
+    setTabs(remaining);
+    if (idSet.has(activeTargetId)) {
+      if (remaining.length > 0) {
+        handleSelectTab(remaining[0]);
+      } else {
+        detachActiveViewportStream();
+        setAddressInput('');
+      }
+    }
+    try {
+      for (const tid of ids) {
+        await fetch(`/api/browser/tabs/${encodeURIComponent(tid)}`, {
+          method: 'DELETE',
+          headers: authHeaders(),
+        }).catch(() => {});
+      }
+      await refreshStatus();
+    } finally {
+      setTimeout(() => {
+        ids.forEach((id) => closingIdsRef.current.delete(id));
+      }, 4000);
+    }
+  };
+
   const handleCloseTab = async (e, tabId) => {
-    e.stopPropagation();
+    e?.stopPropagation?.();
     const closingObj = tabs.find((t) => t.id === tabId);
+    if (closingObj?.pinned) return;
     if (closingObj) recordClosedTab(closingObj);
     closingIdsRef.current.add(tabId);
     const closedIdx = tabs.findIndex((t) => t.id === tabId);
@@ -714,17 +846,30 @@ export default function BrowserPane({
 
   const handleCloseAllTabs = async () => {
     if (tabs.length === 0) return;
-    tabs.forEach((t) => recordClosedTab(t));
-    const prevIds = tabs.map((t) => t.id);
+    const closable = tabs.filter((t) => !t.pinned);
+    if (closable.length === 0) {
+      setStatusMsg('All open tabs are pinned — unpin a tab to close it.');
+      setTimeout(() => setStatusMsg(''), 2200);
+      return;
+    }
+    closable.forEach((t) => recordClosedTab(t));
+    const prevIds = closable.map((t) => t.id);
     prevIds.forEach((id) => closingIdsRef.current.add(id));
-    setTabs([]);
-    detachActiveViewportStream();
-    setAddressInput('');
+    const keptPinned = tabs.filter((t) => t.pinned);
+    setTabs(keptPinned);
+    if (keptPinned.length > 0) {
+      if (!keptPinned.some((t) => t.id === activeTargetId)) {
+        handleSelectTab(keptPinned[0]);
+      }
+    } else {
+      detachActiveViewportStream();
+      setAddressInput('');
+    }
     try {
       const res = await fetch('/api/browser/tabs/close-all', {
         method: 'POST',
         headers: authHeaders(),
-        body: JSON.stringify({ keep_leased: false }),
+        body: JSON.stringify({ keep_leased: false, keep_pinned: true }),
       });
       if (res.ok) {
         const data = await res.json();
@@ -933,7 +1078,7 @@ export default function BrowserPane({
       return;
     }
     const curTab = tabs.find((t) => t.id === activeTargetRef.current) || null;
-    if (shouldAutoEnableOperatorControl(curTab)) {
+    if (browserSettings?.auto_control_operator_tabs !== false && shouldAutoEnableOperatorControl(curTab)) {
       setControlMode(true);
     }
     sendWs({ type: 'navigate', url: addressInput.trim() });
@@ -995,10 +1140,12 @@ export default function BrowserPane({
   }, [isOpen, controlMode, daemonRunning, submitCanvasPasteText]);
 
   useEffect(() => {
-    if (!contextMenu || typeof window === 'undefined') return undefined;
+    if (!contextMenu && !tabContextMenu) return undefined;
+    if (typeof window === 'undefined') return undefined;
     const handleDismiss = (e) => {
       if (e.type === 'keydown' && e.key !== 'Escape') return;
       setContextMenu(null);
+      setTabContextMenu(null);
     };
     window.addEventListener('keydown', handleDismiss);
     window.addEventListener('mousedown', handleDismiss);
@@ -1006,7 +1153,7 @@ export default function BrowserPane({
       window.removeEventListener('keydown', handleDismiss);
       window.removeEventListener('mousedown', handleDismiss);
     };
-  }, [contextMenu]);
+  }, [contextMenu, tabContextMenu]);
 
   const handlePointerMouse = (eventType, e) => {
     if (!daemonRunning) return;
@@ -2564,16 +2711,32 @@ export default function BrowserPane({
                 setDraggingTabId('');
                 setDragOverTabId('');
               }}
-              className={`cp-tab ${isSelected ? 'active' : ''} ${tabAgent ? 'agent-tab' : ''} ${
+              className={`cp-tab ${isSelected ? 'active' : ''} ${t.pinned ? 'is-pinned' : ''} ${tabAgent ? 'agent-tab' : ''} ${
                 isWaitingHuman ? 'waiting-human-tab' : ''
               } ${draggingTabId === t.id ? 'is-dragging' : ''} ${
                 dragOverTabId === t.id && draggingTabId !== t.id ? 'is-drag-over' : ''
               }`}
               style={chipStyle}
               onMouseDown={preventMiddleClickAutoscroll}
-              onAuxClick={(e) => handleTabAuxClose(e, (ev) => handleCloseTab(ev, t.id))}
+              onAuxClick={(e) => {
+                if (!t.pinned) handleTabAuxClose(e, (ev) => handleCloseTab(ev, t.id));
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const pos = clampFloatingMenuPosition(
+                  e.clientX,
+                  e.clientY,
+                  typeof window !== 'undefined' ? window.innerWidth : 1280,
+                  typeof window !== 'undefined' ? window.innerHeight : 800,
+                  232,
+                  340
+                );
+                setContextMenu(null);
+                setTabContextMenu({ tabId: t.id, left: pos.left, top: pos.top });
+              }}
               onClick={() => handleSelectTab(t)}
-              title={`${t.title || ''}\n${t.url || ''}\n(Drag to reorder tabs)${
+              title={`${t.title || ''}\n${t.url || ''}\n${t.pinned ? '(Pinned — right-click to unpin)' : '(Drag to reorder · Right-click for options)'}${
                 isWaitingHuman ? `\n✋ WAITING FOR HUMAN: ${t.waitingForHuman.reason}` : ''
               }${
                 tabAgent
@@ -2583,6 +2746,11 @@ export default function BrowserPane({
                   : ''
               }`}
             >
+              {t.pinned && (
+                <span className="cp-tab-pin-mark" title="Pinned tab (protected from closing)">
+                  <Icon name="pin" size={10} />
+                </span>
+              )}
               {isWaitingHuman ? (
                 <span title="Waiting for Operator sign-in / 2FA">✋</span>
               ) : tabAgent ? (
@@ -2617,20 +2785,22 @@ export default function BrowserPane({
                   </button>
                 );
               })()}
-              <button
-                type="button"
-                className="cp-tab-close"
-                draggable={false}
-                onMouseDown={(e) => {
-                  preventMiddleClickAutoscroll(e);
-                  e.stopPropagation();
-                }}
-                onClick={(e) => handleCloseTab(e, t.id)}
-                aria-label={`Close ${tabLabel}`}
-                title="Close browser tab"
-              >
-                <Icon name="close" size={13} />
-              </button>
+              {!t.pinned && (
+                <button
+                  type="button"
+                  className="cp-tab-close"
+                  draggable={false}
+                  onMouseDown={(e) => {
+                    preventMiddleClickAutoscroll(e);
+                    e.stopPropagation();
+                  }}
+                  onClick={(e) => handleCloseTab(e, t.id)}
+                  aria-label={`Close ${tabLabel}`}
+                  title="Close browser tab"
+                >
+                  <Icon name="close" size={13} />
+                </button>
+              )}
             </div>
           );
         })}
@@ -2638,9 +2808,9 @@ export default function BrowserPane({
           type="button"
           className="fav-chip"
           style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-          onClick={() => handleNewTab('about:blank')}
+          onClick={() => handleNewTab('')}
           disabled={!daemonRunning}
-          title="Open new isolated browser tab"
+          title={`Open new browser tab (${resolveNewTabUrl(browserSettings, '')})`}
         >
           <Icon name="plus" size={11} />
           <span>TAB</span>
@@ -2671,6 +2841,184 @@ export default function BrowserPane({
           </button>
         )}
       </div>
+
+      {tabContextMenu && (() => {
+        const menuTab = tabs.find((t) => t.id === tabContextMenu.tabId);
+        if (!menuTab) return null;
+        const otherMutable = getOtherMutableTabIds(tabs, menuTab.id);
+        const otherClosable = getOtherClosableTabIds(tabs, menuTab.id);
+        const rightClosable = getRightClosableTabIds(tabs, menuTab.id);
+        const canBookmark = Boolean(menuTab.url && menuTab.url !== 'about:blank');
+        return (
+          <div
+            role="menu"
+            aria-label="Browser tab options"
+            className="cp-tab-context-menu"
+            style={{
+              position: 'fixed',
+              left: `${tabContextMenu.left}px`,
+              top: `${tabContextMenu.top}px`,
+              zIndex: 1300,
+              minWidth: '220px',
+              background: 'var(--bg-elevated, #0b1220)',
+              border: '1px solid var(--border-accent, rgba(0, 255, 163, 0.35))',
+              borderRadius: '10px',
+              padding: '5px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '2px',
+              boxShadow: '0 16px 40px rgba(0, 0, 0, 0.65)',
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="pop-item"
+              style={{ height: '30px', padding: '0 9px', justifyContent: 'flex-start', gap: '8px' }}
+              onClick={() => {
+                setTabContextMenu(null);
+                handleToggleTabMute(null, menuTab);
+              }}
+            >
+              <Icon name={menuTab.muted ? 'volume' : 'volumeOff'} size={13} />
+              <span>{menuTab.muted ? 'Unmute Tab' : 'Mute Tab'}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="pop-item"
+              disabled={otherMutable.length === 0}
+              style={{ height: '30px', padding: '0 9px', justifyContent: 'flex-start', gap: '8px', opacity: otherMutable.length === 0 ? 0.45 : 1 }}
+              onClick={() => {
+                setTabContextMenu(null);
+                handleMuteOtherTabs(menuTab);
+              }}
+            >
+              <Icon name="volumeOff" size={13} />
+              <span>Mute All Other Tabs</span>
+            </button>
+
+            <div style={{ height: '1px', background: 'var(--border-hairline)', margin: '2px 4px' }} />
+
+            <button
+              type="button"
+              role="menuitem"
+              className="pop-item"
+              style={{ height: '30px', padding: '0 9px', justifyContent: 'flex-start', gap: '8px' }}
+              onClick={() => {
+                setTabContextMenu(null);
+                handleToggleTabPin(menuTab);
+              }}
+            >
+              <Icon name="pin" size={13} />
+              <span>{menuTab.pinned ? 'Unpin Tab' : 'Pin Tab'}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="pop-item"
+              style={{ height: '30px', padding: '0 9px', justifyContent: 'flex-start', gap: '8px' }}
+              onClick={() => {
+                setTabContextMenu(null);
+                handleReloadTab(menuTab);
+              }}
+            >
+              <Icon name="refresh" size={13} />
+              <span>Reload Tab</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="pop-item"
+              style={{ height: '30px', padding: '0 9px', justifyContent: 'flex-start', gap: '8px' }}
+              onClick={() => {
+                setTabContextMenu(null);
+                handleDuplicateTab(menuTab);
+              }}
+            >
+              <Icon name="copyText" size={13} />
+              <span>Duplicate Tab</span>
+            </button>
+
+            <div style={{ height: '1px', background: 'var(--border-hairline)', margin: '2px 4px' }} />
+
+            <button
+              type="button"
+              role="menuitem"
+              className="pop-item"
+              style={{ height: '30px', padding: '0 9px', justifyContent: 'flex-start', gap: '8px' }}
+              onClick={() => {
+                setTabContextMenu(null);
+                handleCopyTabUrl(menuTab);
+              }}
+            >
+              <Icon name="link" size={13} />
+              <span>Copy Tab URL</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="pop-item"
+              disabled={!canBookmark}
+              style={{ height: '30px', padding: '0 9px', justifyContent: 'flex-start', gap: '8px', opacity: canBookmark ? 1 : 0.45 }}
+              onClick={() => {
+                setTabContextMenu(null);
+                handleBookmarkTab(menuTab);
+              }}
+            >
+              <Icon name="star" size={13} />
+              <span>Bookmark Tab</span>
+            </button>
+
+            <div style={{ height: '1px', background: 'var(--border-hairline)', margin: '2px 4px' }} />
+
+            <button
+              type="button"
+              role="menuitem"
+              className="pop-item"
+              disabled={Boolean(menuTab.pinned)}
+              style={{ height: '30px', padding: '0 9px', justifyContent: 'flex-start', gap: '8px', opacity: menuTab.pinned ? 0.45 : 1 }}
+              onClick={() => {
+                setTabContextMenu(null);
+                handleCloseTab(null, menuTab.id);
+              }}
+            >
+              <Icon name="close" size={13} />
+              <span>{menuTab.pinned ? 'Close Tab (Unpin First)' : 'Close Tab'}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="pop-item"
+              disabled={otherClosable.length === 0}
+              style={{ height: '30px', padding: '0 9px', justifyContent: 'flex-start', gap: '8px', opacity: otherClosable.length === 0 ? 0.45 : 1 }}
+              onClick={() => {
+                setTabContextMenu(null);
+                handleCloseMultipleTabs(otherClosable);
+              }}
+            >
+              <Icon name="close" size={13} />
+              <span>Close Other Tabs</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="pop-item"
+              disabled={rightClosable.length === 0}
+              style={{ height: '30px', padding: '0 9px', justifyContent: 'flex-start', gap: '8px', opacity: rightClosable.length === 0 ? 0.45 : 1 }}
+              onClick={() => {
+                setTabContextMenu(null);
+                handleCloseMultipleTabs(rightClosable);
+              }}
+            >
+              <Icon name="close" size={13} />
+              <span>Close Tabs to the Right</span>
+            </button>
+          </div>
+        );
+      })()}
 
       {/* 1-Click Human Login / 2FA Takeover & Resume Banner (#275, aim-browser#15) */}
       {(() => {

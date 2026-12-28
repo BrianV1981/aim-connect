@@ -812,6 +812,53 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
     target.muted = nextMuted;
     return { status: 200, body: { target_id: tid, muted: nextMuted, applied: true, media_count: 0 } };
   }
+  if (path.startsWith('/api/browser/tabs/') && path.endsWith('/pin') && m === 'POST') {
+    const tid = decodeURIComponent(path.split('/')[4] || '');
+    const target = state.browser.tabs.find((t) => t.id === tid);
+    if (!target) return { status: 404, body: { detail: 'Tab not found' } };
+    const nextPinned = bodyObj?.pinned === undefined || bodyObj?.pinned === null ? !Boolean(target.pinned) : Boolean(bodyObj.pinned);
+    target.pinned = nextPinned;
+    state.browser.tabs = [
+      ...state.browser.tabs.filter((t) => t.pinned),
+      ...state.browser.tabs.filter((t) => !t.pinned),
+    ];
+    return { status: 200, body: { target_id: tid, pinned: nextPinned, tabs: state.browser.tabs } };
+  }
+  if (path.startsWith('/api/browser/tabs/') && path.endsWith('/reload') && m === 'POST') {
+    const tid = decodeURIComponent(path.split('/')[4] || '');
+    return { status: 200, body: { target_id: tid, reloaded: true } };
+  }
+  if (path === '/api/browser/tabs/close-all' && m === 'POST') {
+    const keepPinned = bodyObj?.keep_pinned !== false;
+    state.browser.tabs = keepPinned ? state.browser.tabs.filter((t) => t.pinned) : [];
+    return { status: 200, body: { running: state.browser.running, tabs: state.browser.tabs } };
+  }
+  if (path === '/api/browser/settings') {
+    if (!state.browser.settings) {
+      state.browser.settings = {
+        download_dir: '',
+        default_download_dir: '~/Downloads/aim-browser',
+        effective_download_dir: '~/Downloads/aim-browser',
+        default_new_tab_url: 'about:blank',
+        mute_new_tabs: false,
+        idle_shutdown_minutes: 0,
+        screencast_quality: 'balanced',
+        auto_control_operator_tabs: true,
+      };
+    }
+    if (m === 'PUT' && bodyObj) {
+      if (bodyObj.download_dir !== undefined) {
+        state.browser.settings.download_dir = String(bodyObj.download_dir || '');
+        state.browser.settings.effective_download_dir = state.browser.settings.download_dir || state.browser.settings.default_download_dir;
+      }
+      if (bodyObj.default_new_tab_url !== undefined) state.browser.settings.default_new_tab_url = String(bodyObj.default_new_tab_url || 'about:blank');
+      if (bodyObj.mute_new_tabs !== undefined) state.browser.settings.mute_new_tabs = Boolean(bodyObj.mute_new_tabs);
+      if (bodyObj.idle_shutdown_minutes !== undefined) state.browser.settings.idle_shutdown_minutes = Number(bodyObj.idle_shutdown_minutes) || 0;
+      if (bodyObj.screencast_quality !== undefined) state.browser.settings.screencast_quality = String(bodyObj.screencast_quality || 'balanced');
+      if (bodyObj.auto_control_operator_tabs !== undefined) state.browser.settings.auto_control_operator_tabs = Boolean(bodyObj.auto_control_operator_tabs);
+    }
+    return { status: 200, body: state.browser.settings };
+  }
   if (path.startsWith('/api/browser/tabs/') && m === 'DELETE') {
     const tid = decodeURIComponent(path.split('/')[4] || '');
     state.browser.tabs = state.browser.tabs.filter((t) => t.id !== tid);
