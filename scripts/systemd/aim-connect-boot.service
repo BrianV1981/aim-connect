@@ -7,6 +7,7 @@ Wants=network-online.target aim-connect.service
 Type=oneshot
 RemainAfterExit=yes
 KillMode=process
+OOMPolicy=continue
 WorkingDirectory=__REPO_ROOT__
 ExecStart=/bin/bash __REPO_ROOT__/scripts/boot-restore.sh
 

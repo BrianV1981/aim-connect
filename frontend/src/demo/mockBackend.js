@@ -475,6 +475,9 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
   if (path === '/api/health') {
     return { status: 200, body: { status: 'ok', service: 'aim-connect', hosted_modules_enabled: false } };
   }
+  if (path === '/api/diagnostics/client-error' && m === 'POST') {
+    return { status: 200, body: { ok: true, event_id: 'demo-crash' } };
+  }
   if (path === '/api/node-info') {
     if (m === 'PUT' && bodyObj) {
       state.nodeInfo = { ...state.nodeInfo, ...bodyObj };

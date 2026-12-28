@@ -1007,7 +1007,7 @@ def wrap_tmux_command_for_isolated_cgroup(
     use_systemd_scope: bool | None = None,
     systemd_run_bin: str | None = ...,  # type: ignore[assignment]
 ) -> list[str]:
-    """Wrap a tmux bootstrap command in `systemd-run --user --scope` so the global tmux daemon never inherits aim-connect.service's cgroup (#362)."""
+    """Wrap a tmux bootstrap command in `systemd-run --user --scope` with OOMPolicy=continue so tmux lives outside aim-connect.service and survives child OOM kills (#362, #425)."""
     if not tmux_argv:
         return []
     should_wrap = _should_isolate_tmux_server_cgroup() if use_systemd_scope is None else bool(use_systemd_scope)
@@ -1016,7 +1016,7 @@ def wrap_tmux_command_for_isolated_cgroup(
     resolved_bin = shutil.which("systemd-run") if systemd_run_bin is ... else systemd_run_bin
     if not resolved_bin:
         return list(tmux_argv)
-    return [resolved_bin, "--user", "--scope", "--quiet", "--collect", "--", *tmux_argv]
+    return [resolved_bin, "--user", "--scope", "--quiet", "--collect", "-p", "OOMPolicy=continue", "--", *tmux_argv]
 
 
 DEFAULT_RESTORE_TIMEOUT_S = 45

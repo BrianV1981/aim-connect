@@ -94,7 +94,7 @@ if archive.is_file():
         fi
 
         if is_supervised_systemd_installed && [ "${AIM_SKIP_SYSTEMCTL:-0}" != "1" ] && command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-            systemd-run --user --scope --quiet --collect -- tmux new-session -d -s aim_restore_tmp || tmux new-session -d -s aim_restore_tmp
+            systemd-run --user --scope --quiet --collect -p OOMPolicy=continue -- tmux new-session -d -s aim_restore_tmp || tmux new-session -d -s aim_restore_tmp
         else
             tmux new-session -d -s aim_restore_tmp
         fi

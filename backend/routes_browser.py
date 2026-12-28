@@ -1141,6 +1141,44 @@ async def _stop_cdp_daemon_process() -> bool:
     return True
 
 
+def _should_isolate_browser_cgroup() -> bool:
+    """Return True when launching Co-Pilot Chrome under supervised systemd so Chrome OOM kills stay isolated from tmux and aim-connect.service (#425)."""
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("AIM_CONNECT_TEST") == "1":
+        return os.environ.get("AIM_TEST_FORCE_SYSTEMD_RUN") == "1"
+    if not shutil.which("systemd-run"):
+        return False
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME_DIR, ".config")
+    if not os.path.isfile(os.path.join(xdg_cfg, "systemd", "user", "aim-connect.service")):
+        return False
+    try:
+        sd_probe = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            capture_output=True,
+            timeout=2,
+        )
+        return sd_probe.returncode == 0
+    except Exception:
+        return False
+
+
+def wrap_browser_command_for_isolated_cgroup(
+    browser_argv: list[str],
+    *,
+    use_systemd_scope: bool | None = None,
+    systemd_run_bin: str | None = ...,  # type: ignore[assignment]
+) -> list[str]:
+    """Wrap Chrome/Chromium launch in its own transient systemd scope with OOMPolicy=continue (#425)."""
+    if not browser_argv:
+        return []
+    should_wrap = _should_isolate_browser_cgroup() if use_systemd_scope is None else bool(use_systemd_scope)
+    if not should_wrap:
+        return list(browser_argv)
+    resolved_bin = shutil.which("systemd-run") if systemd_run_bin is ... else systemd_run_bin
+    if not resolved_bin:
+        return list(browser_argv)
+    return [resolved_bin, "--user", "--scope", "--quiet", "--collect", "-p", "OOMPolicy=continue", "--", *browser_argv]
+
+
 async def _spawn_cdp_process(
     initial_url: str = "about:blank",
     use_headless: bool = True,
@@ -1178,8 +1216,9 @@ async def _spawn_cdp_process(
         args.append("--start-minimized")
     args.append(initial_url)
 
+    launch_argv = wrap_browser_command_for_isolated_cgroup(args)
     proc = subprocess.Popen(
-        args,
+        launch_argv,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -1709,8 +1748,9 @@ async def start_clean_host_signin(req: CleanSignInRequest | None = None):
         "--window-size=1280,860",
         clean_url,
     ]
+    launch_argv = wrap_browser_command_for_isolated_cgroup(args)
     proc = subprocess.Popen(
-        args,
+        launch_argv,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,

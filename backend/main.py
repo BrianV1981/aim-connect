@@ -51,12 +51,17 @@ import re
 import hmac
 from e2ee import encrypt_bytes, decrypt_message
 
+import diagnostics as _aim_diagnostics
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("aim-connect")
+_aim_diagnostics.configure_logging(default_root=AIM_CONNECT_ROOT)
+_aim_diagnostics.install_global_exception_hooks()
 
 
 
 app = FastAPI()
+_aim_diagnostics.install_fastapi_diagnostics(app)
 
 import config as _aim_config
 
@@ -79,7 +84,7 @@ app.add_middleware(
     allow_credentials=(_cors_origins != ["*"]),
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Joshua-Turn-Id"],
+    expose_headers=["X-Joshua-Turn-Id", "X-Request-Id"],
 )
 
 # --- HTTPS & Trusted Proxy Transport Helpers (#338, #354) ---
@@ -625,6 +630,7 @@ PASSIVE_TOKEN_ENDPOINTS = frozenset({
     ("GET", "/api/browser/status"),
     ("POST", "/api/tts"),
     ("POST", "/api/logout"),
+    ("POST", "/api/diagnostics/client-error"),
 })
 
 
@@ -867,6 +873,14 @@ def _ensure_hosted_routers_mounted() -> None:
     _HOSTED_ROUTERS_MOUNTED = True
 
 
+diagnostics_router = _aim_diagnostics.build_diagnostics_router(
+    verify_token_dep=verify_token,
+    verify_token_or_loopback_dep=verify_token_or_loopback,
+    require_admin_or_loopback_dep=require_admin_or_loopback,
+    resolve_client_ip_fn=resolve_client_ip,
+    get_token_identity_fn=_get_token_identity,
+)
+
 app.include_router(auth_router)
 app.include_router(sessions_router)
 app.include_router(files_router)
@@ -876,6 +890,7 @@ app.include_router(webauthn_router)
 app.include_router(ws_router)
 app.include_router(forensics_router)
 app.include_router(browser_router)
+app.include_router(diagnostics_router)
 if _hosted_schema_default:
     _ensure_hosted_routers_mounted()
 
