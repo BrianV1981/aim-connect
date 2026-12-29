@@ -2,6 +2,7 @@
   "name": "aim-connect-inbound-email-worker",
   "version": "1.0.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "description": "Cloudflare Email Routing Worker forwarding verified subdomain agent emails to AIM-Connect over HMAC-SHA256 HTTPS webhook (#378)",
   "scripts": {

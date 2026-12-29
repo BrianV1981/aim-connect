@@ -160,6 +160,6 @@ Every one of these tools runs on hardware I own. No paywalled platforms. No gate
 AIM-Connect is the front door to all of it.
 
 
-It is open source. It is MIT licensed. And it is free.
+It is open source. It is Apache-2.0 licensed. And it is free.
 
 GitHub: github.com/BrianV1981/aim-connect

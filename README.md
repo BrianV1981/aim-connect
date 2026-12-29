@@ -1,6 +1,6 @@
 # AIM-Connect
 
-[![MIT License](https://img.shields.io/badge/License-MIT-00FFA3.svg?style=flat-square&labelColor=050505)](LICENSE)
+[![Apache-2.0 License](https://img.shields.io/badge/License-Apache_2.0-00FFA3.svg?style=flat-square&labelColor=050505)](LICENSE)
 [![Try Interactive Demo](https://img.shields.io/badge/LIVE_DEMO-Interactive_Browser_Preview-00FFA3?style=for-the-badge&logo=googlechrome&logoColor=050505&labelColor=050505)](https://brianv1981.github.io/aim-connect/)
 [![Buy Me A Coffee](https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png)](https://buymeacoffee.com/brianv1981)
 
@@ -210,6 +210,12 @@ AIM-Connect is the cockpit hub for a set of companion tools that plug into the s
 *   **[`aim-office`](https://github.com/BrianV1981/aim-office):** Optional 2.5D pixel command floor that visualizes A-Mail courier walks, agent wake states, and live telemetry.
 *   **[`aim-tmux-dashboard`](https://github.com/BrianV1981/aim-tmux-dashboard) (`aim-dash`) & [`aim-cron-dashboard`](https://github.com/BrianV1981/aim-cron-dashboard) (`aim-cron`):** Pure-terminal TUI twin pack for fleet popups, token-redacting scrollback grabs, plain-English cron review, and crontab time-machine backups.
 *   **[`aim-ecosystem`](https://github.com/BrianV1981/aim-ecosystem):** Directory and architecture hub for the full open-source suite.
+
+---
+
+## 📄 License
+
+Apache License, Version 2.0 ([`LICENSE`](LICENSE) + [`NOTICE`](NOTICE)) — Copyright 2026 Brian (`@BrianV1981`), A.I.M. Ecosystem.
 
 ---
 

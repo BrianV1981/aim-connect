@@ -596,3 +596,33 @@ def test_no_broken_markdown_links_or_missing_inline_docs_refs():
 
     contrib = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
     assert "security/advisories/new" in contrib
+
+
+def test_apache_2_0_license_and_notice_integrity():
+    """Repository license, NOTICE, README badge, and package manifests must reflect Apache-2.0 (#431)."""
+    import json
+
+    license_text = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert "Apache License" in license_text
+    assert "Version 2.0, January 2004" in license_text
+    assert "Copyright 2026 Brian (@BrianV1981)" in license_text
+    assert "MIT License" not in license_text
+
+    notice_text = (REPO_ROOT / "NOTICE").read_text(encoding="utf-8")
+    assert "AIM-Connect" in notice_text
+    assert "Copyright 2026 Brian (@BrianV1981)" in notice_text
+    assert "Section 6" in notice_text
+    assert "Section 4(b)" in notice_text
+
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "License-Apache_2.0" in readme_text
+    assert "NOTICE" in readme_text
+    assert "License-MIT" not in readme_text
+    assert "MIT License" not in readme_text
+
+    for pkg_rel in (
+        "frontend/package.json",
+        "scripts/cloudflare/inbound-email-worker/package.json",
+    ):
+        pkg = json.loads((REPO_ROOT / pkg_rel).read_text(encoding="utf-8"))
+        assert pkg.get("license") == "Apache-2.0", f"{pkg_rel} must declare license Apache-2.0"
