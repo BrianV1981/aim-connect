@@ -217,6 +217,40 @@ AIM-Connect is the cockpit hub for a set of companion tools that plug into the s
 
 Apache License, Version 2.0 ([`LICENSE`](LICENSE) + [`NOTICE`](NOTICE)) — Copyright 2026 Brian (`@BrianV1981`), A.I.M. Ecosystem.
 
+**User Guide:** [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) · **Documentation Wiki:** [`docs/README.md`](docs/README.md) · **Related tools:** [A.I.M. Ecosystem Directory](https://github.com/BrianV1981/aim-ecosystem)
+
 ---
 
-☕ **Support the project:** [Buy Me a Coffee](https://buymeacoffee.com/brianv1981) · **User Guide:** [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) · **Documentation Wiki:** [`docs/README.md`](docs/README.md) · **Related tools:** [A.I.M. Ecosystem Directory](https://github.com/BrianV1981/aim-ecosystem)
+<!-- AIM_COFFEE_START -->
+## ☕ Built by One Person — Not a SaaS
+
+> **Own your stack. Don’t rent a seat.**
+
+I’m a solo developer — no corporate budget, no VC runway, no product team. I build and ship the **A.I.M. Ecosystem** in the open so more of us can own our stack instead of renting every layer until the terms change.
+
+| Principle | What It Means Here |
+| :--- | :--- |
+| **Own your stack. Don’t rent a seat.** | Local, open-source infrastructure beats another meter, seat fee, or feature gate. |
+| **Ask, don’t thrash.** | Agents should consult the Operator, their tools, and shared memory instead of blindly thrashing a repo until something sticks. |
+
+**Why this stays open source:**
+
+- **Paywall fatigue & rug-pulls are real.** Too many of us have built a daily workflow only to watch the good parts get metered, gated, or deprecated because someone else’s roadmap shifted. When a tool you rely on stops being *yours*, you rebuild — locally and portably.
+- **“Just $X/seat/month” adds up fast.** Multiply that across every CLI, model host, browser, and dashboard, and independence dies by a thousand subscriptions.
+- **Hope, not hype.** Share the wrenches. Keep the soul of the stack on your own machine.
+
+**Apache-2.0** means you can self-host, audit, fork, and walk away with the code — with clear patent and brand boundaries (see [LICENSE](LICENSE) and [NOTICE](NOTICE)). If these tools save you time or seat fees, a coffee is optional gratitude — never required access:
+
+<p align="center">
+  <a href="https://buymeacoffee.com/brianv1981" target="_blank" rel="noopener noreferrer">
+    <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="44" />
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://brianv1981.github.io/aim-connect/" target="_blank" rel="noopener noreferrer">
+    <img src="https://img.shields.io/badge/LIVE_DEMO-Interactive_Browser_Preview-00FFA3?style=for-the-badge&logo=googlechrome&logoColor=050505&labelColor=050505" alt="Try AIM-Connect Live Interactive Demo" height="44" />
+  </a>
+</p>
+<p align="center">
+  <sub>Flagship cockpit of the <a href="https://github.com/BrianV1981/aim-ecosystem"><strong>A.I.M. Ecosystem</strong></a> · <a href="https://brianv1981.github.io/aim-connect/"><strong>Try the Live Interactive Demo</strong></a></sub>
+</p>
+<!-- AIM_COFFEE_END -->
