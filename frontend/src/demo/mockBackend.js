@@ -1126,7 +1126,12 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
     return { status: 200, rawText: '<html><body><p>Demo file preview</p></body></html>', contentType: 'text/html', body: {} };
   }
   if (path === '/api/file/reveal' && m === 'POST') {
-    return { status: 200, body: { revealed: true, demo: true } };
+    const fpath = String(bodyObj?.path || '/workspace/aim-connect/README.md');
+    const winPath = `\\\\wsl.localhost\\Ubuntu${fpath.replace(/\//g, '\\')}`;
+    return {
+      status: 200,
+      body: { revealed: true, method: 'explorer.exe', linux_path: fpath, windows_path: winPath, demo: true },
+    };
   }
   if (path === '/api/file/stat' && m === 'GET') {
     const fpath = parsed.searchParams.get('path') || '/workspace/aim-connect/README.md';

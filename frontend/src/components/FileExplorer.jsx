@@ -1330,15 +1330,15 @@ export default function FileExplorer({
       const info = await revealFileOnHostPc(targetPath);
       const bestPath = info.windows_path || info.linux_path || targetPath;
       await copyTextToClipboard(bestPath);
-      showExplorerToast(
-        info.revealed
-          ? `Revealed on PC (${info.method}) & copied path.`
-          : 'Copied location path (click below to copy Linux/Win path).',
-        {
-          linuxPath: info.linux_path || targetPath,
-          windowsPath: info.windows_path || '',
-        }
-      );
+      const revealMsg = info.revealed
+        ? info.method === 'explorer.exe'
+          ? 'Opened in Windows File Explorer & copied path.'
+          : 'Opened in Linux File Manager & copied path.'
+        : 'Copied location path (no local desktop file manager available on this host).';
+      showExplorerToast(revealMsg, {
+        linuxPath: info.linux_path || targetPath,
+        windowsPath: info.windows_path || '',
+      });
     } catch (err) {
       showExplorerToast(`Reveal failed: ${err.message}`);
     }
@@ -2358,10 +2358,10 @@ export default function FileExplorer({
                       type="button"
                       className="fav-chip"
                       onClick={() => handleRevealOnHost(activeTab.path)}
-                      title="Reveal file location on PC / Copy host paths"
+                      title="Reveal in File Explorer (Windows / Linux) & copy host paths"
                     >
                       <Icon name="folder" size={11} />
-                      <span style={{ marginLeft: '4px' }}>LOCATE</span>
+                      <span style={{ marginLeft: '4px' }}>EXPLORER</span>
                     </button>
                     {onAttachToComposer && (
                       <button
@@ -2810,6 +2810,22 @@ export default function FileExplorer({
             onClick={() => {
               const p = treeContextMenu.path;
               setTreeContextMenu(null);
+              handleRevealOnHost(p);
+            }}
+          >
+            <span>
+              {treeContextMenu.isDir
+                ? 'Open in File Explorer (Windows / Linux)'
+                : 'Reveal in File Explorer (Windows / Linux)'}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="pop-item"
+            onClick={() => {
+              const p = treeContextMenu.path;
+              setTreeContextMenu(null);
               handleOpenInLocalBrowser(p);
             }}
           >
@@ -2829,18 +2845,6 @@ export default function FileExplorer({
               <span>Open in Co-Pilot Browser</span>
             </button>
           )}
-          <button
-            type="button"
-            role="menuitem"
-            className="pop-item"
-            onClick={() => {
-              const p = treeContextMenu.path;
-              setTreeContextMenu(null);
-              handleRevealOnHost(p);
-            }}
-          >
-            <span>Reveal on PC (Explorer / Locate)</span>
-          </button>
           {onAttachToComposer && (
             <button
               type="button"

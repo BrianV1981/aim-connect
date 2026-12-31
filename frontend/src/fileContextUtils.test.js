@@ -91,6 +91,12 @@ test('FileExplorer, BrowserPane, and App wire context menus, Local Browser, Reve
   assert.match(explorerJsx, /files-context-menu/);
   assert.match(explorerJsx, /mintAndOpenInLocalBrowser/);
   assert.match(explorerJsx, /revealFileOnHostPc/);
+  assert.match(explorerJsx, /Reveal in File Explorer \(Windows \/ Linux\)/);
+  assert.ok(
+    explorerJsx.indexOf('Reveal in File Explorer (Windows / Linux)') <
+      explorerJsx.indexOf('Open in Local PC Browser'),
+    'Native File Explorer reveal must appear above the Local PC Browser web viewer action (#433)'
+  );
   assert.match(explorerJsx, /\/api\/file\/rename/);
   assert.match(explorerJsx, /\/api\/file\/duplicate/);
   assert.match(explorerJsx, /application\/x-aim-file/);

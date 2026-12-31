@@ -3991,7 +3991,7 @@ export default function BrowserPane({
                         }
                       }}
                     >
-                      <span>Reveal on PC (Explorer)</span>
+                      <span>Reveal in File Explorer (Reveal on PC)</span>
                     </button>
                     <button
                       type="button"

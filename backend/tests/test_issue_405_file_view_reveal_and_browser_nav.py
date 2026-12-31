@@ -195,3 +195,111 @@ def test_browser_normalize_nav_url_safe_file_urls_mode_a_vs_mode_b(tmp_path, mon
     monkeypatch.setenv("AIM_ENABLE_HOSTED_MODULES", "true")
     with pytest.raises(ValueError):
         routes_browser._normalize_nav_url(f"file://{safe_file}")
+
+
+def test_file_reveal_launches_wsl_explorer_from_systemd_even_with_hosted_modules(client, admin_token, tmp_path, monkeypatch):
+    """#433: /api/file/reveal launches Windows 11 explorer.exe via discovered WSL_INTEROP even when AIM_ENABLE_HOSTED_MODULES=true and PATH lacks /mnt/c/Windows."""
+    fake_home = tmp_path / "home"
+    proj_dir = fake_home / "My Project"
+    proj_dir.mkdir(parents=True)
+    target = proj_dir / "notes with spaces.md"
+    target.write_text("# Hello", encoding="utf-8")
+
+    monkeypatch.setattr(routes_files, "HOME_DIR", str(fake_home))
+    monkeypatch.setattr(routes_files, "AIM_CONNECT_ROOT", str(proj_dir))
+    monkeypatch.setenv("AIM_ENABLE_HOSTED_MODULES", "true")
+    monkeypatch.delenv("AIM_CONNECT_TEST", raising=False)
+    monkeypatch.delenv("AIM_ALLOW_HOST_REVEAL", raising=False)
+    monkeypatch.delenv("WSL_INTEROP", raising=False)
+
+    win_file = r"\\wsl.localhost\Ubuntu\home\u\My Project\notes with spaces.md"
+    win_dir = r"\\wsl.localhost\Ubuntu\home\u\My Project"
+    popen_calls = []
+
+    def fake_popen(cmd, **kwargs):
+        popen_calls.append((cmd, kwargs))
+        return MagicMock()
+
+    real_isdir = os.path.isdir
+    with patch("routes_files._resolve_windows_path", side_effect=lambda p: win_file if p == str(target) else win_dir), \
+         patch("routes_files._find_wsl_explorer_binary", return_value="/mnt/c/Windows/explorer.exe"), \
+         patch("routes_files._discover_wsl_interop_socket", return_value="/run/WSL/2_interop"), \
+         patch("routes_files.os.path.isdir", side_effect=lambda p: True if p == "/mnt/c" else real_isdir(p)), \
+         patch("routes_files.subprocess.Popen", side_effect=fake_popen):
+        # 1. File reveal uses split ["/select,", win_path] so spaces work cleanly
+        r_file = client.post("/api/file/reveal", headers={"x-api-token": admin_token}, json={"path": str(target)})
+        assert r_file.status_code == 200
+        d_file = r_file.json()
+        assert d_file["revealed"] is True
+        assert d_file["method"] == "explorer.exe"
+        assert d_file["windows_path"] == win_file
+
+        # 2. Directory reveal opens the folder directly
+        r_dir = client.post("/api/file/reveal", headers={"x-api-token": admin_token}, json={"path": str(proj_dir)})
+        assert r_dir.status_code == 200
+        assert r_dir.json()["revealed"] is True
+        assert r_dir.json()["method"] == "explorer.exe"
+
+    assert len(popen_calls) == 2
+    assert popen_calls[0][0] == ["/mnt/c/Windows/explorer.exe", "/select,", win_file]
+    assert popen_calls[0][1]["env"]["WSL_INTEROP"] == "/run/WSL/2_interop"
+    assert popen_calls[0][1]["cwd"] == "/mnt/c"
+    assert popen_calls[1][0] == ["/mnt/c/Windows/explorer.exe", win_dir]
+
+
+def test_file_reveal_native_linux_dbus_and_xdg_open_fallback_and_headless_guard(client, admin_token, tmp_path, monkeypatch):
+    """#433: Native Linux prefers dbus-send FileManager1.ShowItems, falls back to xdg-open, and stays paths_only when headless or opted out."""
+    fake_home = tmp_path / "home"
+    proj_dir = fake_home / "demo-proj"
+    proj_dir.mkdir(parents=True)
+    target = proj_dir / "app.py"
+    target.write_text("print(1)\n", encoding="utf-8")
+
+    monkeypatch.setattr(routes_files, "HOME_DIR", str(fake_home))
+    monkeypatch.setattr(routes_files, "AIM_CONNECT_ROOT", str(proj_dir))
+    monkeypatch.delenv("AIM_CONNECT_TEST", raising=False)
+    monkeypatch.delenv("AIM_ALLOW_HOST_REVEAL", raising=False)
+
+    # 1. Native Linux with dbus-send FileManager1.ShowItems succeeding
+    with patch("routes_files._resolve_windows_path", return_value=""), \
+         patch("routes_files._find_wsl_explorer_binary", return_value=""), \
+         patch("routes_files._build_host_file_manager_env", return_value={"DISPLAY": ":0"}), \
+         patch("routes_files.shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c in ("dbus-send", "xdg-open") else None), \
+         patch("routes_files.subprocess.run", return_value=MagicMock(returncode=0)) as mock_dbus:
+        r_dbus = client.post("/api/file/reveal", headers={"x-api-token": admin_token}, json={"path": str(target)})
+        assert r_dbus.status_code == 200
+        assert r_dbus.json()["revealed"] is True
+        assert r_dbus.json()["method"] == "dbus-filemanager"
+        assert "org.freedesktop.FileManager1.ShowItems" in mock_dbus.call_args[0][0]
+
+    # 2. Native Linux fallback to xdg-open when dbus-send fails
+    with patch("routes_files._resolve_windows_path", return_value=""), \
+         patch("routes_files._find_wsl_explorer_binary", return_value=""), \
+         patch("routes_files._build_host_file_manager_env", return_value={"WAYLAND_DISPLAY": "wayland-0"}), \
+         patch("routes_files.shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c in ("dbus-send", "xdg-open") else None), \
+         patch("routes_files.subprocess.run", return_value=MagicMock(returncode=1)), \
+         patch("routes_files.subprocess.Popen") as mock_xdg:
+        r_xdg = client.post("/api/file/reveal", headers={"x-api-token": admin_token}, json={"path": str(target)})
+        assert r_xdg.status_code == 200
+        assert r_xdg.json()["revealed"] is True
+        assert r_xdg.json()["method"] == "xdg-open"
+        assert mock_xdg.call_args[0][0] == ["/usr/bin/xdg-open", str(proj_dir)]
+
+    # 3. Headless cloud host (no explorer.exe, no DISPLAY/WAYLAND_DISPLAY) -> paths_only
+    with patch("routes_files._resolve_windows_path", return_value=""), \
+         patch("routes_files._find_wsl_explorer_binary", return_value=""), \
+         patch("routes_files._build_host_file_manager_env", return_value={}):
+        r_hl = client.post("/api/file/reveal", headers={"x-api-token": admin_token}, json={"path": str(target)})
+        assert r_hl.status_code == 200
+        assert r_hl.json()["revealed"] is False
+        assert r_hl.json()["method"] == "paths_only"
+
+    # 4. Explicit AIM_ALLOW_HOST_REVEAL=false opt-out blocks launch
+    monkeypatch.setenv("AIM_ALLOW_HOST_REVEAL", "false")
+    with patch("routes_files._resolve_windows_path", return_value=r"\\wsl.localhost\Ubuntu\home\u\demo-proj\app.py"), \
+         patch("routes_files.subprocess.Popen") as mock_blocked:
+        r_opt = client.post("/api/file/reveal", headers={"x-api-token": admin_token}, json={"path": str(target)})
+        assert r_opt.status_code == 200
+        assert r_opt.json()["revealed"] is False
+        assert r_opt.json()["method"] == "paths_only"
+        mock_blocked.assert_not_called()

@@ -9,6 +9,7 @@ import mimetypes
 import os
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -997,9 +998,65 @@ def view_file_in_browser(
         return handle_file_error(e)
 
 
+def _find_wsl_explorer_binary() -> str:
+    """Locate Windows File Explorer binary on WSL2 even when systemd strips /mnt/c/Windows from PATH (#433)."""
+    found = shutil.which("explorer.exe")
+    if found:
+        return found
+    for candidate in ("/mnt/c/Windows/explorer.exe", "/mnt/c/WINDOWS/explorer.exe"):
+        if os.path.isfile(candidate):
+            return candidate
+    return ""
+
+
+def _discover_wsl_interop_socket() -> str:
+    """Return an active WSL2 interop UNIX socket path so Windows .exe calls work from systemd services (#433)."""
+    env_sock = (os.environ.get("WSL_INTEROP") or "").strip()
+    if env_sock:
+        try:
+            if stat.S_ISSOCK(os.stat(env_sock).st_mode):
+                return env_sock
+        except OSError:
+            pass
+    try:
+        candidates = glob.glob("/run/WSL/*_interop")
+    except Exception:
+        candidates = []
+    live_sockets: list[tuple[float, str]] = []
+    for sock_path in candidates:
+        try:
+            st = os.stat(sock_path)
+            if stat.S_ISSOCK(st.st_mode):
+                live_sockets.append((st.st_mtime, sock_path))
+        except OSError:
+            continue
+    if not live_sockets:
+        return ""
+    live_sockets.sort(key=lambda item: item[0], reverse=True)
+    return live_sockets[0][1]
+
+
+def _build_host_file_manager_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Ensure WSL_INTEROP or Linux DISPLAY/WAYLAND_DISPLAY are populated for systemd-hosted file manager launches (#433)."""
+    env = dict(os.environ if base_env is None else base_env)
+    interop = _discover_wsl_interop_socket()
+    if interop:
+        env["WSL_INTEROP"] = interop
+        cur_path = env.get("PATH", "")
+        if os.path.isdir("/mnt/c/Windows") and "/mnt/c/Windows" not in cur_path.split(":"):
+            env["PATH"] = f"{cur_path}:/mnt/c/Windows" if cur_path else "/mnt/c/Windows"
+    if not env.get("DISPLAY") and os.path.exists("/tmp/.X11-unix/X0"):
+        env["DISPLAY"] = ":0"
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    if not env.get("WAYLAND_DISPLAY") and os.path.exists(os.path.join(runtime_dir, "wayland-0")):
+        env["WAYLAND_DISPLAY"] = "wayland-0"
+        env.setdefault("XDG_RUNTIME_DIR", runtime_dir)
+    return env
+
+
 @router.post("/api/file/reveal", dependencies=[Depends(verify_token), Depends(require_admin)])
 def reveal_file_on_host(req: PathRequest):
-    """Reveal a file or directory in the host PC file manager (WSL2 Explorer / xdg-open) & return paths (#405)."""
+    """Reveal a file or directory in the host PC file manager (WSL2 Windows File Explorer / Linux file manager) & return paths (#405, #433)."""
     try:
         safe_path = secure_path(req.path, allow_home=True)
         if not os.path.exists(safe_path):
@@ -1009,13 +1066,20 @@ def reveal_file_on_host(req: PathRequest):
         revealed = False
         method = "paths_only"
 
-        allow_host_launch = not is_hosted_modules_enabled() and os.environ.get("AIM_CONNECT_TEST") != "1"
+        host_reveal_opt_out = (os.environ.get("AIM_ALLOW_HOST_REVEAL") or "").strip().lower() in ("0", "false", "no")
+        allow_host_launch = os.environ.get("AIM_CONNECT_TEST") != "1" and not host_reveal_opt_out
         if allow_host_launch:
-            if win_path and shutil.which("explorer.exe"):
-                arg = f"/select,{win_path}" if os.path.isfile(safe_path) else win_path
+            launch_env = _build_host_file_manager_env()
+            explorer_bin = _find_wsl_explorer_binary()
+            if win_path and explorer_bin and launch_env.get("WSL_INTEROP"):
+                # Pass /select, and win_path as separate argv items so Windows paths with spaces select cleanly
+                cmd = [explorer_bin, "/select,", win_path] if os.path.isfile(safe_path) else [explorer_bin, win_path]
+                launch_cwd = "/mnt/c" if os.path.isdir("/mnt/c") else None
                 try:
                     subprocess.Popen(
-                        ["explorer.exe", arg],
+                        cmd,
+                        cwd=launch_cwd,
+                        env=launch_env,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,
@@ -1024,19 +1088,48 @@ def reveal_file_on_host(req: PathRequest):
                     method = "explorer.exe"
                 except OSError:
                     pass
-            elif (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("xdg-open"):
-                target_dir = safe_path if os.path.isdir(safe_path) else os.path.dirname(safe_path)
-                try:
-                    subprocess.Popen(
-                        ["xdg-open", target_dir],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                    revealed = True
-                    method = "xdg-open"
-                except OSError:
-                    pass
+            elif launch_env.get("DISPLAY") or launch_env.get("WAYLAND_DISPLAY"):
+                dbus_bin = shutil.which("dbus-send")
+                if os.path.isfile(safe_path) and dbus_bin:
+                    try:
+                        res = subprocess.run(
+                            [
+                                dbus_bin,
+                                "--session",
+                                "--dest=org.freedesktop.FileManager1",
+                                "--type=method_call",
+                                "--print-reply",
+                                "/org/freedesktop/FileManager1",
+                                "org.freedesktop.FileManager1.ShowItems",
+                                f"array:string:{file_uri}",
+                                "string:",
+                            ],
+                            env=launch_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=2,
+                        )
+                        if res.returncode == 0:
+                            revealed = True
+                            method = "dbus-filemanager"
+                    except Exception:
+                        pass
+                if not revealed:
+                    xdg_bin = shutil.which("xdg-open")
+                    if xdg_bin:
+                        target_dir = safe_path if os.path.isdir(safe_path) else os.path.dirname(safe_path)
+                        try:
+                            subprocess.Popen(
+                                [xdg_bin, target_dir],
+                                env=launch_env,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                start_new_session=True,
+                            )
+                            revealed = True
+                            method = "xdg-open"
+                        except OSError:
+                            pass
 
         return {
             "revealed": revealed,
