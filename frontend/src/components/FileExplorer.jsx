@@ -50,6 +50,13 @@ import {
   isTabDirty,
   shouldShowFileSaveButton,
 } from '../fileSaveUtils';
+import {
+  buildEditorContextMenuSections,
+  formatCursorStatus,
+  getEditorSelectionSnapshot,
+  resolveModeSwitchPlan,
+  shouldConfirmCloseDirtyTab,
+} from '../fileEditorMenuUtils';
 
 const MAX_TABS = 20;
 
@@ -220,8 +227,21 @@ export default function FileExplorer({
   const [isResizingTree, setIsResizingTree] = useState(false);
   const [showMobileTree, setShowMobileTree] = useState(true);
   const [treeContextMenu, setTreeContextMenu] = useState(null);
+  const [editorContextMenu, setEditorContextMenu] = useState(null);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [localWordWrap, setLocalWordWrap] = useState(null);
+  const [editorCursor, setEditorCursor] = useState({
+    line: 1,
+    col: 1,
+    charCount: 0,
+    lineCount: 0,
+    text: '',
+    hasSelection: false,
+  });
   const [explorerNotice, setExplorerNotice] = useState(null);
   const explorerPaneRef = useRef(null);
+  const moreMenuRef = useRef(null);
+  const monacoEditorInstanceRef = useRef(null);
   const splitBodyRef = useRef(null);
   const selectSurfaceRef = useRef(null);
   const mediaPlayerRef = useRef(null);
@@ -495,8 +515,14 @@ export default function FileExplorer({
     }
   };
 
+  const effectiveWordWrap = localWordWrap === null ? editorWordWrap : localWordWrap;
+
   const copySelectedTabText = async () => {
-    const current = getSelectionWithinNode(selectSurfaceRef.current) || selectedFileText;
+    const monacoText = getEditorSelectionSnapshot(monacoEditorInstanceRef.current).text;
+    const domText =
+      getSelectionWithinNode(selectSurfaceRef.current) ||
+      (typeof window !== 'undefined' ? String(window.getSelection?.()?.toString() || '') : '');
+    const current = (isSelectMode ? domText : monacoText || domText) || selectedFileText || editorCursor.text;
     if (!current) return;
     const ok = await copyTextToClipboard(current);
     if (ok) {
@@ -1270,6 +1296,13 @@ export default function FileExplorer({
 
   const closeTab = (e, tabId) => {
     e.stopPropagation();
+    const targetTab = tabs.find((t) => t.id === tabId);
+    if (shouldConfirmCloseDirtyTab(targetTab)) {
+      const ok = window.confirm(
+        `"${targetTab.label || targetTab.path}" has unsaved changes. Close without saving?`
+      );
+      if (!ok) return;
+    }
     setTabs((prev) => {
       const res = closeFileTab(prev, tabId, activeTabId);
       if (!res.closedTab) return prev;
@@ -1492,18 +1525,198 @@ export default function FileExplorer({
   };
 
   useEffect(() => {
-    if (!treeContextMenu) return undefined;
-    const closeMenu = () => setTreeContextMenu(null);
-    const onKey = (ev) => {
-      if (ev.key === 'Escape') setTreeContextMenu(null);
+    if (!treeContextMenu && !editorContextMenu && !showMoreMenu && !isSelectMode) return undefined;
+    const closeMenus = (ev) => {
+      setTreeContextMenu(null);
+      setEditorContextMenu(null);
+      if (showMoreMenu && moreMenuRef.current && !moreMenuRef.current.contains(ev.target)) {
+        setShowMoreMenu(false);
+      }
     };
-    window.addEventListener('mousedown', closeMenu);
+    const onKey = (ev) => {
+      if (ev.key !== 'Escape') return;
+      if (treeContextMenu || editorContextMenu || showMoreMenu) {
+        setTreeContextMenu(null);
+        setEditorContextMenu(null);
+        setShowMoreMenu(false);
+      } else if (isSelectMode) {
+        toggleSelectMode();
+      }
+    };
+    window.addEventListener('mousedown', closeMenus);
     window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('mousedown', closeMenu);
+      window.removeEventListener('mousedown', closeMenus);
       window.removeEventListener('keydown', onKey);
     };
-  }, [treeContextMenu]);
+  }, [treeContextMenu, editorContextMenu, showMoreMenu, isSelectMode]);
+
+  useEffect(() => {
+    setEditorCursor({ line: 1, col: 1, charCount: 0, lineCount: 0, text: '', hasSelection: false });
+    setEditorContextMenu(null);
+    setShowMoreMenu(false);
+  }, [activeTabId]);
+
+  const handleSwitchViewMode = (targetMode) => {
+    const plan = resolveModeSwitchPlan({ targetMode, isSelectMode });
+    if (plan.exitSelectMode) {
+      toggleSelectMode();
+    }
+    if (plan.openDiff) {
+      if (activeTab?.type === 'file') {
+        openDiffTab(activeTab.path, activeTab.label);
+      }
+      return;
+    }
+    if (activeTab?.type === 'diff') {
+      openFileTab(activeTab.path, activeTab.label.replace(/^Δ\s*/, ''), {
+        forceCode: targetMode === 'code',
+      });
+      return;
+    }
+    setMdViewMode(plan.nextMdViewMode);
+  };
+
+  const openEditorContextMenu = (e, surface) => {
+    if (!activeTab) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const paneRect = explorerPaneRef.current?.getBoundingClientRect();
+    const rawX = paneRect ? e.clientX - paneRect.left : e.clientX;
+    const rawY = paneRect ? e.clientY - paneRect.top : e.clientY;
+    const { left, top } = clampFloatingMenuPosition(
+      rawX,
+      rawY,
+      paneRect?.width || 800,
+      paneRect?.height || 600,
+      248,
+      390
+    );
+    let selectedText = '';
+    if (surface === 'monaco') {
+      selectedText = getEditorSelectionSnapshot(monacoEditorInstanceRef.current).text;
+    } else if (typeof window !== 'undefined') {
+      selectedText = String(window.getSelection?.()?.toString() || '');
+    }
+    setTreeContextMenu(null);
+    setShowMoreMenu(false);
+    setEditorContextMenu({
+      left,
+      top,
+      surface,
+      selectedText,
+    });
+  };
+
+  const runEditorContextAction = async (actionId) => {
+    const ctx = editorContextMenu;
+    setEditorContextMenu(null);
+    if (!activeTab) return;
+    const ed = monacoEditorInstanceRef.current;
+    const surface = ctx?.surface || 'monaco';
+    const selText = ctx?.selectedText || (surface === 'monaco' ? getEditorSelectionSnapshot(ed).text : '');
+
+    if (actionId === 'copy') {
+      if (selText) {
+        await copyTextToClipboard(selText);
+        showExplorerToast(`Copied ${selText.length} chars to clipboard.`);
+      } else if (surface === 'monaco' && ed?.getModel && ed?.getPosition) {
+        const lineText = ed.getModel().getLineContent(ed.getPosition().lineNumber);
+        await copyTextToClipboard(lineText);
+        showExplorerToast('Copied current line to clipboard.');
+      } else {
+        await copyActiveTabContent();
+      }
+      ed?.focus?.();
+      return;
+    }
+    if (actionId === 'cut' && surface === 'monaco' && ed) {
+      const sel = ed.getSelection?.();
+      if (selText && sel && !sel.isEmpty()) {
+        await copyTextToClipboard(selText);
+        ed.executeEdits('aim-ctx-cut', [{ range: sel, text: '', forceMoveMarkers: true }]);
+        ed.focus?.();
+        showExplorerToast(`Cut ${selText.length} chars.`);
+      }
+      return;
+    }
+    if (actionId === 'paste' && surface === 'monaco' && ed) {
+      try {
+        const clip = await navigator.clipboard?.readText?.();
+        if (typeof clip === 'string' && clip.length > 0) {
+          const sel = ed.getSelection?.();
+          if (sel) {
+            ed.executeEdits('aim-ctx-paste', [{ range: sel, text: clip, forceMoveMarkers: true }]);
+            ed.focus?.();
+            return;
+          }
+        }
+      } catch {
+        showExplorerToast('Clipboard read blocked by browser — press Ctrl+V to paste.');
+      }
+      ed.focus?.();
+      return;
+    }
+    if (actionId === 'selectAll') {
+      if (surface === 'monaco' && ed) {
+        ed.focus?.();
+        ed.trigger('aim-ctx', 'editor.action.selectAll', null);
+      } else if (selectSurfaceRef.current && typeof window !== 'undefined') {
+        const range = document.createRange();
+        range.selectNodeContents(selectSurfaceRef.current);
+        const sel = window.getSelection?.();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+        setSelectedFileText(String(sel?.toString() || ''));
+      }
+      return;
+    }
+    if (actionId === 'attachFile') {
+      handleAttachToChat({ path: activeTab.path, name: activeTab.label, isDir: false });
+      return;
+    }
+    if (actionId === 'copyWithPath') {
+      const lang = activeTab.language || '';
+      const formatted = `${activeTab.path}\n\`\`\`${lang}\n${selText}\n\`\`\``;
+      await copyTextToClipboard(formatted);
+      showExplorerToast('Copied selection with file path.');
+      return;
+    }
+    if (actionId === 'save') {
+      await saveActiveTab(false);
+      return;
+    }
+    if (actionId === 'exitSelectMode') {
+      if (isSelectMode) toggleSelectMode();
+      return;
+    }
+    if (actionId === 'revealExplorer') {
+      await handleRevealOnHost(activeTab.path);
+      return;
+    }
+    if (actionId === 'copyPath') {
+      await copyTextToClipboard(activeTab.path);
+      showExplorerToast(`Copied path: ${activeTab.path}`);
+      return;
+    }
+    if (ed) {
+      const monacoActionMap = {
+        find: 'actions.find',
+        replace: 'editor.action.startFindReplaceAction',
+        changeAll: 'editor.action.changeAll',
+        gotoLine: 'editor.action.gotoLine',
+        format: 'editor.action.formatDocument',
+        undo: 'undo',
+        redo: 'redo',
+        commandPalette: 'editor.action.quickCommand',
+      };
+      const cmd = monacoActionMap[actionId];
+      if (cmd) {
+        ed.focus?.();
+        ed.trigger('aim-ctx', cmd, null);
+      }
+    }
+  };
 
   const deleteItem = async (path, e) => {
     e.stopPropagation();
@@ -1666,6 +1879,7 @@ export default function FileExplorer({
   const activeIsDirty = isTabDirty(activeTab);
   const canSaveActiveTab = shouldShowFileSaveButton(activeTab, activeIsMarkdown, mdViewMode);
   const showMarkdownPreview = activeIsMarkdown && mdViewMode === 'preview' && !isSelectMode;
+  const activeSelectionLen = isSelectMode ? selectedFileText.length : editorCursor.charCount;
 
   return (
     <div ref={explorerPaneRef} className={`file-explorer-pane ${splitMode ? 'split-mode' : 'full-mode'}`}>
@@ -2261,34 +2475,52 @@ export default function FileExplorer({
                   </button>
                 )}
 
-                {activeTab && (
-                  <button
-                    type="button"
-                    className={`fav-chip ${activeTab.pinned ? 'active' : ''}`}
-                    onClick={() => togglePinTabById(activeTab.id)}
-                    title={
-                      activeTab.pinned
-                        ? 'Unpin this tab so it can be closed'
-                        : 'Pin this tab to the left of the tab strip and lock it against closing'
-                    }
-                  >
-                    <Icon name="pin" size={11} />
-                    <span style={{ marginLeft: '4px' }}>
-                      {activeTab.pinned ? 'UNPIN' : 'PIN TAB'}
-                    </span>
-                  </button>
+                {activeTab && !isMediaOrBinaryTab(activeTab) && (
+                  <div className="files-mode-segment" role="group" aria-label="Editor View Mode">
+                    {activeIsMarkdown && (
+                      <button
+                        type="button"
+                        className={`files-seg-btn ${showMarkdownPreview && activeTab.type !== 'diff' ? 'active' : ''}`}
+                        onClick={() => handleSwitchViewMode('preview')}
+                        title="Rendered Markdown Preview"
+                      >
+                        <Icon name="eye" size={11} />
+                        <span>PREVIEW</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`files-seg-btn ${!isSelectMode && !showMarkdownPreview && activeTab.type !== 'diff' ? 'active' : ''}`}
+                      onClick={() => handleSwitchViewMode('code')}
+                      title="Monaco Code Editor (Ctrl+S Save · Right-click for IDE Menu)"
+                    >
+                      <Icon name="code" size={11} />
+                      <span>EDIT CODE</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`files-seg-btn ${activeTab.type === 'diff' ? 'active' : ''}`}
+                      onClick={() => handleSwitchViewMode('diff')}
+                      title="Compare file with Git HEAD in side-by-side DiffEditor"
+                    >
+                      <span>DIFF</span>
+                    </button>
+                  </div>
                 )}
 
-                {activeIsMarkdown && (
+                {activeTab && !isMediaOrBinaryTab(activeTab) && (activeSelectionLen > 0 || isSelectMode) && (
                   <button
                     type="button"
-                    className={`fav-chip ${mdViewMode === 'preview' ? 'active' : ''}`}
-                    onClick={() => setMdViewMode((prev) => (prev === 'preview' ? 'code' : 'preview'))}
-                    title="Toggle rendered GitHub Markdown Preview vs Monaco Code Editor"
+                    className={`fav-chip ${activeSelectionLen > 0 ? 'active' : ''}`}
+                    disabled={activeSelectionLen === 0}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={copySelectedTabText}
+                    title="Copy currently highlighted text to clipboard"
                   >
-                    <Icon name={mdViewMode === 'preview' ? 'code' : 'eye'} size={11} />
+                    <Icon name="copyText" size={11} />
                     <span style={{ marginLeft: '4px' }}>
-                      {mdViewMode === 'preview' ? 'EDIT CODE' : 'PREVIEW'}
+                      {copySelectionBadge ||
+                        `Copy Selection${activeSelectionLen > 0 ? ` (${activeSelectionLen})` : ''}`}
                     </span>
                   </button>
                 )}
@@ -2353,108 +2585,179 @@ export default function FileExplorer({
                   </button>
                 )}
 
-                {activeTab && !isMediaOrBinaryTab(activeTab) && (
-                  <button
-                    type="button"
-                    className={`fav-chip ${isSelectMode ? 'active' : ''}`}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={toggleSelectMode}
-                    title="Toggle clean read-only surface for drag-highlighting lines"
-                  >
-                    {isSelectMode ? 'EDITOR MODE' : 'SELECT TEXT'}
-                  </button>
-                )}
-
-                {isSelectMode && !isMediaOrBinaryTab(activeTab) && (
-                  <button
-                    type="button"
-                    className={`fav-chip ${selectedFileText ? 'active' : ''}`}
-                    disabled={!selectedFileText}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={copySelectedTabText}
-                  >
-                    {copySelectionBadge ||
-                      `Copy Selection${selectedFileText ? ` (${selectedFileText.length})` : ''}`}
-                  </button>
-                )}
-
-                {activeTab?.type === 'file' && (
+                {activeTab && onAttachToComposer && (
                   <button
                     type="button"
                     className="fav-chip"
-                    onClick={() => openDiffTab(activeTab.path, activeTab.label)}
-                    title="Compare file with Git HEAD in side-by-side DiffEditor"
+                    onClick={() =>
+                      handleAttachToChat({
+                        path: activeTab.path,
+                        name: activeTab.label,
+                        isDir: false,
+                      })
+                    }
+                    title="Attach @file to Chat composer (or drag from tree)"
                   >
-                    DIFF VS HEAD
+                    <Icon name="link" size={11} />
+                    <span style={{ marginLeft: '4px' }}>@CHAT</span>
                   </button>
                 )}
 
                 {activeTab && (
-                  <>
+                  <div ref={moreMenuRef} className="files-more-anchor">
                     <button
                       type="button"
-                      className="fav-chip"
-                      onClick={() => handleOpenInLocalBrowser(activeTab.path)}
-                      title="View file in your local PC browser tab"
+                      className={`fav-chip ${showMoreMenu ? 'active' : ''}`}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={() => setShowMoreMenu((prev) => !prev)}
+                      title="Open in File Explorer, Browser, Find, Pin Tab, Select Text Mode, Reload"
                     >
-                      <Icon name="globe" size={11} />
-                      <span style={{ marginLeft: '4px' }}>PC BROWSER</span>
+                      <span>MORE ▾</span>
                     </button>
-                    {onOpenInBrowser && (
-                      <button
-                        type="button"
-                        className="fav-chip"
-                        onClick={() => handleOpenInCopilotBrowser(activeTab.path)}
-                        title="Open file in Co-Pilot Browser (aim-browser)"
+                    {showMoreMenu && (
+                      <div
+                        role="menu"
+                        className="files-context-menu files-more-menu"
+                        onMouseDown={(e) => e.stopPropagation()}
                       >
-                        <Icon name="eye" size={11} />
-                        <span style={{ marginLeft: '4px' }}>CO-PILOT</span>
-                      </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="pop-item"
+                          onClick={() => {
+                            setShowMoreMenu(false);
+                            handleRevealOnHost(activeTab.path);
+                          }}
+                        >
+                          <span>Reveal in File Explorer (Windows / Linux)</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="pop-item"
+                          onClick={() => {
+                            setShowMoreMenu(false);
+                            handleOpenInLocalBrowser(activeTab.path);
+                          }}
+                        >
+                          <span>Open in Local PC Browser</span>
+                        </button>
+                        {onOpenInBrowser && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="pop-item"
+                            onClick={() => {
+                              setShowMoreMenu(false);
+                              handleOpenInCopilotBrowser(activeTab.path);
+                            }}
+                          >
+                            <span>Open in Co-Pilot Browser</span>
+                          </button>
+                        )}
+                        <div className="files-ctx-sep" />
+                        {!isMediaOrBinaryTab(activeTab) && !isSelectMode && !showMarkdownPreview && activeTab.type === 'file' && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="pop-item"
+                            onClick={() => {
+                              setShowMoreMenu(false);
+                              const ed = monacoEditorInstanceRef.current;
+                              ed?.focus?.();
+                              ed?.trigger?.('aim-more', 'actions.find', null);
+                            }}
+                          >
+                            <span>Find in File</span>
+                            <span className="ctx-shortcut">Ctrl+F</span>
+                          </button>
+                        )}
+                        {!isMediaOrBinaryTab(activeTab) && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="pop-item"
+                            onClick={() => {
+                              setShowMoreMenu(false);
+                              toggleSelectMode();
+                            }}
+                          >
+                            <span>{isSelectMode ? 'Return to Editor Mode' : 'Read-Only Select Text Mode'}</span>
+                            {isSelectMode && <span className="ctx-shortcut">Esc</span>}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="pop-item"
+                          onClick={() => {
+                            setShowMoreMenu(false);
+                            togglePinTabById(activeTab.id);
+                          }}
+                        >
+                          <span>{activeTab.pinned ? 'UNPIN TAB' : 'PIN TAB'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="pop-item"
+                          onClick={() => {
+                            setShowMoreMenu(false);
+                            reloadActiveTabFromDisk();
+                          }}
+                        >
+                          <span>Reload from Disk</span>
+                        </button>
+                      </div>
                     )}
-                    <button
-                      type="button"
-                      className="fav-chip"
-                      onClick={() => handleRevealOnHost(activeTab.path)}
-                      title="Reveal in File Explorer (Windows / Linux) & copy host paths"
-                    >
-                      <Icon name="folder" size={11} />
-                      <span style={{ marginLeft: '4px' }}>EXPLORER</span>
-                    </button>
-                    {onAttachToComposer && (
-                      <button
-                        type="button"
-                        className="fav-chip"
-                        onClick={() =>
-                          handleAttachToChat({
-                            path: activeTab.path,
-                            name: activeTab.label,
-                            isDir: false,
-                          })
-                        }
-                        title="Attach @file to Chat composer (or drag from tree)"
-                      >
-                        <Icon name="link" size={11} />
-                        <span style={{ marginLeft: '4px' }}>@CHAT</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="fav-chip"
-                      onClick={reloadActiveTabFromDisk}
-                      title="Reload latest file content from disk"
-                    >
-                      <Icon name="refresh" size={11} />
-                    </button>
-                  </>
+                  </div>
                 )}
               </div>
             </div>
           )}
 
-          <div className="file-content-area" style={{ flex: 1, minHeight: 0, display: 'flex' }}>
+          <div className="file-content-area" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
             {!activeTab ? (
-              <div className="fleet-empty-state" style={{ margin: 'auto' }}>
-                Select a file, Markdown doc, or media asset from the explorer tree to preview or edit.
+              <div className="files-welcome-stage">
+                <div className="files-welcome-emblem">
+                  <Icon name="code" size={44} />
+                </div>
+                <div className="files-welcome-shortcuts">
+                  <div className="files-welcome-row">
+                    <span>Save Active File</span>
+                    <span className="mono-kbd">Ctrl + S</span>
+                  </div>
+                  <div className="files-welcome-row">
+                    <span>Find / Replace</span>
+                    <span className="mono-kbd">Ctrl + F / H</span>
+                  </div>
+                  <div className="files-welcome-row">
+                    <span>Editor Command Palette</span>
+                    <span className="mono-kbd">F1</span>
+                  </div>
+                  <div className="files-welcome-row">
+                    <span>IDE Right-Click Menu</span>
+                    <span className="mono-kbd">Right-Click</span>
+                  </div>
+                </div>
+                <div className="files-welcome-actions">
+                  <button
+                    type="button"
+                    className="subbar-util-btn active"
+                    onClick={() => createItem(false)}
+                  >
+                    <Icon name="filePlus" size={12} />
+                    <span>NEW FILE</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="subbar-util-btn"
+                    onClick={() => createItem(true)}
+                  >
+                    <Icon name="folderPlus" size={12} />
+                    <span>NEW FOLDER</span>
+                  </button>
+                </div>
               </div>
             ) : activeTab.type === 'image' ? (
               editingImageTabId === activeTab.id ? (
@@ -2723,7 +3026,33 @@ export default function FileExplorer({
                 </div>
               </div>
             ) : isSelectMode ? (
-              <div style={{ flex: 1, height: '100%', width: '100%', position: 'relative', display: 'flex', flexDirection: 'column' }}>
+              <div
+                style={{ flex: 1, height: '100%', width: '100%', position: 'relative', display: 'flex', flexDirection: 'column', minHeight: 0 }}
+                onContextMenu={(e) => openEditorContextMenu(e, 'select')}
+              >
+                <div className="files-select-mode-banner">
+                  <span className="files-select-mode-label">
+                    READ-ONLY SELECT MODE · Drag to highlight &amp; copy text
+                  </span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                    {activeIsMarkdown && (
+                      <button
+                        type="button"
+                        className="fav-chip"
+                        onClick={() => handleSwitchViewMode('preview')}
+                      >
+                        PREVIEW
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="subbar-util-btn active"
+                      onClick={() => handleSwitchViewMode('code')}
+                    >
+                      <span>← Return to Editor</span>
+                    </button>
+                  </div>
+                </div>
                 <pre
                   ref={selectSurfaceRef}
                   className="file-select-surface"
@@ -2742,7 +3071,10 @@ export default function FileExplorer({
                 </pre>
               </div>
             ) : showMarkdownPreview ? (
-              <div className="files-md-preview">
+              <div
+                className="files-md-preview"
+                onContextMenu={(e) => openEditorContextMenu(e, 'preview')}
+              >
                 <MarkdownBody
                   key={activeTab.id}
                   content={activeTab.content}
@@ -2764,7 +3096,10 @@ export default function FileExplorer({
                 />
               </div>
             ) : activeTab.type === 'diff' ? (
-              <div style={{ flex: 1, height: '100%', width: '100%', position: 'relative' }}>
+              <div
+                style={{ flex: 1, height: '100%', width: '100%', position: 'relative', minHeight: 0 }}
+                onContextMenu={(e) => openEditorContextMenu(e, 'diff')}
+              >
                 {monacoReady ? (
                 <DiffEditor
                   height="100%"
@@ -2778,13 +3113,16 @@ export default function FileExplorer({
                     contextmenu: false,
                     automaticLayout: true,
                     fontSize: editorFontSize,
-                    wordWrap: editorWordWrap ? 'on' : 'off',
+                    wordWrap: effectiveWordWrap ? 'on' : 'off',
                   }}
                 />
                 ) : null}
               </div>
             ) : (
-              <div style={{ flex: 1, height: '100%', width: '100%', position: 'relative' }}>
+              <div
+                style={{ flex: 1, height: '100%', width: '100%', position: 'relative', minHeight: 0 }}
+                onContextMenu={(e) => openEditorContextMenu(e, 'monaco')}
+              >
                 {monacoReady ? (
                 <Editor
                   height="100%"
@@ -2799,13 +3137,25 @@ export default function FileExplorer({
                     );
                   }}
                   onMount={(editor, monaco) => {
+                    monacoEditorInstanceRef.current = editor;
                     if (editorRef) editorRef.current = editor;
                     if (monaco?.KeyMod && monaco?.KeyCode && typeof editor.addCommand === 'function') {
                       editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
                         saveActiveTabRef.current?.(false);
                       });
                     }
+                    const syncCursor = () => {
+                      setEditorCursor(getEditorSelectionSnapshot(editor));
+                    };
+                    syncCursor();
+                    const d1 = editor.onDidChangeCursorSelection?.(syncCursor);
+                    const d2 = editor.onDidChangeCursorPosition?.(syncCursor);
                     editor.onDidDispose?.(() => {
+                      d1?.dispose?.();
+                      d2?.dispose?.();
+                      if (monacoEditorInstanceRef.current === editor) {
+                        monacoEditorInstanceRef.current = null;
+                      }
                       if (editorRef && editorRef.current === editor) {
                         editorRef.current = null;
                       }
@@ -2814,7 +3164,7 @@ export default function FileExplorer({
                   options={{
                     minimap: { enabled: !splitMode },
                     contextmenu: false,
-                    wordWrap: editorWordWrap ? 'on' : 'off',
+                    wordWrap: effectiveWordWrap ? 'on' : 'off',
                     automaticLayout: true,
                     fontSize: editorFontSize,
                   }}
@@ -2822,9 +3172,103 @@ export default function FileExplorer({
                 ) : null}
               </div>
             )}
+
+            {activeTab && !isMediaOrBinaryTab(activeTab) && (
+              <div className="files-status-bar">
+                <div className="files-status-left">
+                  {activeTab.type === 'file' ? (
+                    <button
+                      type="button"
+                      className={`files-status-pill ${activeIsDirty ? 'is-dirty' : ''}`}
+                      onClick={() => saveActiveTab(false)}
+                      title="Click or press Ctrl+S to save"
+                    >
+                      {activeIsDirty ? '● Unsaved (Ctrl+S)' : saveBadge || '✓ Saved'}
+                    </button>
+                  ) : (
+                    <span className="files-status-pill">DIFF VS HEAD</span>
+                  )}
+                  {isSelectMode && (
+                    <button
+                      type="button"
+                      className="files-status-pill is-select"
+                      onClick={() => handleSwitchViewMode('code')}
+                      title="Click or press Esc to return to Editor"
+                    >
+                      SELECT TEXT MODE ×
+                    </button>
+                  )}
+                </div>
+                <div className="files-status-right">
+                  {!isSelectMode && !showMarkdownPreview && activeTab.type === 'file' && (
+                    <button
+                      type="button"
+                      className="files-status-item"
+                      onClick={() => {
+                        const ed = monacoEditorInstanceRef.current;
+                        ed?.focus?.();
+                        ed?.trigger?.('aim-status', 'editor.action.gotoLine', null);
+                      }}
+                      title="Go to Line (Ctrl+G)"
+                    >
+                      {formatCursorStatus(editorCursor)}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="files-status-item"
+                    onClick={() => setLocalWordWrap((prev) => !(prev === null ? editorWordWrap : prev))}
+                    title="Toggle Editor Word Wrap"
+                  >
+                    Wrap: {effectiveWordWrap ? 'ON' : 'OFF'}
+                  </button>
+                  <span className="files-status-item">
+                    {(activeTab.language || 'text').toUpperCase()}
+                  </span>
+                  <span className="files-status-item">UTF-8</span>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>
+
+      {editorContextMenu && activeTab && (
+        <div
+          role="menu"
+          data-testid="files-editor-context-menu"
+          className="files-context-menu editor-ctx-menu"
+          style={{ left: `${editorContextMenu.left}px`, top: `${editorContextMenu.top}px` }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          {buildEditorContextMenuSections({
+            surface: editorContextMenu.surface,
+            hasSelection: Boolean(editorContextMenu.selectedText),
+            canEdit: activeTab.type === 'file' && editorContextMenu.surface === 'monaco',
+            canSave: canSaveActiveTab,
+            canAttachToChat: Boolean(onAttachToComposer),
+            isDirty: activeIsDirty,
+          }).map((section, sIdx) => (
+            <div key={`sec-${sIdx}`}>
+              {sIdx > 0 && <div className="files-ctx-sep" />}
+              {section.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="menuitem"
+                  disabled={item.disabled}
+                  className="pop-item editor-ctx-item"
+                  onClick={() => runEditorContextAction(item.id)}
+                >
+                  <span>{item.label}</span>
+                  {item.shortcut && <span className="ctx-shortcut">{item.shortcut}</span>}
+                </button>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
 
       {treeContextMenu && (
         <div
