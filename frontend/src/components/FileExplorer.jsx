@@ -1911,24 +1911,6 @@ export default function FileExplorer({
             <Icon name="gitBranch" size={12} />
             <span>GIT DIFF ({gitStatus.files.length})</span>
           </button>
-          {activeTab && (
-            <button
-              type="button"
-              className="subbar-util-btn"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={copyActiveTabContent}
-              title={
-                isMediaOrBinaryTab(activeTab)
-                  ? 'Copy file path to clipboard'
-                  : 'Copy entire file contents to clipboard'
-              }
-            >
-              <Icon name="copyText" size={12} />
-              <span>
-                {copyBadge || (isMediaOrBinaryTab(activeTab) ? 'COPY PATH' : 'COPY ALL')}
-              </span>
-            </button>
-          )}
 
           {(coreBrainFiles.length > 0 || wikiPageFiles.length > 0) && (
             <div className="project-docs-hub-bar" role="group" aria-label="Project Docs Hub">
@@ -2037,46 +2019,68 @@ export default function FileExplorer({
           )}
         </div>
 
-        <div className="copilot-top-right">
-          {canSaveActiveTab && (
+        <div className="copilot-top-right files-top-action-row">
+          <div className="files-top-action-left">
+            {activeTab && (
+              <button
+                type="button"
+                className="subbar-util-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={copyActiveTabContent}
+                title={
+                  isMediaOrBinaryTab(activeTab)
+                    ? 'Copy file path to clipboard'
+                    : 'Copy entire file contents to clipboard'
+                }
+              >
+                <Icon name="copyText" size={12} />
+                <span>
+                  {copyBadge || (isMediaOrBinaryTab(activeTab) ? 'COPY PATH' : 'COPY ALL')}
+                </span>
+              </button>
+            )}
+            {canSaveActiveTab && (
+              <button
+                id="save-btn"
+                type="button"
+                className={`subbar-util-btn active ${activeIsDirty ? 'is-dirty' : ''}`}
+                onClick={() => saveActiveTab(false)}
+                title="Save active file to disk (Ctrl+S / Cmd+S · HTTP 409 mtime guarded)"
+              >
+                <Icon name="check" size={12} />
+                <span>{formatSaveButtonLabel(saveBadge, activeIsDirty, true)}</span>
+              </button>
+            )}
+          </div>
+          <div className="files-top-action-right">
             <button
-              id="save-btn"
               type="button"
-              className={`subbar-util-btn active ${activeIsDirty ? 'is-dirty' : ''}`}
-              onClick={() => saveActiveTab(false)}
-              title="Save active file to disk (Ctrl+S / Cmd+S · HTTP 409 mtime guarded)"
+              className={`pane-full-upgrade-btn desktop-only ${!splitMode ? 'is-full' : ''}`}
+              onClick={onToggleSplitMode}
+              title={splitMode ? 'Upgrade Files to Full View' : 'Return Files to Split Screen'}
             >
-              <Icon name="check" size={12} />
-              <span>{formatSaveButtonLabel(saveBadge, activeIsDirty, true)}</span>
+              <Icon name={splitMode ? 'maximize' : 'split'} size={12} />
+              <span>{splitMode ? 'FULL VIEW' : 'SPLIT VIEW'}</span>
             </button>
-          )}
-          <button
-            type="button"
-            className={`pane-full-upgrade-btn desktop-only ${!splitMode ? 'is-full' : ''}`}
-            onClick={onToggleSplitMode}
-            title={splitMode ? 'Upgrade Files to Full View' : 'Return Files to Split Screen'}
-          >
-            <Icon name={splitMode ? 'maximize' : 'split'} size={12} />
-            <span>{splitMode ? 'FULL VIEW' : 'SPLIT VIEW'}</span>
-          </button>
-          <button
-            type="button"
-            className={`ghost-btn ${!treeCollapsed ? 'active' : ''}`}
-            style={{ height: '26px', padding: '0 7px' }}
-            onClick={toggleTreeRail}
-            title={treeCollapsed ? 'Show File Explorer Sidebar' : 'Collapse File Explorer Sidebar'}
-          >
-            <Icon name="menu" size={14} />
-          </button>
-          <button
-            type="button"
-            className="ghost-btn"
-            style={{ height: '26px', padding: '0 6px' }}
-            onClick={onClose}
-            title="Close Files Explorer"
-          >
-            <Icon name="close" size={14} />
-          </button>
+            <button
+              type="button"
+              className={`ghost-btn ${!treeCollapsed ? 'active' : ''}`}
+              style={{ height: '26px', padding: '0 7px' }}
+              onClick={toggleTreeRail}
+              title={treeCollapsed ? 'Show File Explorer Sidebar' : 'Collapse File Explorer Sidebar'}
+            >
+              <Icon name="menu" size={14} />
+            </button>
+            <button
+              type="button"
+              className="ghost-btn"
+              style={{ height: '26px', padding: '0 6px' }}
+              onClick={onClose}
+              title="Close Files Explorer"
+            >
+              <Icon name="close" size={14} />
+            </button>
+          </div>
         </div>
       </div>
 

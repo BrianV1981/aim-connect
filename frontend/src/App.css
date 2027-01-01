@@ -4144,6 +4144,26 @@ mark.find-hit-mark.active-hit {
   margin-left: auto;
 }
 
+.files-top-action-row {
+  flex: 1 0 100%;
+  width: 100%;
+  margin-left: 0;
+  justify-content: space-between;
+}
+
+.files-top-action-left,
+.files-top-action-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.files-top-action-right {
+  margin-left: auto;
+}
+
 .cp-action-icon-btn {
   position: relative;
   width: 27px;

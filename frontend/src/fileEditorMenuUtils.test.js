@@ -116,11 +116,16 @@ test('FileExplorer and App.css wire VS Code editor context menu, Select Mode exi
   assert.match(appCss, /\.files-select-mode-banner/);
   assert.match(appCss, /\.editor-ctx-menu/);
 
-  const topLeftIdx = explorerJsx.indexOf('className="copilot-top-left"');
-  const topRightIdx = explorerJsx.indexOf('className="copilot-top-right"');
+  const actionRowIdx = explorerJsx.indexOf('files-top-action-row');
+  const actionLeftIdx = explorerJsx.indexOf('files-top-action-left');
+  const actionRightIdx = explorerJsx.indexOf('files-top-action-right');
   const copyAllIdx = explorerJsx.indexOf('onClick={copyActiveTabContent}');
   assert.ok(
-    topLeftIdx !== -1 && topRightIdx !== -1 && copyAllIdx > topLeftIdx && copyAllIdx < topRightIdx,
-    'COPY ALL button must render inside .copilot-top-left favoring the left side (#436)'
+    actionRowIdx !== -1 &&
+      actionLeftIdx > actionRowIdx &&
+      copyAllIdx > actionLeftIdx &&
+      copyAllIdx < actionRightIdx,
+    'COPY ALL button must sit on the left side of .files-top-action-row (same row as FULL VIEW / menu / close) (#437)'
   );
+  assert.match(appCss, /\.files-top-action-row\s*\{[^}]*justify-content:\s*space-between/);
 });
