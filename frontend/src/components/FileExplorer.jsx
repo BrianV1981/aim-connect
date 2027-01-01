@@ -44,6 +44,12 @@ import {
   orderFileTabs,
   togglePinFileTab,
 } from '../fileTabUtils';
+import {
+  formatSaveButtonLabel,
+  isFileSaveShortcut,
+  isTabDirty,
+  shouldShowFileSaveButton,
+} from '../fileSaveUtils';
 
 const MAX_TABS = 20;
 
@@ -1232,11 +1238,35 @@ export default function FileExplorer({
         setSaveBadge('SAVED ✓');
         setTimeout(() => setSaveBadge(''), 1800);
         loadGitStatus();
+      } else {
+        showExplorerToast(`Save failed: ${data?.error || data?.detail || `HTTP ${res.status}`}`);
       }
     } catch (e) {
       console.error('Failed to save file', e);
+      showExplorerToast(`Save failed: ${e.message || 'Network error'}`);
     }
   };
+
+  const saveActiveTabRef = useRef(saveActiveTab);
+  saveActiveTabRef.current = saveActiveTab;
+
+  useEffect(() => {
+    if (!isOpen || activeTab?.type !== 'file') return;
+    const handleSaveKeyDown = (e) => {
+      if (!isFileSaveShortcut(e)) return;
+      const insideExplorer = Boolean(
+        explorerPaneRef.current &&
+          document.activeElement &&
+          explorerPaneRef.current.contains(document.activeElement)
+      );
+      if (!insideExplorer && !isTabDirty(activeTab)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      saveActiveTabRef.current?.(false);
+    };
+    window.addEventListener('keydown', handleSaveKeyDown, true);
+    return () => window.removeEventListener('keydown', handleSaveKeyDown, true);
+  }, [isOpen, activeTab]);
 
   const closeTab = (e, tabId) => {
     e.stopPropagation();
@@ -1273,18 +1303,29 @@ export default function FileExplorer({
   const createItemInDir = async (targetDir, isDir) => {
     if (!targetDir) return;
     const name = window.prompt(`New ${isDir ? 'Folder' : 'File'} Name in ${targetDir.split('/').pop() || '/'}:`);
-    if (!name) return;
+    const cleanName = (name || '').trim();
+    if (!cleanName) return;
+    const createdPath = `${targetDir.replace(/\/+$/, '')}/${cleanName}`;
     try {
-      await fetch('/api/file', {
+      const res = await fetch('/api/file', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: `${targetDir}/${name}`, is_dir: isDir }),
+        body: JSON.stringify({ path: createdPath, is_dir: isDir }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showExplorerToast(data?.error || data?.detail || `Failed to create ${isDir ? 'folder' : 'file'}`);
+        return;
+      }
       setExpandedDirs((prev) => ({ ...prev, [targetDir]: true }));
       await fetchDirectoryEntries(targetDir);
       loadGitStatus();
+      if (!isDir) {
+        await openFileTab(createdPath, cleanName, { forceCode: true });
+      }
     } catch (e) {
       console.error(e);
+      showExplorerToast(`Create failed: ${e.message || 'Network error'}`);
     }
   };
 
@@ -1622,6 +1663,8 @@ export default function FileExplorer({
   };
 
   const activeIsMarkdown = Boolean(activeTab?.type === 'file' && isMarkdownPath(activeTab.path));
+  const activeIsDirty = isTabDirty(activeTab);
+  const canSaveActiveTab = shouldShowFileSaveButton(activeTab, activeIsMarkdown, mdViewMode);
   const showMarkdownPreview = activeIsMarkdown && mdViewMode === 'preview' && !isSelectMode;
 
   return (
@@ -1763,16 +1806,16 @@ export default function FileExplorer({
         </div>
 
         <div className="copilot-top-right">
-          {activeTab?.type === 'file' && (!activeIsMarkdown || mdViewMode === 'code') && (
+          {canSaveActiveTab && (
             <button
               id="save-btn"
               type="button"
-              className="subbar-util-btn active"
+              className={`subbar-util-btn active ${activeIsDirty ? 'is-dirty' : ''}`}
               onClick={() => saveActiveTab(false)}
-              title="Save active file to disk (HTTP 409 mtime guarded)"
+              title="Save active file to disk (Ctrl+S / Cmd+S · HTTP 409 mtime guarded)"
             >
               <Icon name="check" size={12} />
-              <span>{saveBadge || 'SAVE'}</span>
+              <span>{formatSaveButtonLabel(saveBadge, activeIsDirty, true)}</span>
             </button>
           )}
           {activeTab && (
@@ -2204,6 +2247,20 @@ export default function FileExplorer({
               </div>
 
               <div className="files-breadcrumb-actions">
+                {canSaveActiveTab && (
+                  <button
+                    type="button"
+                    className={`fav-chip files-save-btn ${activeIsDirty ? 'is-dirty' : ''}`}
+                    onClick={() => saveActiveTab(false)}
+                    title="Save active file to disk (Ctrl+S / Cmd+S · HTTP 409 mtime guarded)"
+                  >
+                    <Icon name="check" size={11} />
+                    <span style={{ marginLeft: '4px' }}>
+                      {formatSaveButtonLabel(saveBadge, activeIsDirty, false)}
+                    </span>
+                  </button>
+                )}
+
                 {activeTab && (
                   <button
                     type="button"
@@ -2741,8 +2798,13 @@ export default function FileExplorer({
                       prev.map((t) => (t.id === activeTab.id ? { ...t, content: nextVal } : t))
                     );
                   }}
-                  onMount={(editor) => {
+                  onMount={(editor, monaco) => {
                     if (editorRef) editorRef.current = editor;
+                    if (monaco?.KeyMod && monaco?.KeyCode && typeof editor.addCommand === 'function') {
+                      editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+                        saveActiveTabRef.current?.(false);
+                      });
+                    }
                     editor.onDidDispose?.(() => {
                       if (editorRef && editorRef.current === editor) {
                         editorRef.current = null;

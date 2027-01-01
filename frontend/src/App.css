@@ -4840,6 +4840,31 @@ mark.find-hit-mark.active-hit {
   margin-left: auto;
 }
 
+.files-save-btn {
+  display: inline-flex;
+  align-items: center;
+  font-weight: 700;
+  border-color: rgba(var(--accent-rgb), 0.52);
+  background: rgba(var(--accent-rgb), 0.14);
+  color: var(--accent);
+}
+
+.files-save-btn.is-dirty,
+.subbar-util-btn.is-dirty {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg-term);
+  font-weight: 700;
+  box-shadow: 0 0 12px rgba(var(--accent-rgb), 0.45);
+}
+
+.files-save-btn.is-dirty:hover,
+.subbar-util-btn.is-dirty:hover {
+  filter: brightness(1.08);
+  background: var(--accent);
+  color: var(--bg-term);
+}
+
 .breadcrumb-seg-btn {
   border: none;
   background: transparent;
