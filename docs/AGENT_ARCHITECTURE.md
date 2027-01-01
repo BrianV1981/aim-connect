@@ -2,7 +2,7 @@
 
 > **MANDATE:** Read this architectural reference before modifying backend routes, WebSocket handlers, or frontend state managers. AIM-Connect bridges a Python FastAPI control plane, a React 19 + Vite SPA (`xterm.js` + locally bundled `monaco-editor`), system `tmux` / PTY processes, Chrome DevTools Protocol (`:9222`), and optional Bubblewrap (`bwrap`) sandboxes.
 
-> **Last Updated:** 2026-12-10 (`v2.0.2` — Post-`#360`/`#362`–`#367` Release & Documentation Sync)
+> **Last Updated:** 2027-01-01 (`v2.1.0` — Post-`#368`–`#438` Release & Documentation Sync; supersedes `v2.0.2`)
 
 ---
 

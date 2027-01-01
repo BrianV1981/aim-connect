@@ -32,7 +32,7 @@ def test_vite_scaffold_leftovers_removed_and_version_synced_to_v2():
     assert "AIM-Connect" in fe_readme
 
     version_txt = (WORKTREE_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    assert version_txt.startswith("v2.0.")
+    assert version_txt.startswith("v2.")
 
     pkg = json.loads((WORKTREE_ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))
     assert pkg["version"] == version_txt.lstrip("v")

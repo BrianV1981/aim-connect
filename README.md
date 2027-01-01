@@ -1,5 +1,6 @@
 # AIM-Connect
 
+[![Release v2.1.0](https://img.shields.io/badge/Release-v2.1.0-00FFA3.svg?style=flat-square&labelColor=050505)](https://github.com/BrianV1981/aim-connect/releases/latest)
 [![Apache-2.0 License](https://img.shields.io/badge/License-Apache_2.0-00FFA3.svg?style=flat-square&labelColor=050505)](LICENSE)
 [![Try Interactive Demo](https://img.shields.io/badge/LIVE_DEMO-Interactive_Browser_Preview-00FFA3?style=for-the-badge&logo=googlechrome&logoColor=050505&labelColor=050505)](https://brianv1981.github.io/aim-connect/)
 [![Buy Me A Coffee](https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png)](https://buymeacoffee.com/brianv1981)
@@ -25,6 +26,14 @@ git clone https://github.com/BrianV1981/aim-connect.git && cd aim-connect
 ```
 
 On first launch, `./startup.sh` prints your **TOTP QR code**, **Admin Password**, and **Passphrase** once in your terminal—save all three before closing the window (`rm backend/passphrase.hash && ./startup.sh` regenerates a lost factor on the host TTY).
+
+### 🔄 Upgrading an Existing Install
+
+```bash
+git pull origin master
+./scripts/quickstart.sh          # rebuilds frontend bundle & syncs Python dependencies
+./backend/restart_server.sh      # recycles :8000 safely (systemd KillMode=process preserves all tmux sessions)
+```
 
 <p align="center">
   <img src="docs/screenshots/safe-boot-restore.gif" alt="Cold-boot Safe Mode -> Selective Session Restore -> Exact CLI Conversation Resume" width="880" />

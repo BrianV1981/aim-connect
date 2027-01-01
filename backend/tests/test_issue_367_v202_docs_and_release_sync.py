@@ -6,19 +6,20 @@ WORKTREE_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_v202_version_manifests_and_changelog_cover_post_v201_commits():
-    """#367: VERSION, package.json, package-lock.json, and CHANGELOG.md align on v2.0.2 and cover #360/#362–#366."""
+    """#367: VERSION, package.json, package-lock.json align on latest v2.x release and CHANGELOG.md retains v2.0.2 (#360/#362–#366)."""
     version_txt = (WORKTREE_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    assert version_txt == "v2.0.2"
+    assert version_txt.startswith("v2.")
+    expected_semver = version_txt.lstrip("v")
 
     pkg = json.loads((WORKTREE_ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))
-    assert pkg["version"] == "2.0.2"
+    assert pkg["version"] == expected_semver
 
     pkg_lock = json.loads((WORKTREE_ROOT / "frontend" / "package-lock.json").read_text(encoding="utf-8"))
-    assert pkg_lock["version"] == "2.0.2"
-    assert pkg_lock.get("packages", {}).get("", {}).get("version") == "2.0.2"
+    assert pkg_lock["version"] == expected_semver
+    assert pkg_lock.get("packages", {}).get("", {}).get("version") == expected_semver
 
     changelog = (WORKTREE_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert changelog.splitlines()[4].startswith("## [v2.0.2]")
+    assert "## [v2.0.2]" in changelog
     for needle in ("#360", "#362", "#363", "#364", "#365", "#366", "KillMode=process", "PATCH /api/sessions"):
         assert needle in changelog, f"CHANGELOG.md [v2.0.2] missing {needle!r}"
 

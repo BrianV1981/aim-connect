@@ -51,7 +51,7 @@ const SHOWCASE_NODES = [
     tokens_limit: 1_000_000,
     has_browser_lease: true,
     browser_tab_id: 'tab-connect',
-    preview: 'Dual-use fleet cockpit v2.0.2 — 6 themes, Image Markup Editor, Co-Pilot Pin/Mute & CDP :9222',
+    preview: 'Dual-use fleet cockpit v2.1.0 — VS Code File Browser, 6 themes, Image Markup Editor, Co-Pilot Pin/Mute & CDP :9222',
     spoken: 'AIM Connect cockpit is online with 12 active tmux sessions and Co-Pilot Browser ready.',
   },
   {
@@ -117,7 +117,7 @@ const SHOWCASE_NODES = [
       title: 'AGENT QUESTION',
       question: 'Which deployment target should I ship this release to?',
       details: [
-        'aim-connect v2.0.2 · 618+ tests green · clean worktree',
+        'aim-connect v2.1.0 · 837+ tests green · clean worktree',
         'Choose a numbered Prompt Card or press 4 to write a custom answer.',
       ],
       multi_select: false,
