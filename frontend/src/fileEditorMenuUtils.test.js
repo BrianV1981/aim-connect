@@ -115,4 +115,12 @@ test('FileExplorer and App.css wire VS Code editor context menu, Select Mode exi
   assert.match(appCss, /\.files-status-bar/);
   assert.match(appCss, /\.files-select-mode-banner/);
   assert.match(appCss, /\.editor-ctx-menu/);
+
+  const topLeftIdx = explorerJsx.indexOf('className="copilot-top-left"');
+  const topRightIdx = explorerJsx.indexOf('className="copilot-top-right"');
+  const copyAllIdx = explorerJsx.indexOf('onClick={copyActiveTabContent}');
+  assert.ok(
+    topLeftIdx !== -1 && topRightIdx !== -1 && copyAllIdx > topLeftIdx && copyAllIdx < topRightIdx,
+    'COPY ALL button must render inside .copilot-top-left favoring the left side (#436)'
+  );
 });

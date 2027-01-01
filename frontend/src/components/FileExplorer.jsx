@@ -1911,6 +1911,24 @@ export default function FileExplorer({
             <Icon name="gitBranch" size={12} />
             <span>GIT DIFF ({gitStatus.files.length})</span>
           </button>
+          {activeTab && (
+            <button
+              type="button"
+              className="subbar-util-btn"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={copyActiveTabContent}
+              title={
+                isMediaOrBinaryTab(activeTab)
+                  ? 'Copy file path to clipboard'
+                  : 'Copy entire file contents to clipboard'
+              }
+            >
+              <Icon name="copyText" size={12} />
+              <span>
+                {copyBadge || (isMediaOrBinaryTab(activeTab) ? 'COPY PATH' : 'COPY ALL')}
+              </span>
+            </button>
+          )}
 
           {(coreBrainFiles.length > 0 || wikiPageFiles.length > 0) && (
             <div className="project-docs-hub-bar" role="group" aria-label="Project Docs Hub">
@@ -2030,24 +2048,6 @@ export default function FileExplorer({
             >
               <Icon name="check" size={12} />
               <span>{formatSaveButtonLabel(saveBadge, activeIsDirty, true)}</span>
-            </button>
-          )}
-          {activeTab && (
-            <button
-              type="button"
-              className="subbar-util-btn"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={copyActiveTabContent}
-              title={
-                isMediaOrBinaryTab(activeTab)
-                  ? 'Copy file path to clipboard'
-                  : 'Copy entire file contents to clipboard'
-              }
-            >
-              <Icon name="copyText" size={12} />
-              <span>
-                {copyBadge || (isMediaOrBinaryTab(activeTab) ? 'COPY PATH' : 'COPY ALL')}
-              </span>
             </button>
           )}
           <button
