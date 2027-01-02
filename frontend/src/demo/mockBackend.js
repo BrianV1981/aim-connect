@@ -177,12 +177,30 @@ const SHOWCASE_NODES = [
     vessel: 'opencode',
     badge: 'OC',
     status: 'IDLE',
-    branch: 'feat/remotion-60fps',
-    tokens_used: 71_000,
-    tokens_limit: 200_000,
+    branch: 'main',
+    os_mode: 'joshua-vessel',
+    controlled_memory: true,
+    model: 'deepseek/deepseek-v4-flash',
+    model_short: 'deepseek-v4-flash',
+    tokens_used: 184_000,
+    tokens_limit: 1_000_000,
+    vessel_meta: {
+      vessel_name: 'Concierge Vessel Seat',
+      template: 'concierge',
+      context_window: 1_000_000,
+      warn_tokens: 300_000,
+      cliff_tokens: 500_000,
+      two_tier_autonomy: true,
+      gen_number: 3,
+      handoff_armed: false,
+      message_count: 42,
+      wiki_page_count: 9,
+      default_harness: 'opencode',
+      default_provider: 'deepseek',
+    },
     has_browser_lease: false,
-    preview: 'Rendered safe-boot-restore.gif hero loop at crisp 1280x720',
-    spoken: 'Hero animation loop rendered cleanly.',
+    preview: 'Controlled Autopilot Seat (GEN #3 · OpenCode + DeepSeek) — profile.md & 9 wiki pages synced automatically',
+    spoken: 'Concierge vessel seat generation three is active with automatic memory consolidation.',
   },
   {
     name: 'tbsoftwash-academy',
@@ -474,7 +492,14 @@ function buildFleetPayload(state) {
       path: `/workspace/${n.name}`,
       repo_name: n.name,
       branch: n.branch,
-      is_worktree: n.branch.startsWith('fix/') || n.branch.startsWith('feat/'),
+      is_worktree:
+        n.os_mode !== 'joshua-vessel' &&
+        (n.branch.startsWith('fix/') || n.branch.startsWith('feat/')),
+      os_mode: n.os_mode || (n.vessel === 'service' ? 'standard' : 'joshua'),
+      controlled_memory: Boolean(n.controlled_memory),
+      vessel_meta: n.vessel_meta || null,
+      model: n.model || '',
+      model_short: n.model_short || '',
       model_label: n.model_label || '',
       effort_label: n.effort_label || '',
       background_tasks: Array.isArray(n.background_tasks) ? n.background_tasks : [],
@@ -482,7 +507,18 @@ function buildFleetPayload(state) {
       tokens_limit: n.tokens_limit,
       context_pct: pct,
       compaction_count: 0,
-      tier: pct >= 28 ? 'critical' : pct >= 22 ? 'warning' : 'normal',
+      tier:
+        n.os_mode === 'joshua-vessel'
+          ? n.tokens_used >= (n.vessel_meta?.cliff_tokens || 500_000)
+            ? 'critical'
+            : n.tokens_used >= (n.vessel_meta?.warn_tokens || 300_000) || n.vessel_meta?.handoff_armed
+              ? 'warning'
+              : 'normal'
+          : pct >= 28
+            ? 'critical'
+            : pct >= 22
+              ? 'warning'
+              : 'normal',
       preview: n.preview,
       thinking_activity: n.status === 'THINKING' ? n.thinking_activity || null : null,
       spoken_summary: n.spoken || '',
@@ -1032,6 +1068,8 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
   if (path === '/api/workspace/context') {
     const sess = parsed.searchParams.get('session') || 'aim-connect';
     const root = `/workspace/${sess}`;
+    const targetNode = state.nodes.find((n) => n.name === sess);
+    const isVessel = targetNode?.os_mode === 'joshua-vessel';
     if (!state.filesByPath[`${root}/README.md`]) {
       state.filesByPath[`${root}/README.md`] = {
         content: `# ${sess}\n\nInteractive showcase workspace for **${sess}**.\n`,
@@ -1039,6 +1077,29 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
         mtime: 1733076000,
       };
     }
+    if (isVessel) {
+      if (!state.filesByPath[`${root}/VESSEL.md`]) {
+        state.filesByPath[`${root}/VESSEL.md`] = {
+          content: `# ${sess} — Vessel Capability Card\n\n- **Mode:** Controlled Autopilot (\`--mode vessel\`)\n- **Runtime:** OpenCode + DeepSeek API\n- **Baton-Relay:** 300k warn / 500k auto-rollover (no manual \`/handoff\` or \`/wiki\`)\n`,
+          language: 'markdown',
+          mtime: 1733076000,
+        };
+      }
+      if (!state.filesByPath[`${root}/profile.md`]) {
+        state.filesByPath[`${root}/profile.md`] = {
+          content: `# Operator Profile\n\n- **Focus:** Controlled autopilot concierge seat\n- **Autonomy:** Two-Tier guardrails enabled\n`,
+          language: 'markdown',
+          mtime: 1733076000,
+        };
+      }
+    }
+    const brainFiles = isVessel
+      ? [
+          { label: 'VESSEL.md', category: 'vessel', path: `${root}/VESSEL.md`, exists: true },
+          { label: 'profile.md', category: 'profile', path: `${root}/profile.md`, exists: true },
+          { label: 'README.md', category: 'readme', path: `${root}/README.md`, exists: true },
+        ]
+      : [{ label: 'README.md', category: 'readme', path: `${root}/README.md`, exists: true }];
     return {
       status: 200,
       body: {
@@ -1046,7 +1107,10 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
         pane_path: root,
         repo_root: root,
         main_repo_root: root,
-        brain_files: [{ label: 'README.md', path: `${root}/README.md` }],
+        os_mode: isVessel ? 'joshua-vessel' : 'joshua',
+        controlled_memory: isVessel,
+        vessel_meta: targetNode?.vessel_meta || null,
+        brain_files: brainFiles,
       },
     };
   }

@@ -13,6 +13,7 @@ import AuthScreen from './components/AuthScreen';
 import DeleteSessionModal from './components/DeleteSessionModal';
 import FleetSidebar from './components/FleetSidebar';
 import { formatUnreadDocumentTitle, reconcileUnreadSessions } from './fleetFilterUtils';
+import { isJoshuaVesselItem } from './vesselModeUtils';
 import {
   applyMacroImport,
   createApiFetchInterceptor,
@@ -3639,6 +3640,10 @@ function App() {
           onKillSession={killSession}
           onRenameSession={renameSession}
           onSendSessionCommand={sendSessionCommand}
+          onOpenWorkspaceDoc={(sess, absPath) => {
+            if (sess && sess !== activeSession) switchToSession(sess);
+            handleOpenFileFromChat(absPath);
+          }}
         />
 
         <div
@@ -4809,6 +4814,7 @@ function App() {
           </div>
           <Keyboard
             mode={keyboardMode}
+            hideHandoffKey={isJoshuaVesselItem(fleet.find((f) => f.session_name === activeSession))}
             onChangeMode={(nextMode) => {
               setKeyboardMode(nextMode);
               localStorage.setItem('aim-kb-mode', nextMode);
@@ -5094,6 +5100,10 @@ function App() {
         onKillSession={killSession}
         onSendSessionCommand={sendSessionCommand}
         onSendRawCommand={sendCommand}
+        onOpenWorkspaceDoc={(sess, absPath) => {
+          if (sess && sess !== activeSession) switchToSession(sess);
+          handleOpenFileFromChat(absPath);
+        }}
         onToggleFiles={() => selectWorkspaceTool('files')}
         onToggleBrowser={() => selectWorkspaceTool('browser')}
         onToggleFleetSidebar={toggleFleetSidebar}

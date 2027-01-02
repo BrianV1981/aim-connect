@@ -29,6 +29,7 @@ from opencode_skills import (
     find_opencode_command_wrapper,
     sync_opencode_command_wrappers,
 )
+from workspace_mode import VESSEL_HIDDEN_SLASH_SKILLS, detect_workspace_os_mode
 from routes_files import _find_repo_roots, _resolve_session_cwd, secure_path
 from harness_registry import HARNESS_ID_BY_ALIAS, VESSEL_BADGE_BY_ID, claude_project_slug
 import pane_sessions
@@ -2737,6 +2738,8 @@ def get_session_slash_commands(session_name: str, vessel: str = Query("")):
         cwd_path = _resolve_session_cwd(session=session_name)
     except Exception:
         cwd_path = ""
+    mode_info = detect_workspace_os_mode(cwd_path)
+    is_vessel_seat = mode_info["os_mode"] == "joshua-vessel"
 
     commands: list[dict[str, str]] = []
     seen_cmds: set[str] = set()
@@ -2747,7 +2750,7 @@ def get_session_slash_commands(session_name: str, vessel: str = Query("")):
     for b in _BUILTIN_SLASH_COMMANDS.get(resolved_vessel, _BUILTIN_SLASH_COMMANDS["agy"]):
         cmd_str = b["cmd"]
         key = cmd_str.lower()
-        if key in seen_cmds:
+        if key in seen_cmds or (is_vessel_seat and key in VESSEL_HIDDEN_SLASH_SKILLS):
             continue
         seen_cmds.add(key)
         commands.append(
@@ -2763,7 +2766,7 @@ def get_session_slash_commands(session_name: str, vessel: str = Query("")):
     if resolved_vessel == "opencode":
         for c_entry in discover_opencode_custom_commands(HOME_DIR, cwd_path):
             key = c_entry["cmd"].lower()
-            if key in seen_cmds:
+            if key in seen_cmds or (is_vessel_seat and key in VESSEL_HIDDEN_SLASH_SKILLS):
                 continue
             seen_cmds.add(key)
             custom_cmd_entries.append(c_entry)
@@ -2784,7 +2787,7 @@ def get_session_slash_commands(session_name: str, vessel: str = Query("")):
             clean_skill_name = skill_name.lstrip("/")
             cmd_str = f"/{clean_skill_name}"
             key = cmd_str.lower()
-            if key in seen_cmds:
+            if key in seen_cmds or (is_vessel_seat and key in VESSEL_HIDDEN_SLASH_SKILLS):
                 continue
             seen_cmds.add(key)
             item_payload: dict = {
@@ -2804,6 +2807,7 @@ def get_session_slash_commands(session_name: str, vessel: str = Query("")):
     return {
         "session": session_name,
         "vessel": resolved_vessel,
+        "os_mode": mode_info["os_mode"],
         "commands": commands,
     }
 

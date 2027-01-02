@@ -1313,7 +1313,11 @@ def discover_git_repos(
                 continue
 
             entry_path = Path(entry.path)
-            if (entry_path / ".git").exists():
+            if (
+                (entry_path / ".git").exists()
+                or (entry_path / "config" / "vessel.json").is_file()
+                or ((entry_path / "VESSEL.md").is_file() and (entry_path / "profile.md").is_file())
+            ):
                 resolved = str(entry_path.resolve())
                 if resolved not in seen_paths:
                     seen_paths.add(resolved)
@@ -1380,6 +1384,10 @@ def discover_git_repos(
             if r_path.startswith(home_prefix + os.sep) or r_path == home_prefix
             else r_path
         )
+        from workspace_mode import detect_workspace_os_mode
+
+        mode_info = detect_workspace_os_mode(resolved_path)
+        v_meta = mode_info.get("vessel_meta") or {}
         items.append(
             {
                 "name": r_name,
@@ -1388,6 +1396,9 @@ def discover_git_repos(
                 "short_path": short_path,
                 "active": canonical_session is not None,
                 "aliases": aliases,
+                "os_mode": mode_info["os_mode"],
+                "default_harness": mode_info["default_harness"],
+                "vessel_template": v_meta.get("template", "") if mode_info["os_mode"] == "joshua-vessel" else "",
             }
         )
 

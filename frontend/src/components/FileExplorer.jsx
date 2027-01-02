@@ -1914,9 +1914,16 @@ export default function FileExplorer({
 
           {(coreBrainFiles.length > 0 || wikiPageFiles.length > 0) && (
             <div className="project-docs-hub-bar" role="group" aria-label="Project Docs Hub">
-              <span className="project-docs-hub-badge" title="Project Docs & Memory Wiki Hub">
+              <span
+                className="project-docs-hub-badge"
+                title={
+                  workspaceCtx?.os_mode === 'joshua-vessel'
+                    ? 'Controlled J.O.S.H.U.A. Vessel Seat Memory (VESSEL.md, profile.md, auto-managed HANDOFF.md & memory-wiki/)'
+                    : 'Project Docs & Memory Wiki Hub'
+                }
+              >
                 <Icon name="bookOpen" size={12} />
-                <span>DOCS</span>
+                <span>{workspaceCtx?.os_mode === 'joshua-vessel' ? 'DOCS · VESSEL' : 'DOCS'}</span>
               </span>
 
               {docsSingleTabMode && (

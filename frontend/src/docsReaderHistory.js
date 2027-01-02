@@ -3,6 +3,8 @@ export const MAX_DOCS_HISTORY = 50;
 
 export function formatBrainChipLabel(rawLabel) {
   const clean = String(rawLabel || '').trim();
+  if (clean === 'VESSEL.md') return 'VESSEL';
+  if (clean === 'profile.md') return 'PROFILE';
   if (clean === 'README.md') return 'README';
   if (clean === 'HANDOFF.md') return 'HANDOFF';
   if (clean === 'AGENTS.md') return 'AGENTS';

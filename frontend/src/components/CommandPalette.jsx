@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import Icon from './Icons';
 import { COLOR_THEMES } from '../themeCatalog';
+import { isJoshuaVesselItem, resolveVesselTelemetry } from '../vesselModeUtils';
 
 function fuzzyMatch(query, text) {
   if (!query) return true;
@@ -32,6 +33,7 @@ export default function CommandPalette({
   onKillSession,
   onSendSessionCommand,
   onSendRawCommand,
+  onOpenWorkspaceDoc,
   onToggleFiles,
   onToggleBrowser,
   onToggleFleetSidebar,
@@ -176,30 +178,59 @@ export default function CommandPalette({
 
     // 2. JOSHUA ACTIONS
     if (activeSession) {
-      items.push({
-        id: 'joshua:wiki',
-        category: 'JOSHUA ACTIONS',
-        label: `Inject /aim-memory-wiki into ${activeSession}`,
-        keywords: 'wiki memory ingest checkpoint joshua skill',
-        badge: '30% RULE',
-        action: () => onSendSessionCommand?.(activeSession, '/aim-memory-wiki'),
-      });
-      items.push({
-        id: 'joshua:handoff',
-        category: 'JOSHUA ACTIONS',
-        label: `Inject /aim-handoff into ${activeSession}`,
-        keywords: 'handoff baton pass relay amnesia joshua skill',
-        badge: '30% RULE',
-        action: () => onSendSessionCommand?.(activeSession, '/aim-handoff'),
-      });
-      items.push({
-        id: 'joshua:board',
-        category: 'JOSHUA ACTIONS',
-        label: `Run ./aim projects board in ${activeSession}`,
-        keywords: 'projects board kanban github issues',
-        badge: 'GITOPS',
-        action: () => onSendSessionCommand?.(activeSession, './aim projects board'),
-      });
+      const activeFleetItem = (fleet || []).find((f) => f.session_name === activeSession);
+      const isActiveVesselSeat = isJoshuaVesselItem(activeFleetItem);
+      if (isActiveVesselSeat) {
+        const vesselInfo = resolveVesselTelemetry(activeFleetItem);
+        const seatPath = String(activeFleetItem?.path || '').replace(/\/+$/, '');
+        items.push({
+          id: 'vessel:card',
+          category: 'JOSHUA ACTIONS',
+          label: `Open VESSEL.md Capability Card (${activeSession})`,
+          keywords: 'vessel capability card scope guardrails autopilot seat',
+          badge: `GEN #${vesselInfo.genNumber}`,
+          action: () =>
+            seatPath && onOpenWorkspaceDoc
+              ? onOpenWorkspaceDoc(activeSession, `${seatPath}/VESSEL.md`)
+              : onToggleFiles?.(),
+        });
+        items.push({
+          id: 'vessel:profile',
+          category: 'JOSHUA ACTIONS',
+          label: `Open profile.md Operator Memory (${activeSession})`,
+          keywords: 'vessel profile operator memory preferences autopilot',
+          badge: 'AUTO-MEM',
+          action: () =>
+            seatPath && onOpenWorkspaceDoc
+              ? onOpenWorkspaceDoc(activeSession, `${seatPath}/profile.md`)
+              : onToggleFiles?.(),
+        });
+      } else {
+        items.push({
+          id: 'joshua:wiki',
+          category: 'JOSHUA ACTIONS',
+          label: `Inject /aim-memory-wiki into ${activeSession}`,
+          keywords: 'wiki memory ingest checkpoint joshua skill',
+          badge: '30% RULE',
+          action: () => onSendSessionCommand?.(activeSession, '/aim-memory-wiki'),
+        });
+        items.push({
+          id: 'joshua:handoff',
+          category: 'JOSHUA ACTIONS',
+          label: `Inject /aim-handoff into ${activeSession}`,
+          keywords: 'handoff baton pass relay amnesia joshua skill',
+          badge: '30% RULE',
+          action: () => onSendSessionCommand?.(activeSession, '/aim-handoff'),
+        });
+        items.push({
+          id: 'joshua:board',
+          category: 'JOSHUA ACTIONS',
+          label: `Run ./aim projects board in ${activeSession}`,
+          keywords: 'projects board kanban github issues',
+          badge: 'GITOPS',
+          action: () => onSendSessionCommand?.(activeSession, './aim projects board'),
+        });
+      }
     }
 
     items.push({
@@ -423,6 +454,7 @@ export default function CommandPalette({
     onKillSession,
     onSendSessionCommand,
     onSendRawCommand,
+    onOpenWorkspaceDoc,
     onToggleFiles,
     onToggleBrowser,
     onToggleFleetSidebar,

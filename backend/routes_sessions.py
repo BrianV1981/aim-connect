@@ -38,6 +38,7 @@ from harness_registry import (
     detect_harness_from_command,
     resolve_interrupt_tmux_key,
 )
+from workspace_mode import compute_vessel_context_tier, detect_workspace_os_mode
 import asyncio
 
 router = APIRouter()
@@ -1974,7 +1975,7 @@ def _collect_fleet_telemetry_uncached(
     store_cache: bool = True,
 ) -> tuple[list[dict], list[dict]]:
 
-    fmt = "#{session_name}@@@#{window_index}@@@#{window_name}@@@#{pane_index}@@@#{pane_current_command}@@@#{pane_current_path}@@@#{pane_pid}@@@#{session_attached}@@@#{window_activity}@@@#{pane_in_mode}"
+    fmt = "#{session_name}@@@#{window_index}@@@#{window_name}@@@#{pane_index}@@@#{pane_current_command}@@@#{pane_current_path}@@@#{pane_pid}@@@#{session_attached}@@@#{window_activity}@@@#{pane_in_mode}@@@#{@aim_os_mode}"
     res = subprocess.run(["tmux", "list-panes", "-a", "-F", fmt], capture_output=True, text=True)
     if res.returncode != 0:
         return [], []
@@ -2001,6 +2002,7 @@ def _collect_fleet_telemetry_uncached(
         sess_name, win_idx, win_name, pane_idx, cmd, path, pid_str, attached_str = parts[:8]
         win_activity = parts[8].strip() if len(parts) >= 9 else ""
         in_copy_mode = (parts[9].strip() == "1") if len(parts) >= 10 else False
+        tmux_os_mode = parts[10].strip() if len(parts) >= 11 else ""
         if sess_name not in allowed_set:
             continue
 
@@ -2112,6 +2114,24 @@ def _collect_fleet_telemetry_uncached(
         else:
             telemetry["compaction_count"] = 0
 
+        mode_info = detect_workspace_os_mode(norm_root or path, tmux_os_mode=tmux_os_mode)
+        os_mode = mode_info["os_mode"]
+        vessel_meta = mode_info["vessel_meta"]
+        if os_mode == "joshua-vessel" and isinstance(vessel_meta, dict):
+            v_window = int(vessel_meta.get("context_window") or 1_000_000)
+            if telemetry["tokens_used"] <= 0 and int(vessel_meta.get("db_tokens") or 0) > 0:
+                telemetry["tokens_used"] = int(vessel_meta["db_tokens"])
+            if telemetry["tokens_used"] > 0 and telemetry["tokens_limit"] < v_window and telemetry["vessel"] == "opencode":
+                telemetry["tokens_limit"] = v_window
+            eff_limit = max(1, int(telemetry["tokens_limit"] or v_window))
+            telemetry["context_pct"] = round((int(telemetry["tokens_used"] or 0) / eff_limit) * 100.0, 1)
+            telemetry["tier"] = compute_vessel_context_tier(
+                int(telemetry["tokens_used"] or 0),
+                warn_tokens=int(vessel_meta.get("warn_tokens") or 300_000),
+                cliff_tokens=int(vessel_meta.get("cliff_tokens") or 500_000),
+                handoff_armed=bool(vessel_meta.get("handoff_armed")),
+            )
+
         pane_obj = {
             "session_name": sess_name,
             "window_index": int(win_idx) if win_idx.isdigit() else 0,
@@ -2123,6 +2143,9 @@ def _collect_fleet_telemetry_uncached(
             "repo_name": repo_name,
             "branch": branch,
             "is_worktree": is_worktree,
+            "os_mode": os_mode,
+            "controlled_memory": bool(mode_info["controlled_memory"]),
+            "vessel_meta": vessel_meta,
             "pid": int(pid_str) if pid_str.isdigit() else None,
             "attached": attached_str == "1",
             "in_copy_mode": in_copy_mode,
@@ -2148,6 +2171,9 @@ def _collect_fleet_telemetry_uncached(
                 "repo_name": "",
                 "branch": "",
                 "is_worktree": False,
+                "os_mode": "standard",
+                "controlled_memory": False,
+                "vessel_meta": None,
                 "tokens_used": 0,
                 "tokens_limit": 200_000,
                 "context_pct": 0.0,
@@ -2228,6 +2254,9 @@ def _collect_fleet_telemetry_uncached(
             "repo_name": primary["repo_name"],
             "branch": primary["branch"],
             "is_worktree": primary["is_worktree"],
+            "os_mode": primary.get("os_mode", "standard"),
+            "controlled_memory": bool(primary.get("controlled_memory", False)),
+            "vessel_meta": primary.get("vessel_meta"),
             "tokens_used": primary["tokens_used"],
             "tokens_limit": primary["tokens_limit"],
             "context_pct": primary["context_pct"],

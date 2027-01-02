@@ -1,3 +1,5 @@
+import { isJoshuaVesselItem, resolveVesselTelemetry } from './vesselModeUtils.js';
+
 export function isRawTmuxItem(it) {
   if (!it) return false;
   return (
@@ -158,11 +160,30 @@ export function deriveFleetTaskChip(item, isRawTmux, effectiveTier, isCompacted,
       ? { kind: 'mapping', label: 'ACTIVE · WEB' }
       : { kind: 'typing', label: 'THINKING' };
   }
-  if (isCompacted) {
-    return { kind: 'gate', label: 'HANDOFF NOW' };
-  }
-  if (effectiveTier === 'critical') {
-    return { kind: 'gate', label: item.vessel === 'agy' ? '512K SOON' : '30% LIMIT' };
+  const isVesselSeat = isJoshuaVesselItem(item);
+  const vesselInfo = isVesselSeat ? resolveVesselTelemetry(item) : null;
+  if (isVesselSeat) {
+    if (effectiveTier === 'critical') {
+      return {
+        kind: 'gate',
+        label: 'AUTO-ROLLOVER',
+        title: `Reaching ${Math.round(vesselInfo.cliffTokens / 1000)}k Baton-Relay cliff — automatic GEN #${vesselInfo.genNumber + 1} rollover active`,
+      };
+    }
+    if (vesselInfo.handoffArmed || effectiveTier === 'warning') {
+      return {
+        kind: 'cli',
+        label: `GEN #${vesselInfo.genNumber} · ARMED`,
+        title: `${Math.round(vesselInfo.warnTokens / 1000)}k auto-baton armed — no manual /handoff required`,
+      };
+    }
+  } else {
+    if (isCompacted) {
+      return { kind: 'gate', label: 'HANDOFF NOW' };
+    }
+    if (effectiveTier === 'critical') {
+      return { kind: 'gate', label: item.vessel === 'agy' ? '512K SOON' : '30% LIMIT' };
+    }
   }
   const bgTasks = Array.isArray(item.background_tasks) ? item.background_tasks : [];
   const bgCount = Number(item.background_task_count || bgTasks.length || 0);
@@ -175,6 +196,13 @@ export function deriveFleetTaskChip(item, isRawTmux, effectiveTier, isCompacted,
       kind: 'cli',
       label: bgCount === 1 ? '1 BG TASK' : `${bgCount} BG TASKS`,
       title: summary || 'Background task running',
+    };
+  }
+  if (isVesselSeat) {
+    return {
+      kind: 'cli',
+      label: `GEN #${vesselInfo.genNumber} · AUTO-MEM`,
+      title: 'Controlled J.O.S.H.U.A. Vessel memory active — no manual /wiki or /handoff needed',
     };
   }
   if (!item.has_browser_lease) {

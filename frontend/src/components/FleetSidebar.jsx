@@ -11,6 +11,11 @@ import {
   loadFleetScrollTop,
   saveFleetScrollTop,
 } from '../fleetScrollMemory';
+import {
+  formatVesselMeterHeader,
+  isJoshuaVesselItem,
+  resolveVesselTelemetry,
+} from '../vesselModeUtils';
 import Icon from './Icons';
 
 function formatTokens(n) {
@@ -58,6 +63,7 @@ export default function FleetSidebar({
   onKillSession,
   onRenameSession,
   onSendSessionCommand,
+  onOpenWorkspaceDoc,
   recentSessions = [],
 }) {
   const [filterText, setFilterText] = useState('');
@@ -423,18 +429,21 @@ export default function FleetSidebar({
             const isRawTmux = isRawTmuxItem(item);
             const vesselCode = VESSEL_LABELS[item.vessel] || 'TMUX';
             const rawPct = Math.min(100, Math.max(0, Number(item.context_pct || 0)));
+            const isVesselSeat = !isRawTmux && isJoshuaVesselItem(item);
+            const vesselInfo = isVesselSeat ? resolveVesselTelemetry(item) : null;
             const barWidth = isCompacted ? Math.max(6, rawPct) : Math.max(4, rawPct);
-            const effectiveTier = isCompacted ? 'critical' : item.tier || 'normal';
+            const effectiveTier = !isVesselSeat && isCompacted ? 'critical' : item.tier || 'normal';
             const agentColor = getAgentColor(item.session_name);
             const wikiKey = `${item.session_name}:wiki`;
             const handoffKey = `${item.session_name}:handoff`;
             const histCnt = Number(historyCounts[item.session_name] || 0);
             const taskChip = deriveFleetTaskChip(item, isRawTmux, effectiveTier, isCompacted, histCnt);
-            const branchDisplay =
-              item.branch ||
-              (isRawTmux
-                ? `${item.window_count || 1} windows · ${item.pane_count || 1}p`
-                : 'workspace');
+            const branchDisplay = isVesselSeat
+              ? `VESSEL · ${vesselInfo.templateLabel}`
+              : item.branch ||
+                (isRawTmux
+                  ? `${item.window_count || 1} windows · ${item.pane_count || 1}p`
+                  : 'workspace');
             const isMenuOpen = menuSession === item.session_name;
             const isRenamingThis = renamingSession === item.session_name;
             const isProtectedRename = PROTECTED_RENAME_SESSIONS.has(item.session_name);
@@ -553,6 +562,14 @@ export default function FleetSidebar({
                         <Icon name="globe" size={11} />
                       </span>
                     )}
+                    {isVesselSeat && (
+                      <span
+                        className="fleet-vessel-seat-pill"
+                        title={`Controlled J.O.S.H.U.A. Vessel Seat (${vesselInfo.templateLabel}) — GEN #${vesselInfo.genNumber} automatic Baton-Relay & memory (no manual /wiki or /handoff)`}
+                      >
+                        VESSEL
+                      </span>
+                    )}
                     <span className={`fleet-vessel-badge vessel-${item.vessel || 'shell'}`}>
                       {vesselCode}
                     </span>
@@ -620,11 +637,17 @@ export default function FleetSidebar({
 
                 <div className="card-branch-row">
                   <span
-                    className={`fleet-branch-badge ${item.is_worktree ? 'worktree' : ''}`}
+                    className={`fleet-branch-badge ${!isVesselSeat && item.is_worktree ? 'worktree' : ''} ${
+                      isVesselSeat ? 'is-vessel-seat' : ''
+                    }`}
                     style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                    title={item.path || branchDisplay}
+                    title={
+                      isVesselSeat
+                        ? `${vesselInfo.vesselName} (${vesselInfo.templateLabel}) · ${item.path || 'vessel seat'}`
+                        : item.path || branchDisplay
+                    }
                   >
-                    <Icon name="gitBranch" size={11} /> {branchDisplay}
+                    <Icon name={isVesselSeat ? 'shield' : 'gitBranch'} size={11} /> {branchDisplay}
                     {item.pane_count > 1 && !isRawTmux ? ` · ${item.pane_count}p` : ''}
                   </span>
                   <div className="card-branch-chips">
@@ -663,39 +686,45 @@ export default function FleetSidebar({
                       <span
                         className={`fleet-context-label tier-${effectiveTier}`}
                         title={
-                          isCompacted
-                            ? `Auto-compacted ${compactionCount}x by AGY (512k cliff) — stays RED until /handoff to a fresh session`
-                            : item.vessel === 'agy' && effectiveTier === 'critical'
-                              ? 'Approaching 512k (51.2%) Point of No Return — backend auto-compaction imminent'
-                              : item.vessel === 'agy' && effectiveTier === 'warning'
-                                ? 'Crossed 30% (300k) Save / Handoff checkpoint — safe headroom before 512k cliff'
-                                : undefined
+                          isVesselSeat
+                            ? `Controlled Vessel Baton-Relay (GEN #${vesselInfo.genNumber}) — arms at ${formatTokens(vesselInfo.warnTokens)}, auto-rolls over at ${formatTokens(vesselInfo.cliffTokens)} with zero manual /handoff`
+                            : isCompacted
+                              ? `Auto-compacted ${compactionCount}x by AGY (512k cliff) — stays RED until /handoff to a fresh session`
+                              : item.vessel === 'agy' && effectiveTier === 'critical'
+                                ? 'Approaching 512k (51.2%) Point of No Return — backend auto-compaction imminent'
+                                : item.vessel === 'agy' && effectiveTier === 'warning'
+                                  ? 'Crossed 30% (300k) Save / Handoff checkpoint — safe headroom before 512k cliff'
+                                  : undefined
                         }
                       >
-                        {isCompacted
-                          ? `COMPACTED ${compactionCount}X`
-                          : effectiveTier === 'critical'
-                            ? item.vessel === 'agy'
-                              ? '512K CLIFF ALERT'
-                              : '30% RULE'
-                            : effectiveTier === 'warning'
+                        {isVesselSeat
+                          ? formatVesselMeterHeader(item, effectiveTier)
+                          : isCompacted
+                            ? `COMPACTED ${compactionCount}X`
+                            : effectiveTier === 'critical'
                               ? item.vessel === 'agy'
-                                ? 'SAVE / HANDOFF'
-                                : 'WIKI SOON'
-                              : 'CONTEXT'}
+                                ? '512K CLIFF ALERT'
+                                : '30% RULE'
+                              : effectiveTier === 'warning'
+                                ? item.vessel === 'agy'
+                                  ? 'SAVE / HANDOFF'
+                                  : 'WIKI SOON'
+                                : 'CONTEXT'}
                       </span>
                       <span className={`fleet-context-pct tier-${effectiveTier}`}>
                         {`${Number(item.context_pct || 0).toFixed(1)}% · ${formatTokens(item.tokens_used)}/${formatTokens(item.tokens_limit)}`}
                       </span>
                     </div>
                     <div
-                      className={`fleet-context-track ${isCompacted ? 'is-compacted' : ''}`}
+                      className={`fleet-context-track ${!isVesselSeat && isCompacted ? 'is-compacted' : ''}`}
                       title={
-                        isCompacted
-                          ? `Session auto-compacted ${compactionCount}x — run /wiki & /handoff before multi-generation drift`
-                          : item.vessel === 'agy'
-                            ? 'AGY Context Meter (Amber >= 30% Save/Handoff · Red >= 45% · 51.2% / 512k Point of No Return)'
-                            : 'J.O.S.H.U.A. 30%-Rule Context Saturation Meter (Red >= 30%)'
+                        isVesselSeat
+                          ? `Controlled Vessel Context Meter (Auto-Baton Arm @ ${vesselInfo.warnPct}% / ${formatTokens(vesselInfo.warnTokens)} · Auto-Rollover Cliff @ ${vesselInfo.cliffPct}% / ${formatTokens(vesselInfo.cliffTokens)})`
+                          : isCompacted
+                            ? `Session auto-compacted ${compactionCount}x — run /wiki & /handoff before multi-generation drift`
+                            : item.vessel === 'agy'
+                              ? 'AGY Context Meter (Amber >= 30% Save/Handoff · Red >= 45% · 51.2% / 512k Point of No Return)'
+                              : 'J.O.S.H.U.A. 30%-Rule Context Saturation Meter (Red >= 30%)'
                       }
                     >
                       <div
@@ -703,15 +732,23 @@ export default function FleetSidebar({
                         style={{ width: `${barWidth}%` }}
                       />
                       <div
-                        className={`fleet-context-30-marker ${item.vessel === 'agy' ? 'agy-warn-marker' : ''}`}
-                        style={{ left: '30%' }}
-                        title="30% Save / Handoff Warning"
+                        className={`fleet-context-30-marker ${item.vessel === 'agy' || isVesselSeat ? 'agy-warn-marker' : ''}`}
+                        style={{ left: `${isVesselSeat ? vesselInfo.warnPct : 30}%` }}
+                        title={
+                          isVesselSeat
+                            ? `${vesselInfo.warnPct}% (${formatTokens(vesselInfo.warnTokens)}) Auto-Baton Arm`
+                            : '30% Save / Handoff Warning'
+                        }
                       />
-                      {item.vessel === 'agy' && (
+                      {(item.vessel === 'agy' || isVesselSeat) && (
                         <div
                           className="fleet-context-512-marker"
-                          style={{ left: '51.2%' }}
-                          title="51.2% Point of No Return (512k — hard backend auto-compaction cliff)"
+                          style={{ left: `${isVesselSeat ? vesselInfo.cliffPct : 51.2}%` }}
+                          title={
+                            isVesselSeat
+                              ? `${vesselInfo.cliffPct}% (${formatTokens(vesselInfo.cliffTokens)}) Auto-Rollover Cliff`
+                              : '51.2% Point of No Return (512k — hard backend auto-compaction cliff)'
+                          }
                         />
                       )}
                     </div>
@@ -724,7 +761,44 @@ export default function FleetSidebar({
                   </div>
                 )}
 
-                {!isRawTmux && (isActive || effectiveTier === 'warning' || effectiveTier === 'critical') && (
+                {!isRawTmux && isVesselSeat && (
+                  <div
+                    className="fleet-card-actions vessel-telemetry-footer"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <span
+                      className={`fleet-vessel-gen-chip ${vesselInfo.handoffArmed ? 'is-armed' : ''}`}
+                      title={`Active Baton-Relay Generation #${vesselInfo.genNumber}${
+                        vesselInfo.messageCount > 0 ? ` (${vesselInfo.messageCount} msgs)` : ''
+                      } — rolls over automatically at ${formatTokens(vesselInfo.cliffTokens)}`}
+                    >
+                      GEN #{vesselInfo.genNumber}
+                    </span>
+                    <span
+                      className="fleet-vessel-mem-chip"
+                      title="Controlled autopilot memory (profile.md + bounded memory-wiki/ + auto HANDOFF.md) — manual /wiki and /handoff disabled"
+                    >
+                      {`AUTO-MEM${vesselInfo.wikiPageCount > 0 ? ` · ${vesselInfo.wikiPageCount}W` : ''}${
+                        vesselInfo.twoTierAutonomy ? ' · 2-TIER' : ''
+                      }`}
+                    </span>
+                    {onOpenWorkspaceDoc && item.path && (
+                      <button
+                        type="button"
+                        className="fleet-action-btn vessel-doc-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenWorkspaceDoc(item.session_name, `${item.path.replace(/\/+$/, '')}/VESSEL.md`);
+                        }}
+                        title="Open VESSEL.md capability card in Files"
+                      >
+                        VESSEL.md
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {!isRawTmux && !isVesselSeat && (isActive || effectiveTier === 'warning' || effectiveTier === 'critical') && (
                   <div className="fleet-card-actions" onClick={(e) => e.stopPropagation()}>
                     <button
                       type="button"

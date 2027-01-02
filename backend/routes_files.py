@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from fastapi import APIRouter, UploadFile, File, Depends, HTTPException, Header, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from feature_flags import is_hosted_modules_enabled
+from workspace_mode import detect_workspace_os_mode
 from main import verify_token, require_admin, DEFAULT_WORKSPACE, AIM_CONNECT_ROOT, HOME_DIR
 from routes_sessions import _get_git_branch
 
@@ -315,7 +316,12 @@ def _find_repo_roots(start_dir: str) -> tuple[str, str]:
     curr = os.path.realpath(start_dir)
     repo_root = curr
     for _ in range(6):
-        if os.path.exists(os.path.join(curr, ".git")) or os.path.exists(os.path.join(curr, "HANDOFF.md")):
+        if (
+            os.path.exists(os.path.join(curr, ".git"))
+            or os.path.exists(os.path.join(curr, "HANDOFF.md"))
+            or os.path.exists(os.path.join(curr, "config", "vessel.json"))
+            or os.path.exists(os.path.join(curr, "VESSEL.md"))
+        ):
             repo_root = curr
             break
         parent = os.path.dirname(curr)
@@ -341,14 +347,26 @@ def get_workspace_context(session: str = "", path: str = ""):
         pane_path = _resolve_session_cwd(session=session, explicit_path=path)
         repo_root, main_repo_root = _find_repo_roots(pane_path)
         branch = _get_git_branch(pane_path)
+        mode_info = detect_workspace_os_mode(main_repo_root)
+        is_vessel_seat = mode_info["os_mode"] == "joshua-vessel"
 
-        brain_candidates = [
-            ("HANDOFF.md", "handoff", os.path.join(main_repo_root, "HANDOFF.md")),
-            ("AGENTS.md", "agents", os.path.join(main_repo_root, "AGENTS.md")),
-            ("wiki/index.md", "wiki", os.path.join(main_repo_root, "memory-wiki", "index.md")),
-            ("wiki/log.md", "wiki", os.path.join(main_repo_root, "memory-wiki", "log.md")),
-            ("README.md", "readme", os.path.join(repo_root, "README.md")),
-        ]
+        brain_candidates: list[tuple[str, str, str]] = []
+        if is_vessel_seat:
+            brain_candidates.extend(
+                [
+                    ("VESSEL.md", "vessel", os.path.join(main_repo_root, "VESSEL.md")),
+                    ("profile.md", "profile", os.path.join(main_repo_root, "profile.md")),
+                ]
+            )
+        brain_candidates.extend(
+            [
+                ("HANDOFF.md", "handoff", os.path.join(main_repo_root, "HANDOFF.md")),
+                ("AGENTS.md", "agents", os.path.join(main_repo_root, "AGENTS.md")),
+                ("wiki/index.md", "wiki", os.path.join(main_repo_root, "memory-wiki", "index.md")),
+                ("wiki/log.md", "wiki", os.path.join(main_repo_root, "memory-wiki", "log.md")),
+                ("README.md", "readme", os.path.join(repo_root, "README.md")),
+            ]
+        )
         # Also include memory-wiki/pages/*.md
         pages_dir = os.path.join(main_repo_root, "memory-wiki", "pages")
         if os.path.isdir(pages_dir):
@@ -369,16 +387,17 @@ def get_workspace_context(session: str = "", path: str = ""):
             })
 
         worktrees = []
-        wt_parent = os.path.join(main_repo_root, "workspace")
-        if os.path.isdir(wt_parent):
-            for entry in sorted(os.listdir(wt_parent)):
-                full_wt = os.path.join(wt_parent, entry)
-                if entry.startswith("issue-") and os.path.isdir(full_wt):
-                    worktrees.append({
-                        "name": entry,
-                        "path": full_wt,
-                        "branch": _get_git_branch(full_wt),
-                    })
+        if not is_vessel_seat:
+            wt_parent = os.path.join(main_repo_root, "workspace")
+            if os.path.isdir(wt_parent):
+                for entry in sorted(os.listdir(wt_parent)):
+                    full_wt = os.path.join(wt_parent, entry)
+                    if entry.startswith("issue-") and os.path.isdir(full_wt):
+                        worktrees.append({
+                            "name": entry,
+                            "path": full_wt,
+                            "branch": _get_git_branch(full_wt),
+                        })
 
         return {
             "session": session,
@@ -386,6 +405,9 @@ def get_workspace_context(session: str = "", path: str = ""):
             "repo_root": repo_root,
             "main_repo_root": main_repo_root,
             "branch": branch,
+            "os_mode": mode_info["os_mode"],
+            "controlled_memory": mode_info["controlled_memory"],
+            "vessel_meta": mode_info["vessel_meta"],
             "brain_files": brain_files,
             "worktrees": worktrees,
         }

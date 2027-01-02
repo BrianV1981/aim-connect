@@ -2218,6 +2218,83 @@ svg.lucide {
   border-color: rgba(16, 185, 129, 0.45);
 }
 
+.fleet-vessel-seat-pill {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  padding: 2px 6px;
+  border-radius: 5px;
+  color: #22d3ee;
+  background: rgba(6, 182, 212, 0.14);
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  flex-shrink: 0;
+}
+
+[data-theme="light"] .fleet-vessel-seat-pill {
+  color: #0e7490;
+  background: rgba(6, 182, 212, 0.12);
+  border-color: rgba(14, 116, 144, 0.4);
+}
+
+.fleet-branch-badge.is-vessel-seat {
+  color: #67e8f9;
+}
+
+[data-theme="light"] .fleet-branch-badge.is-vessel-seat {
+  color: #0e7490;
+}
+
+.vessel-telemetry-footer {
+  align-items: center;
+}
+
+.fleet-vessel-gen-chip {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 3px 7px;
+  border-radius: 6px;
+  color: #22d3ee;
+  background: rgba(6, 182, 212, 0.14);
+  border: 1px solid rgba(34, 211, 238, 0.42);
+  flex-shrink: 0;
+}
+
+.fleet-vessel-gen-chip.is-armed {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.15);
+  border-color: rgba(251, 191, 36, 0.48);
+}
+
+[data-theme="light"] .fleet-vessel-gen-chip {
+  color: #0e7490;
+  background: rgba(6, 182, 212, 0.12);
+  border-color: rgba(14, 116, 144, 0.38);
+}
+
+.fleet-vessel-mem-chip {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  padding: 3px 6px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.fleet-action-btn.vessel-doc-btn {
+  flex: 0 0 auto;
+  padding: 3px 7px;
+}
+
 .fleet-delete-btn {
   background: transparent;
   border: 1px solid transparent;

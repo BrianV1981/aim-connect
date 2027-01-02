@@ -5,6 +5,7 @@ import {
   filterProjectRepos,
   resolveRepoLaunchAction,
 } from '../tmuxWorkspaceUtils';
+import { resolveRepoLaunchAgent } from '../vesselModeUtils';
 import Icon from './Icons';
 
 const VALID_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -127,10 +128,11 @@ export default function SpawnSessionModal({
     setBusy(true);
     setError('');
     try {
+      const effectiveAgent = resolveRepoLaunchAgent(repo, agentChoice);
       const payload = buildSpawnSessionPayload({
         name: plan.sessionName,
         cwd: plan.cwd,
-        agent: agentChoice,
+        agent: effectiveAgent,
         resume: resumeFlag,
         skip_permissions: skipPermsFlag,
       });
@@ -343,8 +345,25 @@ export default function SpawnSessionModal({
                               textAlign: 'left',
                             }}
                           >
-                            <span style={{ fontWeight: 600, fontSize: '12px', color: 'var(--text-primary)' }}>
-                              {repo.name}
+                            <span
+                              style={{
+                                fontWeight: 600,
+                                fontSize: '12px',
+                                color: 'var(--text-primary)',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '6px',
+                              }}
+                            >
+                              <span>{repo.name}</span>
+                              {repo.os_mode === 'joshua-vessel' && (
+                                <span
+                                  className="fleet-vessel-seat-pill"
+                                  title="Controlled J.O.S.H.U.A. Vessel Seat — defaults to OpenCode (OC)"
+                                >
+                                  VESSEL · OC
+                                </span>
+                              )}
                             </span>
                             <span style={{ fontSize: '10px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
                               {repo.short_path || repo.path}

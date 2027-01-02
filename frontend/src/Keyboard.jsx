@@ -39,6 +39,7 @@ export default function Keyboard({
   onClose,
   autoCaps = true,
   feedbackMode = 'audio',
+  hideHandoffKey = false,
 }) {
   const [shiftState, setShiftState] = useState(0); // 0=off, 1=shift, 2=caps
   const [ctrlState, setCtrlState] = useState(false);
@@ -245,15 +246,27 @@ export default function Keyboard({
           </div>
         ))}
         <div className="kb-row">
-          <button
-            type="button"
-            className="kb-cap wide"
-            onPointerDown={(e) => handlePointerDown(e, '/aim-handoff\r')}
-            onPointerUp={(e) => handlePointerUp(e, '/aim-handoff\r')}
-            onPointerCancel={(e) => handlePointerUp(e, '/aim-handoff\r')}
-          >
-            /handoff
-          </button>
+          {hideHandoffKey ? (
+            <button
+              type="button"
+              className="kb-cap wide"
+              onPointerDown={(e) => handlePointerDown(e, '\t')}
+              onPointerUp={(e) => handlePointerUp(e, '\t')}
+              onPointerCancel={(e) => handlePointerUp(e, '\t')}
+            >
+              TAB
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="kb-cap wide"
+              onPointerDown={(e) => handlePointerDown(e, '/aim-handoff\r')}
+              onPointerUp={(e) => handlePointerUp(e, '/aim-handoff\r')}
+              onPointerCancel={(e) => handlePointerUp(e, '/aim-handoff\r')}
+            >
+              /handoff
+            </button>
+          )}
           <button
             type="button"
             className="kb-cap space"
