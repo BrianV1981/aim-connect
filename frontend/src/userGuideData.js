@@ -251,22 +251,25 @@ export const USER_GUIDE_SECTIONS = [
     },
     controls: [
       { control: 'Address Bar & Nav', location: 'Browser Top Bar', behavior: 'Back, Forward, Reload, URL entry (including chrome://settings), and New Tab (+).' },
+      { control: 'CLEAN LOGIN / CLEAN DESKTOP LOGIN (Recommended)', location: 'Browser Toolbar & Gate Banner', behavior: 'Recommended for Passkeys, Google OAuth, SSO, CAPTCHAs & 2FA: pauses :9222 CDP and opens stock desktop Chrome on the shared profile; authenticate there, then click SAVE COOKIES & RESUME CO-PILOT.' },
       { control: 'TAKE CONTROL', location: 'Browser Toolbar', behavior: 'Toggles live mouse/keyboard forwarding to the active Chromium tab.' },
+      { control: 'POPOUT LIVE', location: 'Browser Toolbar', behavior: 'Mirrors the live :9222 CDP window onto your host desktop (WSLg / X11 / Wayland) and docks back seamlessly.' },
       { control: 'SHOT (Visual Markup)', location: 'Browser Toolbar', behavior: 'Captures the viewport (or full page) into Visual Markup Studio to drop numbered callout pins and attach straight to Chat View.' },
       { control: 'DOWNLOADS', location: 'Browser Toolbar', behavior: 'Shows live CDP download progress, completion badges, and lets you configure the host download directory.' },
-      { control: 'POP-OUT / CLEAN SIGN-IN', location: 'Browser Toolbar', behavior: 'Opens the live Chrome window on your host desktop for SSO/CAPTCHA/passkey sign-ins, then docks back seamlessly.' },
       { control: 'Right-Click Canvas Menu', location: 'Browser Viewport', behavior: 'Paste, Copy Selection, Open Link/Image in New Tab, Copy Link, Pass Right-Click to Page, plus Open in Files Editor / Locate / @Chat on local file previews.' },
     ],
     workflows: [
       'Click BROWSER in the top header (or CO-PILOT on any file in File Explorer) to launch and stream the shared Chromium engine.',
+      'Recommended Sign-In (Passkeys, Google / SSO & 2FA): Click CLEAN LOGIN (or CLEAN DESKTOP LOGIN), complete authentication in the stock desktop Chrome window, then click SAVE COOKIES & RESUME CO-PILOT.',
       'Right-click any input field or press Ctrl+V to paste text reliably into the remote browser page.',
       'Click SHOT to capture a page bug, annotate it with numbered pins, and press APPLY TO CHAT to send it straight to your active agent.',
     ],
     tips: [
+      'Headless screencasts only capture web-page DOM pixels (not native Chrome WebAuthn passkey or extension popups)—always use CLEAN LOGIN → SAVE COOKIES & RESUME CO-PILOT for Passkeys, Google OAuth, SSO, and 2FA.',
       'Hold Shift while right-clicking inside the Co-Pilot viewport to bypass the Co-Pilot menu and trigger the website’s native context menu.',
       'Co-Pilot Chromium automatically shuts down cleanly when idle or stopped from the toolbar so it consumes 0% RAM/CPU when unused.',
     ],
-    keywords: ['browser', 'co-pilot', 'copilot', 'chromium', 'cdp', 'screencast', 'tab', 'lease', 'download', 'chrome://settings', 'right-click', 'paste', 'shot', 'screenshot', 'pop-out', 'login'],
+    keywords: ['browser', 'co-pilot', 'copilot', 'chromium', 'cdp', 'screencast', 'tab', 'lease', 'download', 'chrome://settings', 'right-click', 'paste', 'shot', 'screenshot', 'pop-out', 'popout', 'login', 'clean login', 'clean desktop login', 'passkey', 'webauthn', 'sso', 'oauth', '2fa', 'resume'],
   },
   {
     id: 'command-palette-and-search',

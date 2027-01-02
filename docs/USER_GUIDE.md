@@ -140,10 +140,11 @@ The Co-Pilot Browser streams a shared loopback Chromium (`:9222`) engine straigh
 | Control | Location | What It Does |
 |---|---|---|
 | **Address Bar & Tabs** | Browser Top Bar | Back, Forward, Reload, URL bar (supports `chrome://settings`), New Tab (`+`), and middle-click close. |
+| **`CLEAN LOGIN` / `CLEAN DESKTOP LOGIN` *(Recommended)*** | Browser Toolbar & Gate Banner | **Recommended for Passkeys, Google OAuth, SSO, CAPTCHAs & 2FA:** pauses `:9222` CDP and opens stock desktop Chrome on the shared profile; sign in there, then click **`SAVE COOKIES & RESUME CO-PILOT`**. |
 | **`TAKE CONTROL`** | Browser Toolbar | Enables direct mouse/keyboard interaction with the live Chromium tab. |
+| **`POPOUT LIVE`** | Browser Toolbar | Mirrors the live `:9222` CDP window onto the host desktop (WSLg / X11 / Wayland) and docks back seamlessly. |
 | **`SHOT`** | Browser Toolbar | Captures viewport or full-page screenshots into Visual Markup Studio (`① PIN`, box, circle, arrow, pen) for one-click attachment to Chat View. |
 | **`DOWNLOADS`** | Browser Toolbar | Tracks live download progress/errors and opens the configurable Download Folder settings modal. |
-| **`POP-OUT` / Clean Sign-In** | Browser Toolbar | Opens the live Chromium window on the host desktop for SSO/CAPTCHA/passkey sign-in, then docks back seamlessly. |
 | **Right-Click Canvas Menu** | Browser Viewport | Paste, Copy Selection, Open Link/Image in New Tab, Copy Link, Pass Right-Click to Page (`Shift+Right-Click`), plus File Explorer / Locate / `@Chat` actions on local file previews. |
 
 ---
@@ -204,5 +205,5 @@ The Co-Pilot Browser streams a shared loopback Chromium (`:9222`) engine straigh
 | **UI looks outdated after update** | Hard-refresh (`Ctrl+Shift+R`) or click the update banner in Settings → Appearance. |
 | **Copy Image blocked in Image Editor** | Clipboard image writes require HTTPS (your tunnel domain) or `localhost`; use **Save** or **Save as copy** over plain LAN HTTP. |
 | **Cannot close a File Explorer tab** | Pinned tabs intentionally hide `×` and ignore middle-click; click **`UNPIN`** in the breadcrumb toolbar or right-click the tab → **Unpin Tab** first. |
-| **Co-Pilot Browser requires SSO / CAPTCHA** | Click **`POP-OUT`** (or Clean Sign-In) in the Co-Pilot toolbar to sign in using the host Chromium window, then dock back. |
+| **Passkey / SSO / CAPTCHA / 2FA popup not showing in Co-Pilot Browser** | Headless screencasts stream web-page DOM pixels only (not native Chrome WebAuthn passkey or extension popups). Click **`CLEAN LOGIN`** / **`CLEAN DESKTOP LOGIN`** *(Recommended)*, authenticate in the stock desktop Chrome window, then click **`SAVE COOKIES & RESUME CO-PILOT`**. |
 | **Agent waiting for approval or confirmation** | Click the inline Prompt Card in Chat View, press `Esc` / red Stop-Sign to interrupt, or toggle **`RAW TERM`** to inspect the raw terminal screen. |

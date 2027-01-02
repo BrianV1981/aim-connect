@@ -2100,7 +2100,7 @@ export default function BrowserPane({
                     style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
                     disabled={switchingWindowMode}
                     onClick={() => handleStartCleanSignIn()}
-                    title="Temporarily pause :9222 CDP and open stock zero-CDP Chrome on the exact profile so Google Sign-In / Passkeys / 2FA never block automation"
+                    title="Recommended for Passkeys, Google / SSO & 2FA: pause :9222 CDP, sign in using stock desktop Chrome on this exact profile, then click Save Cookies & Resume Co-Pilot"
                   >
                     <Icon name="shield" size={12} />
                     <span>CLEAN LOGIN</span>
@@ -3065,7 +3065,7 @@ export default function BrowserPane({
                   className="fav-chip"
                   disabled={switchingWindowMode}
                   onClick={() => handleStartCleanSignIn(waitingTab.url || '')}
-                  title="Google blocking sign-in? Pause CDP and open stock desktop Chrome on this exact profile to complete 2FA"
+                  title="Recommended for Passkeys, Google / SSO & 2FA: open stock desktop Chrome on this exact profile, authenticate cleanly, then click Save Cookies & Resume Co-Pilot"
                 >
                   <Icon name="shield" size={11} />
                   <span>CLEAN DESKTOP LOGIN</span>
@@ -3726,7 +3726,7 @@ export default function BrowserPane({
                   CLEAN HOST SIGN-IN WINDOW OPEN (PID {cleanSignIn.pid})
                 </p>
                 <p style={{ margin: '0 0 14px 0', color: 'var(--text-secondary)', fontSize: '11.5px', fontFamily: 'var(--font-mono)', lineHeight: 1.5 }}>
-                  Stock Chrome is open on your host desktop without CDP flags ({cleanSignIn.url || 'accounts.google.com'}). Complete Google login / 2FA there, then resume Co-Pilot (or simply close that Chrome window).
+                  Stock Chrome is open on your host desktop without CDP flags ({cleanSignIn.url || 'accounts.google.com'}). Complete Passkey, Google / SSO login, or 2FA there, then click Save Cookies &amp; Resume Co-Pilot (or simply close that Chrome window).
                 </p>
                 <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', flexWrap: 'wrap' }}>
                   <button
@@ -3770,10 +3770,10 @@ export default function BrowserPane({
                       className="subbar-util-btn"
                       disabled={startingDaemon || switchingWindowMode}
                       onClick={() => handleStartCleanSignIn()}
-                      title="Open stock desktop Chrome first to sign into Google without CDP flags"
+                      title="Recommended for Passkeys, Google / SSO & 2FA: open stock desktop Chrome first, authenticate cleanly, then click Save Cookies & Resume Co-Pilot"
                     >
                       <Icon name="shield" size={13} />
-                      <span>CLEAN GOOGLE SIGN-IN</span>
+                      <span>CLEAN DESKTOP LOGIN</span>
                     </button>
                   )}
                 </div>
