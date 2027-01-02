@@ -12,6 +12,7 @@ import {
   saveFleetScrollTop,
 } from '../fleetScrollMemory';
 import {
+  describeAutoMemoryMenuAction,
   formatVesselMeterHeader,
   isJoshuaVesselItem,
   resolveVesselTelemetry,
@@ -62,6 +63,7 @@ export default function FleetSidebar({
   resurrectGate = { disabled: false, title: '' },
   onKillSession,
   onRenameSession,
+  onToggleAutoMemoryMode,
   onSendSessionCommand,
   onOpenWorkspaceDoc,
   recentSessions = [],
@@ -75,6 +77,8 @@ export default function FleetSidebar({
   const [renameDraft, setRenameDraft] = useState('');
   const [renameError, setRenameError] = useState('');
   const [isRenaming, setIsRenaming] = useState(false);
+  const [togglingModeSession, setTogglingModeSession] = useState('');
+  const [modeErrorsBySession, setModeErrorsBySession] = useState({});
   const renameInputRef = useRef(null);
 
   // Merge raw session names with enriched fleet metadata in strict alphabetical order (#257)
@@ -447,6 +451,9 @@ export default function FleetSidebar({
             const isMenuOpen = menuSession === item.session_name;
             const isRenamingThis = renamingSession === item.session_name;
             const isProtectedRename = PROTECTED_RENAME_SESSIONS.has(item.session_name);
+            const isTogglingMode = togglingModeSession === item.session_name;
+            const autoMemAction = describeAutoMemoryMenuAction(item, isTogglingMode);
+            const modeErrorMsg = modeErrorsBySession[item.session_name] || '';
 
             return (
               <div
@@ -587,10 +594,73 @@ export default function FleetSidebar({
                       </button>
                       {isMenuOpen && (
                         <div
-                          className={`fleet-card-menu ${menuFlipUp ? 'flip-up' : ''}`}
+                          className={`fleet-card-menu ${menuFlipUp ? 'flip-up' : ''} ${
+                            autoMemAction.visible ? 'has-mode-toggle' : ''
+                          }`}
                           role="menu"
                           aria-label={`Actions for ${item.session_name}`}
                         >
+                          {autoMemAction.visible && onToggleAutoMemoryMode && (
+                            <button
+                              type="button"
+                              className={`fleet-card-menu-item auto-memory-item ${
+                                autoMemAction.isOn ? 'is-on' : ''
+                              }`}
+                              role="menuitemcheckbox"
+                              aria-checked={autoMemAction.isOn}
+                              disabled={autoMemAction.disabled}
+                              title={autoMemAction.title}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                if (autoMemAction.disabled) return;
+                                setMenuSession('');
+                                setTogglingModeSession(item.session_name);
+                                setModeErrorsBySession((prev) => {
+                                  if (!prev[item.session_name]) return prev;
+                                  const next = { ...prev };
+                                  delete next[item.session_name];
+                                  return next;
+                                });
+                                try {
+                                  const res = await onToggleAutoMemoryMode(
+                                    item.session_name,
+                                    autoMemAction.nextTarget
+                                  );
+                                  if (res && res.ok === false && res.error) {
+                                    setModeErrorsBySession((prev) => ({
+                                      ...prev,
+                                      [item.session_name]: res.error,
+                                    }));
+                                  }
+                                } finally {
+                                  setTogglingModeSession((cur) =>
+                                    cur === item.session_name ? '' : cur
+                                  );
+                                }
+                              }}
+                            >
+                              <div className="fleet-menu-mode-top">
+                                <span className="fleet-menu-mode-title">
+                                  <Icon name="cpu" size={12} />
+                                  <span>{autoMemAction.label}</span>
+                                </span>
+                                <span
+                                  className={`fleet-menu-mode-pill ${
+                                    autoMemAction.isOn
+                                      ? 'is-on'
+                                      : autoMemAction.isUpstreamKernel
+                                        ? 'is-locked'
+                                        : 'is-off'
+                                  }`}
+                                >
+                                  {autoMemAction.badge}
+                                </span>
+                              </div>
+                              {autoMemAction.subtitle && (
+                                <span className="fleet-menu-mode-sub">{autoMemAction.subtitle}</span>
+                              )}
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="fleet-card-menu-item"
@@ -632,6 +702,24 @@ export default function FleetSidebar({
                 {isRenamingThis && renameError && (
                   <div className="fleet-rename-error" role="alert" onClick={(e) => e.stopPropagation()}>
                     {renameError}
+                  </div>
+                )}
+
+                {!isRenamingThis && modeErrorMsg && (
+                  <div
+                    className="fleet-rename-error"
+                    role="alert"
+                    title="Click to dismiss"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setModeErrorsBySession((prev) => {
+                        const next = { ...prev };
+                        delete next[item.session_name];
+                        return next;
+                      });
+                    }}
+                  >
+                    {modeErrorMsg}
                   </div>
                 )}
 

@@ -1,5 +1,6 @@
 /**
  * Pure helpers for `aim-joshua-vessel` (`os_mode === 'joshua-vessel'`) detection,
+ * 3-dot sidebar `Auto Memory Mode` menu toggle (`#441` / `aim-joshua#215`),
  * Baton-Relay `GEN #N` status formatting, and OpenCode default launch affinity (#440).
  */
 
@@ -11,6 +12,80 @@ export function isJoshuaVesselItem(item) {
   return Boolean(
     item && (item.os_mode === 'joshua-vessel' || item.controlled_memory === true)
   );
+}
+
+export function canManageAutoMemoryMode(item) {
+  if (!item) return false;
+  if (item.session_name === 'aim-connect-workspace' || item.vessel === 'service') return false;
+  return Boolean(
+    item.is_joshua_enabled ||
+      item.os_mode === 'joshua' ||
+      item.os_mode === 'joshua-vessel' ||
+      item.controlled_memory === true
+  );
+}
+
+export function describeAutoMemoryMenuAction(item, isBusy = false) {
+  if (!canManageAutoMemoryMode(item)) {
+    return {
+      visible: false,
+      disabled: true,
+      isOn: false,
+      isUpstreamKernel: false,
+      label: 'Auto Memory Mode',
+      badge: 'OFF',
+      subtitle: '',
+      title: '',
+      nextTarget: 'toggle',
+    };
+  }
+
+  if (item.is_upstream_kernel) {
+    return {
+      visible: true,
+      disabled: true,
+      isOn: false,
+      isUpstreamKernel: true,
+      label: 'Auto Memory Mode',
+      badge: 'KERNEL',
+      subtitle: 'Locked on upstream aim-joshua kernel',
+      title: 'Upstream aim-joshua kernel repository stays locked in Developer GitOps Mode',
+      nextTarget: 'developer',
+    };
+  }
+
+  const isOn = isJoshuaVesselItem(item);
+  if (isOn) {
+    return {
+      visible: true,
+      disabled: Boolean(isBusy),
+      isOn: true,
+      isUpstreamKernel: false,
+      label: 'Auto Memory Mode',
+      badge: isBusy ? '...' : 'ON',
+      subtitle: isBusy
+        ? 'Switching to Developer Mode...'
+        : 'Auto Baton-Relay & Wiki · click for Dev Mode',
+      title:
+        'Auto Memory Mode is ON (self-managing SQLite Baton-Relay + Memory Wiki, zero manual /handoff or GitOps). Click to switch back to Developer Mode.',
+      nextTarget: 'developer',
+    };
+  }
+
+  return {
+    visible: true,
+    disabled: Boolean(isBusy),
+    isOn: false,
+    isUpstreamKernel: false,
+    label: 'Auto Memory Mode',
+    badge: isBusy ? '...' : 'OFF',
+    subtitle: isBusy
+      ? 'Enabling Auto Memory Mode...'
+      : 'Enable self-managing Baton-Relay & Wiki',
+    title:
+      'Enable Auto Memory Mode (--mode vessel): automatic SQLite Baton-Relay + Memory Wiki management without manual /handoff or GitOps.',
+    nextTarget: 'auto',
+  };
 }
 
 export function resolveVesselTelemetry(item) {

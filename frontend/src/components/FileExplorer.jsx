@@ -171,6 +171,7 @@ function shouldHideEntry(item, hideDotfiles) {
 export default function FileExplorer({
   isOpen,
   activeSession,
+  activeOsMode = '',
   splitMode,
   uiTheme = 'emerald',
   treeSide = 'left',
@@ -990,7 +991,7 @@ export default function FileExplorer({
     lastRenderedSessionRef.current = activeSession || '';
     mediaPositionsRef.current = { ...(savedFilesStateRef.current?.mediaPositions || {}) };
     loadWorkspaceContext(activeSession);
-  }, [isOpen, activeSession]);
+  }, [isOpen, activeSession, activeOsMode]);
 
   useEffect(() => {
     if (!isOpen || suppressSnapshotEmitRef.current || !activeSessionPropRef.current) return;

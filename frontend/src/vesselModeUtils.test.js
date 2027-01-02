@@ -8,6 +8,8 @@ import { formatBrainChipLabel } from './docsReaderHistory.js';
 import { deriveFleetTaskChip } from './fleetFilterUtils.js';
 import { createDemoState, handleDemoApiRequest } from './demo/mockBackend.js';
 import {
+  canManageAutoMemoryMode,
+  describeAutoMemoryMenuAction,
   formatVesselMeterHeader,
   isJoshuaVesselItem,
   resolveRepoLaunchAgent,
@@ -127,4 +129,69 @@ test('UI components & mockBackend wire joshua-vessel GEN #N footer and suppress 
     ctxRes.body.brain_files.map((b) => b.label),
     ['VESSEL.md', 'profile.md', 'README.md']
   );
+});
+
+test('describeAutoMemoryMenuAction & mockBackend /api/sessions/{name}/mode wire 3-dot Auto Memory Mode toggle (#441)', async () => {
+  const plainShell = { session_name: 'scratch', vessel: 'shell', os_mode: 'standard', is_joshua_enabled: false };
+  assert.equal(canManageAutoMemoryMode(plainShell), false);
+  assert.equal(describeAutoMemoryMenuAction(plainShell).visible, false);
+
+  const sysWorkspace = { session_name: 'aim-connect-workspace', vessel: 'service', is_joshua_enabled: true };
+  assert.equal(canManageAutoMemoryMode(sysWorkspace), false);
+
+  const kernelRepo = {
+    session_name: 'aim-joshua',
+    vessel: 'grok',
+    os_mode: 'joshua',
+    is_joshua_enabled: true,
+    is_upstream_kernel: true,
+  };
+  const kernelMenu = describeAutoMemoryMenuAction(kernelRepo);
+  assert.equal(kernelMenu.visible, true);
+  assert.equal(kernelMenu.disabled, true);
+  assert.equal(kernelMenu.badge, 'KERNEL');
+
+  const devRepo = { session_name: 'aim-connect', vessel: 'agy', os_mode: 'joshua', is_joshua_enabled: true };
+  const devMenu = describeAutoMemoryMenuAction(devRepo);
+  assert.equal(devMenu.visible, true);
+  assert.equal(devMenu.disabled, false);
+  assert.equal(devMenu.isOn, false);
+  assert.equal(devMenu.badge, 'OFF');
+  assert.equal(devMenu.nextTarget, 'auto');
+
+  const vesselRepo = {
+    session_name: 'concierge-seat',
+    vessel: 'opencode',
+    os_mode: 'joshua-vessel',
+    controlled_memory: true,
+    is_joshua_enabled: true,
+  };
+  const vesselMenu = describeAutoMemoryMenuAction(vesselRepo);
+  assert.equal(vesselMenu.visible, true);
+  assert.equal(vesselMenu.isOn, true);
+  assert.equal(vesselMenu.badge, 'ON');
+  assert.equal(vesselMenu.nextTarget, 'developer');
+
+  const state = createDemoState();
+  // Upstream kernel refused with 409
+  const kernelToggle = await handleDemoApiRequest(state, '/api/sessions/aim-joshua/mode', 'POST', {
+    target: 'toggle',
+  });
+  assert.equal(kernelToggle.status, 409);
+
+  // Regular JOSHUA repo toggles developer -> vessel -> developer cleanly
+  const onRes = await handleDemoApiRequest(state, '/api/sessions/aim-connect/mode', 'POST', {
+    target: 'auto',
+    template: 'personal',
+  });
+  assert.equal(onRes.status, 200);
+  assert.equal(onRes.body.auto_memory, true);
+  assert.equal(onRes.body.os_mode, 'joshua-vessel');
+
+  const offRes = await handleDemoApiRequest(state, '/api/sessions/aim-connect/mode', 'POST', {
+    target: 'developer',
+  });
+  assert.equal(offRes.status, 200);
+  assert.equal(offRes.body.auto_memory, false);
+  assert.equal(offRes.body.os_mode, 'joshua');
 });

@@ -2295,6 +2295,75 @@ svg.lucide {
   padding: 3px 7px;
 }
 
+.fleet-card-menu.has-mode-toggle {
+  min-width: 232px;
+}
+
+.fleet-card-menu-item.auto-memory-item {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--border-hairline);
+  margin-bottom: 2px;
+}
+
+.fleet-menu-mode-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.fleet-menu-mode-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 700;
+}
+
+.fleet-menu-mode-pill {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.fleet-menu-mode-pill.is-on {
+  color: #22d3ee;
+  background: rgba(6, 182, 212, 0.16);
+  border-color: rgba(34, 211, 238, 0.48);
+}
+
+[data-theme="light"] .fleet-menu-mode-pill.is-on {
+  color: #0e7490;
+  background: rgba(6, 182, 212, 0.14);
+  border-color: rgba(14, 116, 144, 0.42);
+}
+
+.fleet-menu-mode-pill.is-locked {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.13);
+  border-color: rgba(251, 191, 36, 0.38);
+}
+
+.fleet-menu-mode-sub {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  line-height: 1.3;
+  white-space: normal;
+  text-align: left;
+}
+
 .fleet-delete-btn {
   background: transparent;
   border: 1px solid transparent;

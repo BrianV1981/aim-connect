@@ -38,7 +38,13 @@ from harness_registry import (
     detect_harness_from_command,
     resolve_interrupt_tmux_key,
 )
-from workspace_mode import compute_vessel_context_tier, detect_workspace_os_mode
+from workspace_mode import (
+    WorkspaceModeError,
+    clear_workspace_mode_cache,
+    compute_vessel_context_tier,
+    detect_workspace_os_mode,
+    execute_workspace_mode_cli,
+)
 import asyncio
 
 router = APIRouter()
@@ -2145,6 +2151,8 @@ def _collect_fleet_telemetry_uncached(
             "is_worktree": is_worktree,
             "os_mode": os_mode,
             "controlled_memory": bool(mode_info["controlled_memory"]),
+            "is_joshua_enabled": bool(mode_info.get("is_joshua_enabled", False)),
+            "is_upstream_kernel": bool(mode_info.get("is_upstream_kernel", False)),
             "vessel_meta": vessel_meta,
             "pid": int(pid_str) if pid_str.isdigit() else None,
             "attached": attached_str == "1",
@@ -2173,6 +2181,8 @@ def _collect_fleet_telemetry_uncached(
                 "is_worktree": False,
                 "os_mode": "standard",
                 "controlled_memory": False,
+                "is_joshua_enabled": False,
+                "is_upstream_kernel": False,
                 "vessel_meta": None,
                 "tokens_used": 0,
                 "tokens_limit": 200_000,
@@ -2256,6 +2266,8 @@ def _collect_fleet_telemetry_uncached(
             "is_worktree": primary["is_worktree"],
             "os_mode": primary.get("os_mode", "standard"),
             "controlled_memory": bool(primary.get("controlled_memory", False)),
+            "is_joshua_enabled": bool(primary.get("is_joshua_enabled", False)),
+            "is_upstream_kernel": bool(primary.get("is_upstream_kernel", False)),
             "vessel_meta": primary.get("vessel_meta"),
             "tokens_used": primary["tokens_used"],
             "tokens_limit": primary["tokens_limit"],
@@ -3129,6 +3141,101 @@ def rename_session(session_name: str, req: RenameSessionRequest) -> dict:
             "browser_leases": migrated_leases,
         },
     }
+
+
+class SessionModeRequest(BaseModel):
+    target: str = "toggle"
+    template: str | None = None
+
+
+def _resolve_live_session_main_workspace(session_name: str) -> str:
+    """Resolve a running tmux session's active workspace root directory (#441)."""
+    clean_name = (session_name or "").strip()
+    if not SESSION_NAME_RE.fullmatch(clean_name):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid session name. Use only letters, numbers, hyphens, underscores (max 64 chars).",
+        )
+    if clean_name in PROTECTED_RENAME_SESSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot toggle workspace mode on system session 'aim-connect-workspace'.",
+        )
+
+    panes_res = subprocess.run(
+        ["tmux", "list-panes", "-t", f"={clean_name}", "-F", "#{pane_current_path}@@@#{pane_current_command}"],
+        capture_output=True,
+        text=True,
+    )
+    chosen_path = ""
+    if panes_res.returncode == 0:
+        rows = [line.strip() for line in (panes_res.stdout or "").splitlines() if line.strip()]
+        for row in rows:
+            parts = row.split("@@@")
+            cand_path = parts[0].strip() if parts else ""
+            cand_cmd = parts[1].strip() if len(parts) > 1 else ""
+            if cand_path and os.path.isdir(cand_path):
+                if not chosen_path:
+                    chosen_path = cand_path
+                if detect_harness_from_command(cand_cmd) in PRIMARY_CHAT_VESSELS:
+                    chosen_path = cand_path
+                    break
+
+    if not chosen_path:
+        fallback = resolve_session_workspace_dir(clean_name)
+        if fallback and os.path.isdir(fallback):
+            chosen_path = fallback
+
+    if not chosen_path:
+        raise HTTPException(status_code=404, detail=f"Session '{clean_name}' or its workspace directory was not found.")
+
+    norm = _normalize_workspace_root(chosen_path)
+    return norm or chosen_path
+
+
+def _invalidate_session_mode_caches(session_name: str) -> None:
+    clear_workspace_mode_cache()
+    stale_targets = [k for k in list(_PANE_TELEMETRY_CACHE.keys()) if k.startswith(f"{session_name}:")]
+    for k in stale_targets:
+        _PANE_TELEMETRY_CACHE.pop(k, None)
+    _FLEET_SNAPSHOT_CACHE["ts"] = 0.0
+    _FLEET_SNAPSHOT_CACHE["fresh_ts"] = 0.0
+
+
+@router.get("/api/sessions/{session_name}/mode", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def get_session_workspace_mode(session_name: str) -> dict:
+    """Inspect a session's current Developer vs Auto Memory (`--mode vessel`) state via `./aim mode status --json` (#441)."""
+    ws_root = _resolve_live_session_main_workspace(session_name)
+    try:
+        data = await asyncio.to_thread(execute_workspace_mode_cli, ws_root, action="status")
+    except WorkspaceModeError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    return {"session_name": session_name, **data}
+
+
+@router.post("/api/sessions/{session_name}/mode", dependencies=[Depends(verify_token), Depends(require_admin)])
+async def set_session_workspace_mode(session_name: str, req: SessionModeRequest | None = None) -> dict:
+    """Toggle or set a session's Auto Memory Mode (`--mode vessel` <-> `developer`) via `./aim mode --json` (#441)."""
+    body = req or SessionModeRequest()
+    ws_root = _resolve_live_session_main_workspace(session_name)
+    try:
+        data = await asyncio.to_thread(
+            execute_workspace_mode_cli,
+            ws_root,
+            action=body.target,
+            template=body.template,
+        )
+    except WorkspaceModeError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+    # Clear any manual tmux @aim_os_mode override so on-disk config/vessel.json / CONFIG.json governs cleanly
+    subprocess.run(
+        ["tmux", "set-option", "-t", f"={session_name}", "-u", "@aim_os_mode"],
+        capture_output=True,
+        text=True,
+    )
+    _invalidate_session_mode_caches(session_name)
+    return {"session_name": session_name, **data}
 
 
 @router.delete("/api/sessions/{name}", dependencies=[Depends(verify_token), Depends(require_admin)])

@@ -497,6 +497,8 @@ function buildFleetPayload(state) {
         (n.branch.startsWith('fix/') || n.branch.startsWith('feat/')),
       os_mode: n.os_mode || (n.vessel === 'service' ? 'standard' : 'joshua'),
       controlled_memory: Boolean(n.controlled_memory),
+      is_joshua_enabled: n.vessel !== 'service',
+      is_upstream_kernel: n.name === 'aim-joshua',
       vessel_meta: n.vessel_meta || null,
       model: n.model || '',
       model_short: n.model_short || '',
@@ -642,6 +644,101 @@ export async function handleDemoApiRequest(state, rawUrl, method = 'GET', bodyOb
         ],
       },
     };
+  }
+  if (path.startsWith('/api/sessions/') && path.endsWith('/mode')) {
+    const sessName = decodeURIComponent(path.split('/')[3] || '').trim();
+    const targetNode = state.nodes.find((n) => n.name === sessName);
+    if (!targetNode || targetNode.vessel === 'service') {
+      return { status: 404, body: { detail: `Session '${sessName}' not found.` } };
+    }
+    const isUpstream = sessName === 'aim-joshua';
+    if (m === 'GET') {
+      const isV = targetNode.os_mode === 'joshua-vessel';
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          changed: false,
+          session_name: sessName,
+          previous_mode: isV ? 'vessel' : 'developer',
+          mode: isV ? 'vessel' : 'developer',
+          auto_memory: isV,
+          mode_label: isV ? 'Auto Memory Mode' : 'Developer GitOps Mode',
+          template: isV ? targetNode.vessel_meta?.template || 'personal' : null,
+          vessel_name: isV ? targetNode.vessel_meta?.vessel_name || sessName : null,
+          workspace_dir: `/workspace/${sessName}`,
+          is_upstream_kernel: isUpstream,
+          has_developer_snapshot: true,
+          has_conversations_db: isV,
+          has_memory_wiki: true,
+          os_mode: isV ? 'joshua-vessel' : 'joshua',
+          controlled_memory: isV,
+          vessel_meta: isV ? targetNode.vessel_meta : null,
+        },
+      };
+    }
+    if (m === 'POST') {
+      if (isUpstream) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            is_upstream_kernel: true,
+            detail: "Upstream 'aim-joshua' kernel repository must remain in Developer GitOps Mode.",
+          },
+        };
+      }
+      const reqTarget = String(bodyObj?.target || 'toggle').trim().toLowerCase();
+      const prevIsV = targetNode.os_mode === 'joshua-vessel';
+      const nextIsV =
+        reqTarget === 'toggle'
+          ? !prevIsV
+          : ['auto', 'vessel', 'easy', 'on'].includes(reqTarget);
+      const tpl = String(bodyObj?.template || targetNode.vessel_meta?.template || 'personal')
+        .trim()
+        .toLowerCase();
+      targetNode.os_mode = nextIsV ? 'joshua-vessel' : 'joshua';
+      targetNode.controlled_memory = nextIsV;
+      if (nextIsV) {
+        targetNode.tokens_limit = 1_000_000;
+        targetNode.vessel_meta = targetNode.vessel_meta || {
+          vessel_name: `${sessName} Vessel`,
+          template: ['personal', 'concierge', 'analyst'].includes(tpl) ? tpl : 'personal',
+          context_window: 1_000_000,
+          warn_tokens: 300_000,
+          cliff_tokens: 500_000,
+          two_tier_autonomy: true,
+          gen_number: 1,
+          handoff_armed: false,
+          message_count: 12,
+          wiki_page_count: 4,
+          default_harness: 'opencode',
+          default_provider: 'deepseek',
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          changed: prevIsV !== nextIsV,
+          session_name: sessName,
+          previous_mode: prevIsV ? 'vessel' : 'developer',
+          mode: nextIsV ? 'vessel' : 'developer',
+          auto_memory: nextIsV,
+          mode_label: nextIsV ? 'Auto Memory Mode' : 'Developer GitOps Mode',
+          template: nextIsV ? targetNode.vessel_meta.template : null,
+          vessel_name: nextIsV ? targetNode.vessel_meta.vessel_name : null,
+          workspace_dir: `/workspace/${sessName}`,
+          is_upstream_kernel: false,
+          has_developer_snapshot: true,
+          has_conversations_db: nextIsV,
+          has_memory_wiki: true,
+          os_mode: targetNode.os_mode,
+          controlled_memory: nextIsV,
+          vessel_meta: nextIsV ? targetNode.vessel_meta : null,
+        },
+      };
+    }
   }
   if (path.startsWith('/api/sessions/') && path.endsWith('/exit-copy-mode')) {
     return { status: 200, body: { status: 'ok' } };

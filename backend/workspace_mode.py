@@ -1,12 +1,12 @@
-"""Workspace OS Mode & J.O.S.H.U.A. Vessel Seat Telemetry Detector (#440).
+"""Workspace OS Mode, J.O.S.H.U.A. Vessel Seat Telemetry, & `./aim mode --json` Runner (#440, #441).
 
 Distinguishes controlled autopilot `aim-joshua-vessel` seats (`os_mode = "joshua-vessel"`)
 from full developer `aim-joshua` repositories (`os_mode = "joshua"`) and plain directories
-(`os_mode = "standard"`), aligning directly with `aim-joshua` `v1.11.1+` `is_vessel_workspace()`.
+(`os_mode = "standard"`), aligning directly with `aim-joshua` `v1.11.1+` / `#215`.
 
-Reads `config/vessel.json` and `conversations.db` (`?mode=ro`, symlink-safe, `mtime`-cached)
-to surface live Baton-Relay `gen_number`, `handoff_armed`, `300k`/`500k` thresholds,
-`template`, and `wiki_page_count` without manual `/aim-handoff` or `/aim-memory-wiki` controls.
+Also executes `<workspace>/aim mode {status|toggle|auto|developer} --json` (`<200ms`, zero network)
+for the 3-dot sidebar session menu **Auto Memory Mode** toggle while refusing mode switches on the
+upstream `aim-joshua` kernel repository itself.
 """
 
 from __future__ import annotations
@@ -15,7 +15,10 @@ import collections
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
+import subprocess
+import sys
 import threading
 from typing import Any
 
@@ -23,8 +26,14 @@ DEFAULT_VESSEL_CONTEXT_WINDOW = 1_000_000
 DEFAULT_VESSEL_WARN_TOKENS = 300_000
 DEFAULT_VESSEL_CLIFF_TOKENS = 500_000
 
-VESSEL_MODE_ALIASES = frozenset({"vessel", "joshua-vessel", "aim-joshua-vessel", "aim-vessel"})
-JOSHUA_MODE_ALIASES = frozenset({"joshua", "aim-joshua", "developer"})
+VESSEL_MODE_ALIASES = frozenset({"vessel", "joshua-vessel", "aim-joshua-vessel", "aim-vessel", "auto", "easy", "on"})
+JOSHUA_MODE_ALIASES = frozenset({"joshua", "aim-joshua", "developer", "dev", "standard", "off"})
+
+VALID_MODE_CLI_ACTIONS = frozenset(
+    {"status", "toggle", "auto", "vessel", "easy", "on", "developer", "dev", "standard", "off"}
+)
+AUTO_MODE_CLI_ACTIONS = frozenset({"auto", "vessel", "easy", "on"})
+VALID_VESSEL_TEMPLATES = frozenset({"personal", "concierge", "analyst"})
 
 VESSEL_HIDDEN_SLASH_SKILLS = frozenset(
     {
@@ -36,6 +45,9 @@ VESSEL_HIDDEN_SLASH_SKILLS = frozenset(
     }
 )
 
+_UPSTREAM_PYPROJECT_RE = re.compile(r'(?m)^\s*name\s*=\s*["\']aim-joshua["\']\s*$')
+_UPSTREAM_GIT_REMOTE_RE = re.compile(r"(?i)(?:github\.com[:/][^/\s]+/aim-joshua(?:\.git)?\b|/aim-joshua\.git\b)")
+
 _CACHE_LOCK = threading.Lock()
 _WORKSPACE_MODE_CACHE: "collections.OrderedDict[tuple[str, str], tuple[tuple[float, ...], dict[str, Any]]]" = (
     collections.OrderedDict()
@@ -43,8 +55,18 @@ _WORKSPACE_MODE_CACHE: "collections.OrderedDict[tuple[str, str], tuple[tuple[flo
 _MAX_CACHE_ENTRIES = 256
 
 
+class WorkspaceModeError(Exception):
+    """Structured error raised when `./aim mode --json` cannot execute or is refused."""
+
+    def __init__(self, status_code: int, detail: str, payload: dict[str, Any] | None = None) -> None:
+        super().__init__(detail)
+        self.status_code = int(status_code)
+        self.detail = str(detail)
+        self.payload = dict(payload) if isinstance(payload, dict) else {}
+
+
 def clear_workspace_mode_cache() -> None:
-    """Clear cached workspace OS mode classifications (used by unit tests)."""
+    """Clear cached workspace OS mode classifications (used after toggles and in unit tests)."""
     with _CACHE_LOCK:
         _WORKSPACE_MODE_CACHE.clear()
 
@@ -75,6 +97,63 @@ def _read_json_regular_file(path: Path, max_bytes: int = 262_144) -> dict[str, A
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def _normalize_main_workspace_root(raw_dir: str | Path) -> Path | None:
+    try:
+        root = Path(os.path.realpath(str(raw_dir)))
+    except OSError:
+        return None
+    if not root.is_dir():
+        return None
+    parts = root.parts
+    if len(parts) >= 3 and parts[-2] == "workspace" and parts[-1].startswith("issue-"):
+        candidate_parent = root.parents[1]
+        if candidate_parent.is_dir():
+            root = candidate_parent
+    return root
+
+
+def is_upstream_aim_joshua_repo(workspace_dir: str | Path | None) -> bool:
+    """Zero-subprocess check matching `aim_cli.is_upstream_engine_repo()` (#441 / `aim-joshua#215`)."""
+    if not workspace_dir:
+        return False
+    root = _normalize_main_workspace_root(workspace_dir)
+    if root is None:
+        return False
+    if root.name == "aim-joshua":
+        return True
+    pyproject = root / "pyproject.toml"
+    if _is_regular_non_symlink_file(pyproject):
+        try:
+            if pyproject.stat().st_size <= 131_072:
+                txt = pyproject.read_text(encoding="utf-8", errors="ignore")
+                if _UPSTREAM_PYPROJECT_RE.search(txt):
+                    return True
+        except OSError:
+            pass
+    git_cfg = root / ".git" / "config"
+    if _is_regular_non_symlink_file(git_cfg):
+        try:
+            if git_cfg.stat().st_size <= 131_072:
+                txt = git_cfg.read_text(encoding="utf-8", errors="ignore")
+                if _UPSTREAM_GIT_REMOTE_RE.search(txt):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def has_joshua_cli_runtime(root: Path) -> bool:
+    """Return True if `<workspace>/aim` (or `joshua_os/.aim_core`) is installed in `root`."""
+    for launcher_name in ("aim", "aim.cmd", "aim.ps1"):
+        if _is_regular_non_symlink_file(root / launcher_name):
+            return True
+    core_dir = root / "joshua_os" / ".aim_core"
+    try:
+        return not core_dir.is_symlink() and core_dir.is_dir()
+    except OSError:
+        return False
 
 
 def _count_wiki_pages(root: Path) -> int:
@@ -202,6 +281,8 @@ def _default_standard_result() -> dict[str, Any]:
     return {
         "os_mode": "standard",
         "controlled_memory": False,
+        "is_joshua_enabled": False,
+        "is_upstream_kernel": False,
         "requires_manual_handoff": False,
         "requires_manual_wiki": False,
         "default_harness": "",
@@ -223,6 +304,8 @@ def detect_workspace_os_mode(
             return {
                 "os_mode": "joshua-vessel",
                 "controlled_memory": True,
+                "is_joshua_enabled": True,
+                "is_upstream_kernel": False,
                 "requires_manual_handoff": False,
                 "requires_manual_wiki": False,
                 "default_harness": "opencode",
@@ -245,20 +328,9 @@ def detect_workspace_os_mode(
             }
         return _default_standard_result()
 
-    try:
-        root = Path(os.path.realpath(raw_dir))
-    except OSError:
+    root = _normalize_main_workspace_root(raw_dir)
+    if root is None:
         return _default_standard_result()
-
-    if not root.is_dir():
-        return _default_standard_result()
-
-    # Walk out of `<repo>/workspace/issue-*` worktrees if needed
-    parts = root.parts
-    if len(parts) >= 3 and parts[-2] == "workspace" and parts[-1].startswith("issue-"):
-        candidate_parent = root.parents[1]
-        if candidate_parent.is_dir():
-            root = candidate_parent
 
     vessel_cfg_path = root / "config" / "vessel.json"
     core_cfg_path = root / "joshua_os" / ".aim_core" / "CONFIG.json"
@@ -269,6 +341,7 @@ def detect_workspace_os_mode(
     wiki_pages_dir = root / "memory-wiki" / "pages"
     joshua_os_dir = root / "joshua_os"
     aim_launcher = root / "aim"
+    pyproject_path = root / "pyproject.toml"
 
     mtime_sig = (
         _safe_mtime(vessel_cfg_path),
@@ -280,6 +353,7 @@ def detect_workspace_os_mode(
         _safe_mtime(wiki_pages_dir),
         1.0 if joshua_os_dir.is_dir() else 0.0,
         _safe_mtime(aim_launcher),
+        _safe_mtime(pyproject_path),
     )
     cache_key = (str(root), clean_tmux_mode)
     with _CACHE_LOCK:
@@ -302,18 +376,23 @@ def detect_workspace_os_mode(
         ).strip().lower()
 
     has_vessel_card_pair = _is_regular_non_symlink_file(vessel_md_path) and _is_regular_non_symlink_file(profile_md_path)
+    has_cli_runtime = has_joshua_cli_runtime(root)
+    upstream_kernel = is_upstream_aim_joshua_repo(root)
 
     is_vessel = (
-        clean_tmux_mode in VESSEL_MODE_ALIASES
-        or (vcfg is not None and clean_tmux_mode not in JOSHUA_MODE_ALIASES)
-        or (core_mode == "vessel" and clean_tmux_mode not in JOSHUA_MODE_ALIASES)
-        or (has_vessel_card_pair and clean_tmux_mode not in JOSHUA_MODE_ALIASES)
+        not upstream_kernel
+        and (
+            clean_tmux_mode in VESSEL_MODE_ALIASES
+            or (vcfg is not None and clean_tmux_mode not in JOSHUA_MODE_ALIASES)
+            or (core_mode == "vessel" and clean_tmux_mode not in JOSHUA_MODE_ALIASES)
+            or (has_vessel_card_pair and clean_tmux_mode not in JOSHUA_MODE_ALIASES)
+        )
     )
 
     if is_vessel:
         cfg_obj = vcfg or {}
         raw_template = str(cfg_obj.get("template") or "personal").strip().lower()
-        template = raw_template if raw_template in ("personal", "concierge", "analyst") else "personal"
+        template = raw_template if raw_template in VALID_VESSEL_TEMPLATES else "personal"
         vessel_name = str(cfg_obj.get("vessel_name") or root.name or "J.O.S.H.U.A. Vessel").strip()
         try:
             ctx_window = max(32_000, int(cfg_obj.get("model_context_window") or DEFAULT_VESSEL_CONTEXT_WINDOW))
@@ -335,6 +414,8 @@ def detect_workspace_os_mode(
         result: dict[str, Any] = {
             "os_mode": "joshua-vessel",
             "controlled_memory": True,
+            "is_joshua_enabled": True,
+            "is_upstream_kernel": False,
             "requires_manual_handoff": False,
             "requires_manual_wiki": False,
             "default_harness": "opencode",
@@ -357,7 +438,9 @@ def detect_workspace_os_mode(
         }
     else:
         has_joshua = (
-            clean_tmux_mode in JOSHUA_MODE_ALIASES
+            upstream_kernel
+            or has_cli_runtime
+            or clean_tmux_mode in JOSHUA_MODE_ALIASES
             or joshua_os_dir.is_dir()
             or (
                 _is_regular_non_symlink_file(aim_launcher)
@@ -372,6 +455,8 @@ def detect_workspace_os_mode(
         result = {
             "os_mode": os_mode,
             "controlled_memory": False,
+            "is_joshua_enabled": bool(has_cli_runtime or has_joshua),
+            "is_upstream_kernel": bool(upstream_kernel),
             "requires_manual_handoff": os_mode == "joshua",
             "requires_manual_wiki": os_mode == "joshua",
             "default_harness": "",
@@ -387,3 +472,239 @@ def detect_workspace_os_mode(
     if isinstance(out.get("vessel_meta"), dict):
         out["vessel_meta"] = dict(out["vessel_meta"])
     return out
+
+
+def _resolve_aim_mode_argv(root: Path, action: str, template: str | None = None) -> list[str]:
+    """Build safe argv to invoke `<workspace>/aim mode <action> --json` without shell=True (#441)."""
+    tail = ["mode", action, "--json"]
+    if template and action in AUTO_MODE_CLI_ACTIONS:
+        tail.extend(["--template", template])
+
+    if os.name == "nt":
+        cmd_launcher = root / "aim.cmd"
+        if _is_regular_non_symlink_file(cmd_launcher):
+            return [str(cmd_launcher), *tail]
+    else:
+        posix_launcher = root / "aim"
+        if _is_regular_non_symlink_file(posix_launcher) and os.access(posix_launcher, os.X_OK):
+            return [str(posix_launcher), *tail]
+
+    cli_script = root / "joshua_os" / ".aim_core" / "aim_cli.py"
+    if _is_regular_non_symlink_file(cli_script):
+        venv_py = (
+            root / "joshua_os" / "venv" / "Scripts" / "python.exe"
+            if os.name == "nt"
+            else root / "joshua_os" / "venv" / "bin" / "python3"
+        )
+        py_bin = str(venv_py) if _is_regular_non_symlink_file(venv_py) else sys.executable
+        if _is_regular_non_symlink_file(root / "aim") and os.name != "nt":
+            return ["bash", str(root / "aim"), *tail]
+        return [py_bin, str(cli_script), *tail]
+
+    if os.name != "nt" and _is_regular_non_symlink_file(root / "aim"):
+        return ["bash", str(root / "aim"), *tail]
+
+    raise WorkspaceModeError(
+        404,
+        f"Workspace '{root.name}' does not have an installed J.O.S.H.U.A. './aim' CLI runtime.",
+    )
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    for line in reversed(text.splitlines()):
+        cand = line.strip()
+        if cand.startswith("{") and cand.endswith("}"):
+            try:
+                parsed = json.loads(cand)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                continue
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
+
+
+def execute_workspace_mode_cli(
+    workspace_dir: str | Path | None,
+    *,
+    action: str = "toggle",
+    template: str | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Run `./aim mode <action> --json` inside `workspace_dir` per `aim-joshua#215` contract (#441)."""
+    clean_action = (action or "toggle").strip().lower()
+    if clean_action not in VALID_MODE_CLI_ACTIONS:
+        raise WorkspaceModeError(
+            400,
+            f"Invalid mode action '{action}'. Expected one of: status, toggle, auto, vessel, developer.",
+        )
+
+    clean_template: str | None = None
+    if template is not None and str(template).strip():
+        cand_tpl = str(template).strip().lower()
+        if cand_tpl not in VALID_VESSEL_TEMPLATES:
+            raise WorkspaceModeError(
+                400,
+                f"Invalid template '{template}'. Choose from: personal, concierge, analyst.",
+            )
+        clean_template = cand_tpl
+
+    if not workspace_dir:
+        raise WorkspaceModeError(404, "Could not resolve workspace directory for session.")
+
+    root = _normalize_main_workspace_root(workspace_dir)
+    if root is None:
+        raise WorkspaceModeError(404, f"Workspace directory does not exist: {workspace_dir}")
+
+    upstream_kernel = is_upstream_aim_joshua_repo(root)
+    if upstream_kernel and clean_action != "status":
+        raise WorkspaceModeError(
+            409,
+            "Upstream 'aim-joshua' kernel repository must remain in Developer GitOps Mode.",
+            payload={
+                "ok": False,
+                "is_upstream_kernel": True,
+                "workspace_dir": str(root),
+                "error": "Upstream 'aim-joshua' kernel repository must remain in Developer GitOps Mode.",
+            },
+        )
+
+    try:
+        argv = _resolve_aim_mode_argv(root, clean_action, template=clean_template)
+    except WorkspaceModeError:
+        if clean_action == "status":
+            detected = detect_workspace_os_mode(root)
+            is_v = detected["os_mode"] == "joshua-vessel"
+            v_meta = detected.get("vessel_meta") or {}
+            return {
+                "ok": True,
+                "changed": False,
+                "previous_mode": "vessel" if is_v else "developer",
+                "mode": "vessel" if is_v else "developer",
+                "auto_memory": is_v,
+                "mode_label": "Auto Memory Mode" if is_v else "Developer GitOps Mode",
+                "template": v_meta.get("template") if is_v else None,
+                "vessel_name": v_meta.get("vessel_name") if is_v else None,
+                "workspace_dir": str(root),
+                "is_upstream_kernel": upstream_kernel,
+                "has_conversations_db": (root / "conversations.db").is_file(),
+                "has_memory_wiki": (root / "memory-wiki").is_dir(),
+                "cli_mode_supported": False,
+                "os_mode": detected["os_mode"],
+                "controlled_memory": detected["controlled_memory"],
+                "vessel_meta": detected["vessel_meta"],
+            }
+        raise
+
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise WorkspaceModeError(504, f"'./aim mode {clean_action}' timed out after {timeout:.0f}s.") from exc
+    except OSError as exc:
+        raise WorkspaceModeError(500, f"Failed to execute './aim mode {clean_action}': {exc}") from exc
+
+    combined_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+    unsupported_subcmd = "invalid choice: 'mode'" in combined_err or 'invalid choice: "mode"' in combined_err
+    payload = _extract_json_object(proc.stdout or "") or _extract_json_object(proc.stderr or "")
+
+    if unsupported_subcmd:
+        if clean_action == "status":
+            detected = detect_workspace_os_mode(root)
+            is_v = detected["os_mode"] == "joshua-vessel"
+            v_meta = detected.get("vessel_meta") or {}
+            return {
+                "ok": True,
+                "changed": False,
+                "previous_mode": "vessel" if is_v else "developer",
+                "mode": "vessel" if is_v else "developer",
+                "auto_memory": is_v,
+                "mode_label": "Auto Memory Mode" if is_v else "Developer GitOps Mode",
+                "template": v_meta.get("template") if is_v else None,
+                "vessel_name": v_meta.get("vessel_name") if is_v else None,
+                "workspace_dir": str(root),
+                "is_upstream_kernel": upstream_kernel,
+                "has_conversations_db": (root / "conversations.db").is_file(),
+                "has_memory_wiki": (root / "memory-wiki").is_dir(),
+                "cli_mode_supported": False,
+                "os_mode": detected["os_mode"],
+                "controlled_memory": detected["controlled_memory"],
+                "vessel_meta": detected["vessel_meta"],
+            }
+        raise WorkspaceModeError(
+            409,
+            f"Workspace '{root.name}' runs an older J.O.S.H.U.A. CLI without './aim mode'. Run './aim update' in {root.name} first.",
+        )
+
+    if proc.returncode != 0 or (isinstance(payload, dict) and payload.get("ok") is False):
+        err_detail = (
+            (payload or {}).get("error")
+            or (payload or {}).get("guard_error")
+            or (proc.stderr or "").strip()
+            or (proc.stdout or "").strip()
+            or f"'./aim mode {clean_action}' exited with status {proc.returncode}."
+        )
+        raise WorkspaceModeError(409, str(err_detail), payload=payload)
+
+    if clean_action != "status":
+        clear_workspace_mode_cache()
+
+    detected = detect_workspace_os_mode(root)
+    cli_data = dict(payload) if isinstance(payload, dict) else {}
+    auto_mem = bool(
+        cli_data.get("auto_memory")
+        if "auto_memory" in cli_data
+        else (cli_data.get("mode") == "vessel" or detected["os_mode"] == "joshua-vessel")
+    )
+    resolved_os_mode = "joshua-vessel" if auto_mem else detected["os_mode"]
+    if not auto_mem and resolved_os_mode == "joshua-vessel":
+        resolved_os_mode = "joshua"
+
+    return {
+        "ok": True,
+        "changed": bool(cli_data.get("changed", clean_action != "status")),
+        "previous_mode": cli_data.get("previous_mode"),
+        "mode": cli_data.get("mode") or ("vessel" if auto_mem else "developer"),
+        "auto_memory": auto_mem,
+        "mode_label": cli_data.get("mode_label")
+        or ("Auto Memory Mode" if auto_mem else "Developer GitOps Mode"),
+        "template": cli_data.get("template")
+        if "template" in cli_data
+        else ((detected.get("vessel_meta") or {}).get("template") if auto_mem else None),
+        "vessel_name": cli_data.get("vessel_name")
+        if "vessel_name" in cli_data
+        else ((detected.get("vessel_meta") or {}).get("vessel_name") if auto_mem else None),
+        "workspace_dir": cli_data.get("workspace_dir") or str(root),
+        "is_upstream_kernel": bool(cli_data.get("is_upstream_kernel", upstream_kernel)),
+        "has_developer_snapshot": bool(cli_data.get("has_developer_snapshot", False)),
+        "has_conversations_db": bool(
+            cli_data.get("has_conversations_db", (root / "conversations.db").is_file())
+        ),
+        "has_memory_wiki": bool(cli_data.get("has_memory_wiki", (root / "memory-wiki").is_dir())),
+        "cli_mode_supported": True,
+        "os_mode": resolved_os_mode,
+        "controlled_memory": auto_mem,
+        "vessel_meta": detected["vessel_meta"] if auto_mem else None,
+    }

@@ -1736,6 +1736,56 @@ function App() {
     }
   };
 
+  const toggleSessionAutoMemory = async (sessionName, target = 'toggle') => {
+    const cleanName = typeof sessionName === 'string' ? sessionName.trim() : '';
+    if (!cleanName) {
+      return { ok: false, error: 'Session name cannot be empty.' };
+    }
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(cleanName)}/mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.ok === false) {
+        const msg =
+          data?.detail || data?.error || `Mode switch failed (${res.status})`;
+        showWorkspaceToast(msg);
+        return { ok: false, error: msg };
+      }
+
+      const nextAuto = Boolean(data.auto_memory || data.mode === 'vessel');
+      const nextOsMode = data.os_mode || (nextAuto ? 'joshua-vessel' : 'joshua');
+      setFleet((prev) =>
+        prev.map((item) =>
+          item && item.session_name === cleanName
+            ? {
+                ...item,
+                os_mode: nextOsMode,
+                controlled_memory: nextAuto,
+                vessel_meta: nextAuto ? data.vessel_meta || item.vessel_meta : null,
+              }
+            : item
+        )
+      );
+
+      showWorkspaceToast(
+        nextAuto
+          ? `${cleanName}: Auto Memory Mode ON (self-managing Baton-Relay & Wiki)`
+          : `${cleanName}: Developer GitOps Mode ON`
+      );
+      setTimeout(() => {
+        refreshFleetSessions(true);
+      }, 80);
+      return { ok: true, data };
+    } catch {
+      const msg = 'Network error switching workspace memory mode.';
+      showWorkspaceToast(msg);
+      return { ok: false, error: msg };
+    }
+  };
+
   const applyWorkspacePaneState = useCallback((pane, nextSplit) => {
     setShowFiles(pane === 'files');
     setShowBrowser(pane === 'browser');
@@ -2619,8 +2669,11 @@ function App() {
     }
   }, [activeSession]);
 
-  const activeFleetVessel =
-    fleet.find((f) => f && f.session_name === activeSession)?.vessel || '';
+  const activeFleetItemForSlash = fleet.find(
+    (f) => f && f.session_name === activeSession
+  );
+  const activeFleetVessel = activeFleetItemForSlash?.vessel || '';
+  const activeFleetOsMode = activeFleetItemForSlash?.os_mode || '';
 
   useEffect(() => {
     setSlashDismissed(false);
@@ -2629,7 +2682,7 @@ function App() {
       setSlashCommands([]);
       return undefined;
     }
-    const cacheKey = `${activeSession}:${activeFleetVessel}`;
+    const cacheKey = `${activeSession}:${activeFleetVessel}:${activeFleetOsMode}`;
     if (slashCommandsCacheRef.current[cacheKey]) {
       setSlashCommands(slashCommandsCacheRef.current[cacheKey]);
     }
@@ -2654,7 +2707,7 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [isAuthenticated, activeSession, activeFleetVessel]);
+  }, [isAuthenticated, activeSession, activeFleetVessel, activeFleetOsMode]);
 
   const slashDropdownItems = useMemo(
     () =>
@@ -3639,6 +3692,7 @@ function App() {
           resurrectGate={resurrectGate(resurrectStatus)}
           onKillSession={killSession}
           onRenameSession={renameSession}
+          onToggleAutoMemoryMode={toggleSessionAutoMemory}
           onSendSessionCommand={sendSessionCommand}
           onOpenWorkspaceDoc={(sess, absPath) => {
             if (sess && sess !== activeSession) switchToSession(sess);
@@ -4612,6 +4666,7 @@ function App() {
         <FileExplorer
           isOpen={showFiles}
           activeSession={activeSession}
+          activeOsMode={activeFleetOsMode}
           splitMode={effectiveSplitMode}
           uiTheme={theme}
           treeSide={filesTreeSide}
